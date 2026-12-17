@@ -5,13 +5,11 @@ import { prisma } from '@/lib/db';
 import { DownloadService } from './download-clients';
 import { Logger } from './logger';
 import { resolveRemotePath } from './utils/path-resolver'; 
-import axios from 'axios';
 import { SystemNotifier } from './notifications';
-import { syncSeriesMetadata } from './metadata-fetcher';
 import { arrivalStamp } from './file-added';
 import { detectManga } from './manga-detector';
 import AdmZip from 'adm-zip';
-import { isSameIssue, extractIssueNumber, annualFlagForSignals } from '@/lib/utils/issue-parser';
+import { isSameIssue, extractIssueNumber, annualFlagAfterRunGuard } from '@/lib/utils/issue-parser';
 import { STOP_WORDS } from '@/lib/utils/search-terms';
 import { COMIC_EXTENSIONS, COMIC_EXT_REGEX, IMAGE_EXT_REGEX } from '@/lib/utils/formats';
 import { sanitizeFilename as sanitize } from '@/lib/utils/sanitize';
@@ -26,6 +24,7 @@ import { fixMagicNumberSync } from '@/lib/utils/archive-signature';
 import { storedFolderProblem } from '@/lib/utils/stored-folder';
 import { requeueWithNextRelease } from '@/lib/requeue';
 import { dropPendingHandoff, newImportBatchId, recordImportHandoff, recordPendingHandoff, rekeyPendingHandoff, watchedRelativePath } from '@/lib/import-handoff';
+import { getErrorMessage, errorCode } from '@/lib/utils/error';
 
 // Engine nested-pack helper (list when destDir is omitted, extract when given). Returns null on any
 // engine failure so callers fall back to the local AdmZip path — imports never break on a down engine.
@@ -39,8 +38,30 @@ async function engineNestedArchives(archivePath: string, destDir?: string): Prom
         if (!res.ok) return null;
         const data = await res.json();
         return typeof data?.count === 'number' ? data : null;
-    } catch (e: any) {
-        Logger.log(`[Importer] Engine nested-pack offload unavailable, using local AdmZip: ${e.message}`, 'debug');
+    } catch (e) {
+        Logger.log(`[Importer] Engine nested-pack offload unavailable, using local AdmZip: ${getErrorMessage(e)}`, 'debug');
+        return null;
+    }
+}
+
+// #240 follow-up: the one comic inside a wrapper (GetComics serves single issues as a .zip holding
+// one .cbz), unpacked into `destDir` - engine first (RAR too, collision naming and magic fix
+// included), then AdmZip for a ZIP. Returns the unpacked file, or null when it can't be had: the
+// caller then hands the wrapper to the watched folder as before.
+async function unwrapSingleComic(archivePath: string, destDir: string, isRar: boolean): Promise<string | null> {
+    await fs.remove(destDir).catch(() => {}); // a retry starts from an empty folder
+    await fs.ensureDir(destDir);
+    const viaEngine = await engineNestedArchives(archivePath, destDir);
+    if (viaEngine?.files?.length === 1) return viaEngine.files[0];
+    if (isRar) return null; // no local RAR reader
+    try {
+        const comics = new AdmZip(archivePath).getEntries().filter(e => !e.isDirectory && COMIC_EXT_REGEX.test(e.entryName));
+        if (comics.length !== 1) return null;
+        const dest = path.join(destDir, path.basename(comics[0].entryName));
+        fs.writeFileSync(dest, comics[0].getData());
+        return fixMagicNumberSync(dest);
+    } catch (e) {
+        Logger.log(`[Importer] Couldn't read the one comic out of ${path.basename(archivePath)}: ${e instanceof Error ? e.message : String(e)}`, 'debug');
         return null;
     }
 }
@@ -73,8 +94,8 @@ function ensureLocalCover(folder: string, archivePath: string): string | null {
         const coverPath = path.join(folder, `cover${outExt}`);
         fs.writeFileSync(coverPath, first.getData());
         return coverPath;
-    } catch (e: any) {
-        Logger.log(`[Importer] Cover extraction failed for ${archivePath}: ${e.message}`, 'warn');
+    } catch (e) {
+        Logger.log(`[Importer] Cover extraction failed for ${archivePath}: ${getErrorMessage(e)}`, 'warn');
         return null;
     }
 }
@@ -88,9 +109,35 @@ async function noteImportBlocked(requestId: string, note: string): Promise<void>
     } catch { /* the note is a courtesy: never let it break the import's own bookkeeping */ }
 }
 
+// A lane row that is not an annual: a Special's or a collected edition's book. An annual download
+// may fill an annual lane's row; the run's downloads never take one of these.
+function isNonAnnualLaneRow(row: { attachedVolumeId?: string | null; isAnnual?: boolean | null }): boolean {
+    return !!row.attachedVolumeId && !row.isAnnual;
+}
+
+// Whether a download's own ComicInfo issue id says it is a DIFFERENT issue than this row: both ids
+// real, from the same provider, and not equal. Without ids on both sides nothing is proven.
+function namesAnotherIssue(row: { metadataId?: string | null; metadataSource?: string | null }, embeddedIssueId: string | null, source: string | null | undefined): boolean {
+    const own = row.metadataId;
+    if (!embeddedIssueId || !own || own.startsWith('unmatched')) return false;
+    return row.metadataSource === source && own !== embeddedIssueId;
+}
+
 export const Importer = {
   async importRequest(requestId: string, opts?: { sourcePathOverride?: string }) {
-    const req = await prisma.request.findUnique({ 
+    // #240 follow-up: the comic out of a one-comic wrapper is unpacked into a scratch folder of our
+    // own, which goes however the import ends - imported, refused, failed or thrown.
+    const scratch: string[] = [];
+    try {
+      return await runImport(requestId, opts, scratch);
+    } finally {
+      for (const dir of scratch) await fs.remove(dir).catch(() => {});
+    }
+  }
+};
+
+async function runImport(requestId: string, opts: { sourcePathOverride?: string } | undefined, scratch: string[]) {
+    const req = await prisma.request.findUnique({
         where: { id: requestId },
         include: { user: true } 
     });
@@ -151,8 +198,8 @@ export const Importer = {
           } else {
               Logger.log("[Importer] Download not found in active client list. Falling back to folder search.", "warn");
           }
-      } catch (e: any) {
-          Logger.log(`[Importer] Failed to fetch client info: ${e.message}`, "error");
+      } catch (e) {
+          Logger.log(`[Importer] Failed to fetch client info: ${getErrorMessage(e)}`, "error");
       }
     }
     
@@ -241,8 +288,8 @@ export const Importer = {
             } else if (hex === '504b0304') {
                 inMemoryTrueExt = '.cbz';
             }
-        } catch (e: any) {
-            Logger.log(`[Importer Debug] Failed to verify file signature for in-memory check: ${e.message}`, 'warn');
+        } catch (e) {
+            Logger.log(`[Importer Debug] Failed to verify file signature for in-memory check: ${getErrorMessage(e)}`, 'warn');
         }
     }
 
@@ -330,8 +377,8 @@ export const Importer = {
                         nestedArchiveCount = comicFiles.length;
                         Logger.log(`[Importer Debug] Found ${nestedArchiveCount} nested archives inside ${path.basename(actualSourceFile)}`, 'debug');
                     }
-                } catch(e: any) {
-                    unreadableReason = e.message;
+                } catch(e) {
+                    unreadableReason = getErrorMessage(e);
                 }
             } else {
                 Logger.log(`[Importer] Engine unavailable — cannot inspect ${path.basename(actualSourceFile)} (RAR) for nested archives; importing as a single file.`, 'debug');
@@ -354,6 +401,30 @@ export const Importer = {
         if (!isFromClient && !trackingHash) await fs.remove(sourcePath).catch(() => {});
         await requeueWithNextRelease(req as any, { title: req.activeDownloadName });
         return false;
+    }
+
+    // --- ONE COMIC IN A WRAPPER (#240 follow-up, conduit4731) ---
+    // GetComics often serves a single issue as a .zip holding one .cbz. That is one comic, not a pack:
+    // it is unpacked and imported straight into the request's own series, as a download folder holding
+    // one archive already is (above). Handed to the watched folder it was matched by the file's own
+    // name and year instead - "Action Comics #38 (2015)" against "Action Comics (2011)" landed in
+    // /unmatched although the request knew its exact series. If it can't be unpacked, the watched
+    // folder still takes it, as before.
+    let unwrappedFrom: string | null = null;
+    if (isBatchArchive && nestedArchiveCount === 1) {
+        // One level, so nothing is left behind in the download folder once it is removed.
+        const unwrapDir = path.join(downloadRoot, `.omnibus-unwrap-${requestId}`);
+        scratch.push(unwrapDir);
+        const unwrapped = await unwrapSingleComic(actualSourceFile, unwrapDir, isRarContainer);
+        if (unwrapped) {
+            Logger.log(`[Importer] "${path.basename(actualSourceFile)}" holds one comic - importing ${path.basename(unwrapped)} into the request's series.`, 'info');
+            unwrappedFrom = actualSourceFile;
+            actualSourceFile = unwrapped;
+            inMemoryTrueExt = path.extname(unwrapped).toLowerCase();
+            isBatchArchive = false;
+        } else {
+            Logger.log(`[Importer] Couldn't unpack the one comic in "${path.basename(actualSourceFile)}" - handing it to the watched folder instead.`, 'warn');
+        }
     }
 
     // --- BATCH ROUTING EXECUTION ---
@@ -418,12 +489,12 @@ export const Importer = {
                     routedRelPaths.push(finalRel);
 
                     moveSuccessCount++;
-                } catch(err: any) {
+                } catch(err) {
                     // Nothing landed: withdraw the row rather than leave a PENDING one the sweep can
                     // never stamp (that is the "batch never reported back" verdict, over a file that
                     // was never handed over).
                     await dropPendingHandoff(batchId, plannedRel);
-                    Logger.log(`[Importer Debug] Failed to route ${path.basename(file)} to Watched folder: ${err.message}`, 'warn');
+                    Logger.log(`[Importer Debug] Failed to route ${path.basename(file)} to Watched folder: ${getErrorMessage(err)}`, 'warn');
                 }
             }
             if (!isFromClient && !trackingHash) {
@@ -485,11 +556,11 @@ export const Importer = {
                     if (!isFromClient && !trackingHash) {
                         await fs.remove(sourcePath);
                     }
-                } catch (err: any) {
+                } catch (err) {
                     // The batch did not make it: withdraw the rows of the files already written, so
                     // the requests are left to the download checker with nothing half-promised.
                     for (const rel of routedRelPaths) await dropPendingHandoff(batchId, rel);
-                    Logger.log(`[Importer] Failed to extract batch archive: ${err.message}`, 'error');
+                    Logger.log(`[Importer] Failed to extract batch archive: ${getErrorMessage(err)}`, 'error');
                     return false;
                 }
             }
@@ -790,7 +861,7 @@ export const Importer = {
                     }
                 }
                 destFolder = idealDestFolder;
-            } catch (moveErr: any) {
+            } catch (moveErr) {
                 destFolder = series.folderPath;
             }
         } else if (series.folderPath !== idealDestFolder && !fs.existsSync(series.folderPath)) {
@@ -809,9 +880,23 @@ export const Importer = {
     const extractedNum = extractIssueNumber(rawFileName);
     Logger.log(`[Importer Debug] Extracted internal issue number as: ${extractedNum} from raw string: ${rawFileName}`, 'debug');
     
+    const seriesRows = series?.id
+        ? await prisma.issue.findMany({
+            where: { seriesId: series.id },
+            select: { number: true, isAnnual: true, releaseDate: true, attachedVolumeId: true, metadataId: true, metadataSource: true },
+        }).catch(() => [] as Array<{ number: string; isAnnual: boolean; releaseDate: string | null; attachedVolumeId: string | null; metadataId: string | null; metadataSource: string | null }>)
+        : [];
+    const embeddedIssueId = xmlMeta?.metadataIssueId ? String(xmlMeta.metadataIssueId) : null;
+
     // #203 Phase 1: an imported annual lands under the Mylar-shaped name (engine parity:
     // renamer.rs / watched_sync.rs) so it reads correctly beside the main run from the first write.
-    const isAnnualImport = annualFlagForSignals(xmlMeta?.format, xmlMeta?.number, rawFileName);
+    // #271: unless its only Annual sign is the <Format> and its ComicInfo id is the run's
+    // same-number issue - then it is that run issue, and fills the run's row under the run's name.
+    const isAnnualImport = annualFlagAfterRunGuard(
+        { format: xmlMeta?.format, number: xmlMeta?.number, filename: rawFileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
+        xmlMeta?.number || extractedNum,
+        seriesRows,
+    );
 
     // #255: a Special is requested against its PARENT's volume under its own name (request-name.ts),
     // so the import lands in the parent — where its "#1" is not the run's #1. The download takes the
@@ -824,13 +909,6 @@ export const Importer = {
             .catch(() => [] as Array<{ id: string; name: string | null; kind: string }>)
         : [];
     const specialIds = new Set(specialLanes.map(a => a.id));
-    const seriesRows = series?.id
-        ? await prisma.issue.findMany({
-            where: { seriesId: series.id },
-            select: { number: true, isAnnual: true, releaseDate: true, attachedVolumeId: true, metadataId: true, metadataSource: true },
-        }).catch(() => [] as Array<{ number: string; isAnnual: boolean; releaseDate: string | null; attachedVolumeId: string | null; metadataId: string | null; metadataSource: string | null }>)
-        : [];
-    const embeddedIssueId = xmlMeta?.metadataIssueId ? String(xmlMeta.metadataIssueId) : null;
     const specialById = embeddedIssueId
         ? seriesRows.find(r => r.attachedVolumeId && specialIds.has(r.attachedVolumeId)
             && r.metadataId === embeddedIssueId && r.metadataSource === xmlMeta.metadataSource) ?? null
@@ -852,7 +930,7 @@ export const Importer = {
         const identity = xmlMeta?.number || specialMatch?.number || extractedNum;
         issueReleaseDate = seriesRows.find(r => (specialLane
             ? r.attachedVolumeId === specialLane.id
-            : ((r.isAnnual ?? false) === isAnnualImport) && !(r.attachedVolumeId && specialIds.has(r.attachedVolumeId)))
+            : ((r.isAnnual ?? false) === isAnnualImport) && !isNonAnnualLaneRow(r))
             && isSameIssue(r.number, identity))?.releaseDate ?? null;
     }
     const filePatToUse = specialLane ? SPECIAL_FILE_PATTERN : isAnnualImport ? ANNUAL_FILE_PATTERN : (isManga ? mangaFilePattern : filePattern);
@@ -898,8 +976,8 @@ export const Importer = {
               
               moveSuccess = true;
               break; 
-          } catch (err: any) {
-              if (err.code === 'ENOENT' || err.code === 'EBUSY' || err.code === 'EPERM') {
+          } catch (err) {
+              if (errorCode(err) === 'ENOENT' || errorCode(err) === 'EBUSY' || errorCode(err) === 'EPERM') {
                   Logger.log(`[Importer] Network File Lock detected (Attempt ${attempt}/5). Retrying in 3s...`, "info");
                   await new Promise(r => setTimeout(r, 3000));
               } else {
@@ -909,6 +987,13 @@ export const Importer = {
       }
 
       if (!moveSuccess) throw new Error("Failed to move file after multiple attempts due to network locks.");
+
+      // #240 follow-up: the comic came out of a wrapper and is in the library now. Our own direct
+      // download's wrapper goes with it (a plain download is moved, so it goes too); a download
+      // client's stays where it is - a torrent may be seeding it.
+      if (unwrappedFrom && !isFromClient && !trackingHash) {
+          await fs.remove(unwrappedFrom).catch(() => {});
+      }
 
       // Issue #198: verify the copy NOW, while finalPath still mirrors the source byte-for-byte
       // (conversion replaces it with a different-sized .cbz later). The actual delete waits until
@@ -948,13 +1033,20 @@ export const Importer = {
               : await countArchivePages(finalPath);
       }
 
+      // A row of the same number whose file was kept because the download names another issue.
+      let keptOtherFile: { number: string } | null = null;
       if (series?.id) {
          let issueNum = extractIssueNumber(fileName);
          if (specialMatch) issueNum = specialMatch.number;
          if (xmlMeta?.number) issueNum = xmlMeta.number;
          // #203: annual domain — part of numbering identity, so the dedupe below never pairs
          // "Annual #1" with the plain #1. Signals: ComicInfo <Format> / <Number> shape / filename.
-         const isAnnual = annualFlagForSignals(xmlMeta?.format, xmlMeta?.number, fileName);
+         // #271: with the same run guard as the naming above.
+         const isAnnual = annualFlagAfterRunGuard(
+             { format: xmlMeta?.format, number: xmlMeta?.number, filename: fileName, source: xmlMeta?.metadataSource, issueId: embeddedIssueId },
+             issueNum,
+             seriesRows,
+         );
 
          const writersStr = xmlMeta?.writers?.length ? JSON.stringify(xmlMeta.writers) : null;
          const artistsStr = xmlMeta?.artists?.length ? JSON.stringify(xmlMeta.artists) : null;
@@ -988,10 +1080,19 @@ export const Importer = {
              where: { seriesId: series.id }
          });
          // A Special's download fills its lane's own row; anything else never takes a Special's row
-         // (#255). Not found: a new row, unbound, which the lane's name claim then binds.
-         const existingIssue = specialLane
+         // (#255). Not found: a new row, unbound, which the lane's name claim then binds. Nor a
+         // collected edition's book: a run download is never "Vol. 1" of a trade.
+         const sameNumberRow = specialLane
              ? allSeriesIssues.find(i => i.attachedVolumeId === specialLane.id && isSameIssue(i.number, issueNum))
-             : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !(i.attachedVolumeId && specialIds.has(i.attachedVolumeId)) && isSameIssue(i.number, issueNum));
+             : allSeriesIssues.find(i => (((i as any).isAnnual ?? false) === isAnnual) && !isNonAnnualLaneRow(i) && isSameIssue(i.number, issueNum));
+         // Never orphan a file the library has: a row whose file is still on disk is filled by a
+         // download that says it is ANOTHER issue (its ComicInfo id, same provider) only at the cost
+         // of that file - left on disk with no row. The download gets a row of its own instead, and
+         // the request waits for a person.
+         keptOtherFile = !!sameNumberRow && namesAnotherIssue(sameNumberRow, embeddedIssueId, xmlMeta?.metadataSource)
+             && !!sameNumberRow.filePath && fs.existsSync(sameNumberRow.filePath)
+             ? sameNumberRow : null;
+         const existingIssue = keptOtherFile ? undefined : sameNumberRow;
          const targetMetaId = xmlMeta?.metadataIssueId ? xmlMeta.metadataIssueId.toString() : `unmatched_${Math.random()}`;
          const targetMetaSource = xmlMeta?.metadataIssueId ? xmlMeta.metadataSource : 'LOCAL';
          const matchState = xmlMeta?.metadataIssueId ? 'MATCHED' : 'UNMATCHED';
@@ -1112,12 +1213,22 @@ export const Importer = {
                   removeOnFail: true
               });
           }
-      } catch (syncErr: any) {
-          Logger.log(`[Importer] Metadata sync queue failed: ${syncErr.message}`, "warn");
+      } catch (syncErr) {
+          Logger.log(`[Importer] Metadata sync queue failed: ${getErrorMessage(syncErr)}`, "warn");
       }
 
       // Safely clear the queue for anything sharing the link (Except missing match placeholders)
-        if (req.downloadLink && req.downloadLink !== "PENDING_MATCH") {
+        if (keptOtherFile) {
+            // Not done: what came down is another issue by its own ComicInfo. A person decides.
+            Logger.log(`[Importer] ${fileName} names a different issue than #${keptOtherFile.number} already in the library - added as its own entry, the existing file kept.`, "warn");
+            await prisma.request.update({
+                where: { id: requestId },
+                data: {
+                    status: 'NEEDS_REVIEW',
+                    statusNote: `The download's ComicInfo names a different issue than the #${keptOtherFile.number} already in the library, so it was added as its own entry and that issue's file was kept. Check which one belongs: ${fileName}.`,
+                },
+            });
+        } else if (req.downloadLink && req.downloadLink !== "PENDING_MATCH") {
             await prisma.request.updateMany({
                 where: { downloadLink: req.downloadLink, status: 'DOWNLOADING' },
                 data: { status: 'COMPLETED', progress: 100, notified: false }
@@ -1148,7 +1259,7 @@ export const Importer = {
           } catch (ignoreErr) { }
       }
 
-      let shouldNotify = true;
+      let shouldNotify = !keptOtherFile;
       let notificationTitle = req.activeDownloadName || series?.name || "Unknown Comic";
       let notificationDesc = series?.description;
 
@@ -1208,8 +1319,8 @@ export const Importer = {
       Logger.log(`[Importer] Successfully imported to: ${destFolder}`, "success");
       return true;
 
-    } catch (e: any) {
-      Logger.log(`[Importer] Import Failed: ${e.message}`, "error");
+    } catch (e) {
+      Logger.log(`[Importer] Import Failed: ${getErrorMessage(e)}`, "error");
       if (req) {
           // --- FIX: Safely route the failed Series metadata mapping ---
           const failedSeries = req.volumeId !== "0" ? await prisma.series.findFirst({ 
@@ -1231,5 +1342,4 @@ export const Importer = {
       }
       return false;
     }
-  }
-};
+}

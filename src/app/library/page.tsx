@@ -12,13 +12,12 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { Card } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import {
-  BookOpen, RefreshCw, Folder, Settings2, Loader2, Image as ImageIcon, ExternalLink,
+  BookOpen, RefreshCw, Folder, Settings2, Loader2, Image as ImageIcon, 
   Search, SortAsc, Filter, LayoutGrid, List, Check, Heart, ListPlus, Minus, Layers, Trash2,
   CheckSquare, Square, EyeOff, Copy, MoreHorizontal, Activity, ArrowRightLeft, FileEdit,
-  Dices, Clock, X, DownloadCloud, PenTool, Paintbrush, Users, FolderSearch, Globe, BookType, CalendarDays, ArrowUp,
+  Dices, Clock, X, FolderSearch, Globe, BookType, CalendarDays, ArrowUp,
   Bell, BellOff
 , BookCheck } from "lucide-react"
-import Link from "next/link"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from "@/components/ui/dialog"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, DropdownMenuSeparator } from "@/components/ui/dropdown-menu"
@@ -31,29 +30,12 @@ import { cn } from "@/lib/utils"
 import { Switch } from "@/components/ui/switch"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { InteractiveSearchModal } from "@/components/interactive-search-modal"
 import { FollowBell } from "@/components/follow-bell"
 import MetadataEditorModal from "@/components/metadata-editor-modal"
 import { SetupChecklist } from "@/components/setup-checklist"
-
-interface Comic {
-  id: string; // Prisma ID
-  cvId: number; // ComicVine ID
-  volumeId: number; 
-  name: string;
-  issueNumber?: string;
-  year: string;
-  publisher: string;
-  image: string;
-  description?: string;
-  siteUrl?: string;
-  writers?: string[];
-  artists?: string[];
-  coverArtists?: string[];
-  characters?: string[];
-  isVolume?: boolean;
-  [key: string]: any;
-}
+import { getErrorMessage } from '@/lib/utils/error';
+import type { AdminConfigResponse } from '@/types/api/config';
+import type { RenamePreviewReply, RenamePreviewRow } from '@/types/api/library';
 
 interface LibrarySeries {
   id: string;
@@ -90,10 +72,10 @@ type ListRowContext = {
 // identity is stable across renders (changing component identity would force Virtuoso to remount every row).
 const LIST_TABLE_COMPONENTS: TableComponents<LibrarySeries, ListRowContext> = {
   Table: (props) => <table {...props} className="w-full text-sm text-left" />,
-  TableHead: forwardRef<HTMLTableSectionElement, any>(function ListTableHead(props, ref) {
+  TableHead: forwardRef<HTMLTableSectionElement, React.ComponentPropsWithoutRef<'thead'>>(function ListTableHead(props, ref) {
     return <thead {...props} ref={ref} className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border" />;
   }),
-  TableBody: forwardRef<HTMLTableSectionElement, any>(function ListTableBody(props, ref) {
+  TableBody: forwardRef<HTMLTableSectionElement, React.ComponentPropsWithoutRef<'tbody'>>(function ListTableBody(props, ref) {
     return <tbody {...props} ref={ref} className="divide-y divide-border" />;
   }),
   TableRow: ({ item, context, ...props }) => {
@@ -117,8 +99,6 @@ interface Collection {
   itemCount?: number;
   user?: { username: string } | null;
 }
-
-type StatusType = 'LIBRARY_MONITORED' | 'LIBRARY_UNMONITORED' | 'ISSUE_OWNED' | 'REQUESTED' | 'PENDING_APPROVAL' | null;
 
 function LibrarySkeleton({ count = 24 }: { count?: number }) {
   return (
@@ -260,7 +240,7 @@ function LibraryContent() {
   const [folderPattern, setFolderPattern] = useState("{Publisher}/{Series} ({Year})");
   const [filePattern, setFilePattern] = useState("{Series} #{Issue}");
   const [mangaFilePattern, setMangaFilePattern] = useState("{Series} Vol. {Issue}");
-  const [renamePreviews, setRenamePreviews] = useState<any[]>([]);
+  const [renamePreviews, setRenamePreviews] = useState<RenamePreviewRow[]>([]);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
   useEffect(() => {
@@ -277,7 +257,7 @@ function LibraryContent() {
               })
           })
           .then(res => res.json())
-          .then(data => { if (data.previews) setRenamePreviews(data.previews); })
+          .then((data: RenamePreviewReply) => { if (data.previews) setRenamePreviews(data.previews); })
           .catch(() => {})
           .finally(() => setIsLoadingPreview(false));
       } else {
@@ -287,9 +267,7 @@ function LibraryContent() {
 
   const [navigatingTo, setNavigatingTo] = useState<string | null>(null);
 
-  const [selectedComic, setSelectedComic] = useState<Comic | null>(null)
-
-  const isAdmin = (session?.user as any)?.role === 'ADMIN'
+  const isAdmin = session?.user?.role === 'ADMIN'
 
   const filtersRef = useRef({
       search: debouncedSearch, type: searchType, library: libraryFilter, pub: publisherFilter,
@@ -321,9 +299,14 @@ function LibraryContent() {
       return () => clearTimeout(timer);
   }, [searchQuery]);
 
+  // The address's ?q= wins only when the ADDRESS changes. The search it compares against is read
+  // through a ref: with it as a dependency, every typed search would be put back to ?q= the moment
+  // its debounce landed (__tests__/app/library/library-page-url-search.test.tsx).
+  const debouncedSearchRef = useRef(debouncedSearch);
+  debouncedSearchRef.current = debouncedSearch;
   useEffect(() => {
       const qParam = searchParams.get('q') || "";
-      if (qParam !== debouncedSearch) {
+      if (qParam !== debouncedSearchRef.current) {
           setSearchQuery(qParam);
           setDebouncedSearch(qParam);
       }
@@ -335,11 +318,11 @@ function LibraryContent() {
       if (!isAdmin) return;
       fetch('/api/admin/config')
           .then(res => res.ok ? res.json() : null)
-          .then(data => {
+          .then((data: AdminConfigResponse | null) => {
               if (data?.settings) {
-                  const savedFolder = data.settings.find((s: any) => s.key === 'folder_naming_pattern')?.value;
-                  const savedFile = data.settings.find((s: any) => s.key === 'file_naming_pattern')?.value;
-                  const savedMangaFile = data.settings.find((s: any) => s.key === 'manga_file_naming_pattern')?.value;
+                  const savedFolder = data.settings.find((s) => s.key === 'folder_naming_pattern')?.value;
+                  const savedFile = data.settings.find((s) => s.key === 'file_naming_pattern')?.value;
+                  const savedMangaFile = data.settings.find((s) => s.key === 'manga_file_naming_pattern')?.value;
 
                   if (savedFolder) setFolderPattern(savedFolder);
                   if (savedFile) setFilePattern(savedFile);
@@ -348,32 +331,6 @@ function LibraryContent() {
           })
           .catch(() => {});
   }, [isAdmin]);
-
-  useEffect(() => {
-    if (!selectedComic?.cvId) return;
-    
-    fetch(`/api/issue-details?id=${selectedComic.cvId}&type=volume&_t=${Date.now()}`)
-      .then(res => res.json())
-      .then(data => {
-        if (data && !data.error) {
-          setSelectedComic(prev => {
-            if (prev?.id !== selectedComic.id) return prev; 
-            return {
-                ...prev,
-                ...data,
-                name: prev?.name || data.name,
-                publisher: (data.publisher && data.publisher !== 'Unknown') ? data.publisher : prev?.publisher,
-                year: (data.year && data.year !== '????') ? data.year : prev?.year,
-                image: data.image || prev?.image || prev?.cover,
-                description: data.description?.trim() ? data.description : prev?.description,
-                writers: data.writers,
-                artists: data.artists,
-                characters: data.characters
-            } as Comic;
-          });
-        }
-      });
-  }, [selectedComic?.id, selectedComic?.cvId]);
 
   const loadLibraryData = useCallback(async (pageNum: number, isRefreshScan: boolean, appendResults: boolean) => {
       if (isRefreshScan) setIsRefreshing(true);
@@ -441,7 +398,7 @@ function LibraryContent() {
                   setNamesIndex(null);
               }
           }
-      } catch (e: any) {
+      } catch (e) {
           toastRef.current({ title: "Error", description: "Failed to fetch library data.", variant: "destructive" });
       } finally {
           setLoading(false);
@@ -644,6 +601,7 @@ function LibraryContent() {
   // crossings — if the sentinel is STILL in range after new rows land, no event would come and the
   // list would stall one page in).
   const loadMoreSentinelRef = useRef<HTMLDivElement | null>(null);
+  const hasSeries = series.length > 0;
   useEffect(() => {
       const el = loadMoreSentinelRef.current;
       if (!el) return;
@@ -653,7 +611,7 @@ function LibraryContent() {
       );
       obs.observe(el);
       return () => obs.disconnect();
-  }, [handleEndReached, loading, viewMode, series.length > 0]);
+  }, [handleEndReached, loading, viewMode, hasSeries]);
 
   useEffect(() => {
       const el = loadMoreSentinelRef.current;
@@ -787,7 +745,7 @@ function LibraryContent() {
       } else {
         const err = await res.json(); toastRef.current({ title: "Update Failed", description: err.error || "Unknown error", variant: "destructive" });
       }
-    } catch (e: any) { toastRef.current({ title: "Error", description: e.message, variant: "destructive" }); } finally { setUpdating(false) }
+    } catch (e) { toastRef.current({ title: "Error", description: getErrorMessage(e), variant: "destructive" }); } finally { setUpdating(false) }
   }
 
   const initiateRefreshMetadata = (metadataId: string | undefined | null, metadataSource: string, folderPath: string) => {
@@ -928,7 +886,7 @@ function LibraryContent() {
           toastRef.current({ title: "Series Deleted", description: `Successfully removed ${selectedSeries.size} series.` });
           setSeries(prev => prev.filter(s => !selectedSeries.has(s.id)));
           setSelectedSeries(new Set()); setIsSelectionMode(false); setBulkDeleteModalOpen(false);
-      } catch (e: any) { toastRef.current({ title: "Delete Failed", description: e.message, variant: "destructive" }); } finally { setIsBulkProcessing(false); }
+      } catch (e) { toastRef.current({ title: "Delete Failed", description: getErrorMessage(e), variant: "destructive" }); } finally { setIsBulkProcessing(false); }
   }
 
   const hasActiveFilters = searchQuery !== "" || searchType !== "ALL" || publisherFilter !== "ALL" || libraryFilter !== "ALL" || sortOption !== "alpha_asc" || showFavoritesOnly || monitoredFilter || eraFilter !== "ALL" || bookTypeFilter !== "ALL" || readStatus !== "ALL" || activeCollection !== "ALL" || statusFilter !== "ALL";
@@ -1206,11 +1164,11 @@ function LibraryContent() {
                           tabIndex={0}
                           aria-label={`Open series: ${item.name}`}
                           className="relative flex-1 bg-muted flex items-center justify-center overflow-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
-                          onClick={(e) => { if (!isSelectionMode) handleNavigate(e as any, item.path, navId); else toggleSeriesSelection(item.id); }}
+                          onClick={(e) => { if (!isSelectionMode) handleNavigate(e, item.path, navId); else toggleSeriesSelection(item.id); }}
                           onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
                                   e.preventDefault();
-                                  if (!isSelectionMode) handleNavigate(e as any, item.path, navId); else toggleSeriesSelection(item.id);
+                                  if (!isSelectionMode) handleNavigate(e, item.path, navId); else toggleSeriesSelection(item.id);
                               }
                           }}
                       >
@@ -1267,7 +1225,7 @@ function LibraryContent() {
                             variant="default"
                             size="sm"
                             className="w-full font-bold bg-primary hover:bg-primary/90 text-primary-foreground shadow-md border-0"
-                            onClick={(e) => handleNavigate(e as any, item.path, navId)}
+                            onClick={(e) => handleNavigate(e, item.path, navId)}
                             aria-label={`Open reader for ${item.name}`}
                         >
                             {navigatingTo === navId ? <Loader2 className="w-3 h-3 animate-spin shrink-0" /> : <BookOpen className="w-3 h-3 shrink-0" />}
@@ -1315,11 +1273,11 @@ function LibraryContent() {
                       className="px-0.5 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none rounded-sm" 
                       role="button"
                       tabIndex={0}
-                      onClick={(e) => { if (!isSelectionMode) handleNavigate(e as any, item.path, navId); }}
+                      onClick={(e) => { if (!isSelectionMode) handleNavigate(e, item.path, navId); }}
                       onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
-                              if (!isSelectionMode) handleNavigate(e as any, item.path, navId);
+                              if (!isSelectionMode) handleNavigate(e, item.path, navId);
                           }
                       }}
                   >
@@ -1361,11 +1319,11 @@ function LibraryContent() {
                                 role="button"
                                 tabIndex={0}
                                 aria-label={`Open series: ${item.name}`}
-                                onClick={(e) => { if(!isSelectionMode) handleNavigate(e as any, item.path, navId); }}
+                                onClick={(e) => { if(!isSelectionMode) handleNavigate(e, item.path, navId); }}
                                 onKeyDown={(e) => {
                                     if (e.key === 'Enter' || e.key === ' ') {
                                         e.preventDefault();
-                                        if (!isSelectionMode) handleNavigate(e as any, item.path, navId);
+                                        if (!isSelectionMode) handleNavigate(e, item.path, navId);
                                     }
                                 }}
                             >
@@ -1386,7 +1344,7 @@ function LibraryContent() {
                             <div className="flex items-center gap-2">
                                 {isSelectionMode ? (<span>{item.name}</span>) : (
                                     <button 
-                                        onClick={(e) => handleNavigate(e as any, item.path, navId)} 
+                                        onClick={(e) => handleNavigate(e, item.path, navId)} 
                                         className="hover:text-primary transition-colors text-left font-bold flex items-center gap-2 focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none rounded-sm"
                                         title={item.name}
                                     >
@@ -1423,7 +1381,7 @@ function LibraryContent() {
                                         className="h-10 w-10 sm:h-8 sm:w-8 hover:text-primary hover:bg-primary/10"
                                         title="Read Series"
                                         aria-label={`Open reader for ${item.name}`}
-                                        onClick={(e) => handleNavigate(e as any, item.path, navId)}
+                                        onClick={(e) => handleNavigate(e, item.path, navId)}
                                     > 
                                         {navigatingTo === navId ? <Loader2 className="w-5 h-5 sm:w-4 sm:h-4 animate-spin text-primary" /> : <BookOpen className="w-5 h-5 sm:w-4 sm:h-4" />}
                                     </Button>
@@ -1542,7 +1500,7 @@ function LibraryContent() {
           </DialogHeader>
           <div className="py-4 space-y-2 max-h-[60vh] overflow-y-auto pr-1">
             {collections.length === 0 ? (
-                <p className="text-sm text-muted-foreground text-center py-6 border-2 border-dashed border-border rounded-lg">You haven't created any lists yet.</p>
+                <p className="text-sm text-muted-foreground text-center py-6 border-2 border-dashed border-border rounded-lg">You haven&apos;t created any lists yet.</p>
             ) : (
                 collections.map(c => (
                     <div key={c.id} className="flex items-center justify-between bg-muted/50 p-3 rounded-lg border border-border">
@@ -1599,7 +1557,7 @@ function LibraryContent() {
                   <Input id="bulk-new-list-desc" placeholder="e.g. A collection of my favorite comics." value={newCollectionDesc} className="bg-background h-12 sm:h-10 border-border" onChange={e => setNewCollectionDesc(e.target.value)} />
                 </div>
             )}
-            {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+            {(isAdmin || session?.user?.canCreateGlobalLists) && (
                   <div className="flex items-center gap-3 mt-2 p-3 bg-muted border border-border rounded-lg">
                       <Switch id="global-list-toggle-bulk" checked={isGlobalList} onCheckedChange={setIsGlobalList} />
                       <div className="grid gap-0.5">
@@ -1747,7 +1705,7 @@ function LibraryContent() {
               {!selectedCollectionId && (
                   <div className="space-y-2"><Label htmlFor="col-desc-single">List Description (Optional)</Label><Input id="col-desc-single" placeholder="e.g. A collection of my favorite comics." value={newCollectionDesc} className="bg-background border-border h-12 sm:h-10" onChange={e => setNewCollectionDesc(e.target.value)} /></div>
               )}
-              {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+              {(isAdmin || session?.user?.canCreateGlobalLists) && (
                   <div className="flex items-center gap-3 mt-2 p-3 bg-muted border border-border rounded-lg">
                       <Switch id="global-list-toggle" checked={isGlobalList} onCheckedChange={setIsGlobalList} />
                       <div className="grid gap-0.5">

@@ -29,6 +29,12 @@ import { parseComicVineCredits } from '@/lib/utils';
 import { folderOwner, suggestFreeFolderName, attachAsCollected } from '@/lib/match-collision';
 import { issueFileName, issuePaddingFromSetting, issueTitleForName, seriesFolderSegments, type NamingInput } from '@/lib/utils/naming';
 import { ANNUAL_FILE_PATTERN } from '@/lib/utils/file-pattern';
+import type { MatchSeriesFailure, MatchSeriesOk } from '@/types/api/smart-match';
+
+// One place on disk however it's spelled (slash form, a trailing separator, case), the way this
+// route compares paths elsewhere.
+const samePlace = (a: string, b: string): boolean =>
+    path.normalize(a).replace(/[\\/]+$/, '').toLowerCase() === path.normalize(b).replace(/[\\/]+$/, '').toLowerCase();
 
 // #199 round 4 Beta B: only non-empty credit groups become columns (never write a literal '[]' —
 // issue #179), stringified to the Issue JSON-array convention.
@@ -227,6 +233,40 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "The folder naming pattern doesn't produce a folder inside the library for this series. Check Settings > Library & Files." }, { status: 400 });
     }
     let newFolderPath = path.join(targetLib.path, ...folderParts).replace(/\\/g, '/');
+    const resolution = req.collision && typeof req.collision === 'object' ? req.collision : null;
+    const oldStat = await fs.promises.stat(oldFolderPath);
+    const isFile = oldStat.isFile();
+
+    // #285 (Tobechukwu-Njoku): the volume is already in the library as ANOTHER series, filed in a
+    // folder of its own that is still there. The match used to repoint that series at this folder
+    // with no warning, its own issue rows left pointing at its old folder. Nothing is written now
+    // until the admin answers: merge this folder (or file) into that series, which keeps its folder,
+    // or cancel (and fix that series' match first if it's the wrong volume). Not "another series":
+    // the series whose folder IS the one being matched (its own Fix Match, however the path is
+    // spelled), one whose folder IS the computed one (the everyday merge), and one whose folder is
+    // gone (it takes the new one).
+    const volumeHome = existingRecord && existingRecord.folderPath?.trim()
+        && !samePlace(existingRecord.folderPath, oldFolderPath)
+        && !samePlace(existingRecord.folderPath, newFolderPath)
+        && fs.existsSync(existingRecord.folderPath)
+        ? existingRecord.folderPath : null;
+    if (existingRecord && volumeHome) {
+        const ownerLabel = existingRecord.year ? `${existingRecord.name} (${existingRecord.year})` : existingRecord.name;
+        if (resolution?.mode !== 'merge') {
+            Logger.log(`[Match Series] ${targetSource} ${targetMetaId} is already ${ownerLabel} in "${volumeHome}"; nothing was written for "${oldFolderPath}" (merge it in, or cancel).`, 'info');
+            return NextResponse.json({
+                error: `"${realName}" is already in your library as ${ownerLabel}, in its own folder "${path.basename(volumeHome)}". Accept it on its own to merge it into that series, or fix that series' match first if it's the wrong volume.`,
+                collision: {
+                    kind: 'volume', sourceIsFile: isFile,
+                    seriesId: existingRecord.id, seriesName: existingRecord.name, year: existingRecord.year ?? null, publisher: existingRecord.publisher ?? null,
+                    metadataSource: existingRecord.metadataSource || targetSource, metadataId: existingRecord.metadataId ?? null, folderPath: volumeHome,
+                    suggestedFolderName: '', volumeName: realName, volumeYear: realYear || null,
+                },
+            } satisfies MatchSeriesFailure, { status: 409 });
+        }
+        Logger.log(`[Match Series] Merging "${oldFolderPath}" into ${ownerLabel}, which already has ${targetSource} ${targetMetaId}; it keeps its folder "${volumeHome}".`, 'info');
+        newFolderPath = volumeHome.replace(/\\/g, '/');
+    }
 
     // Folder collision (field report by robotshavehearts2, "Image does it a lot"): a run and its
     // collected editions are separate provider volumes that often share a name AND a year, so the
@@ -236,7 +276,6 @@ export async function POST(request: Request) {
     // the volume to that series as a collected edition (the usual answer), or take a folder name of
     // its own. The rows this match legitimately repoints are not "another series".
     const excludeIds = [unmatchedRecord?.id, existingRecord?.id].filter((x): x is string => !!x);
-    const resolution = req.collision && typeof req.collision === 'object' ? req.collision : null;
     if (resolution?.mode === 'rename') {
         const folderName = typeof resolution.folderName === 'string' ? resolution.folderName.trim() : '';
         if (!folderName || /[\\/]/.test(folderName) || folderName === '.' || folderName === '..') {
@@ -270,7 +309,7 @@ export async function POST(request: Request) {
         } catch (e) {
             Logger.log(`[Match Series] Couldn't queue the series.json export: ${getErrorMessage(e)}`, 'warn');
         }
-        const actorId = (session?.user as any)?.id;
+        const actorId = session?.user?.id;
         if (actorId) {
             await AuditLogger.log('MATCH_SERIES_AS_COLLECTED', {
                 oldPath: oldFolderPath, attachedTo: owner.id, attachedToName: owner.name, metadataSource: targetSource, volumeId: targetMetaId,
@@ -286,7 +325,7 @@ export async function POST(request: Request) {
             attachedTo: { id: owner.id, name: owner.name, folderPath: owner.folderPath },
             attachmentId: attached.attachmentId, moved: attached.moved, absorbed: attached.absorbed, claimed: attached.claimed,
             skeletonsReplaced: attached.skeletonsReplaced, conflicts: attached.conflicts,
-        });
+        } satisfies MatchSeriesOk);
     }
     if (owner) {
         const suggestedFolderName = await suggestFreeFolderName(newFolderPath, excludeIds);
@@ -298,7 +337,7 @@ export async function POST(request: Request) {
                 metadataSource: owner.metadataSource, metadataId: owner.metadataId, folderPath: owner.folderPath,
                 suggestedFolderName, volumeName: realName, volumeYear: realYear || null,
             },
-        }, { status: 409 });
+        } satisfies MatchSeriesFailure, { status: 409 });
     }
 
     const pubDir = path.dirname(newFolderPath);
@@ -356,6 +395,61 @@ export async function POST(request: Request) {
         ...(lockMetadata ? { hasCustomMetadata: true } : {})
     };
 
+    // #275 (CaptainEpix): the files move BEFORE the series row is written. The row used to be
+    // repointed at the new folder first, so a move that failed (EACCES on a bind mount, a full disk)
+    // left the series pointing at a folder that isn't there. A failed move now saves nothing and the
+    // answer says why. (A merge into a folder that already exists goes file by file, so one that fails
+    // part-way may have moved some files; the error names both folders.)
+
+    // Count duplicate files we refuse to overwrite (parity with the Standardize-names route). A non-zero
+    // count is returned + logged so a dupe is preserved instead of silently clobbered.
+    let conflicts = 0;
+    // True when a loose file couldn't be placed because a same-named file was already in the target —
+    // the matching file in the folder is then NOT ours, so the rename loop must leave it alone.
+    let looseFileConflict = false;
+    // #293: the matched issue's own file, when it already had one on disk and this copy wasn't filed.
+    let duplicateOf: { issueNumber: string; filePath: string } | undefined;
+
+    let activeFolderPath = oldFolderPath;
+    // A whole folder moved: the series' issue rows follow it once the row is written (below).
+    let relocatedFolder = false;
+    try {
+        if (isFile) {
+            if (!fs.existsSync(newFolderPath)) {
+                await ensureLibraryDir(newFolderPath);
+            }
+            activeFolderPath = newFolderPath;
+            const targetFilePath = path.join(newFolderPath, path.basename(oldFolderPath));
+            // Never overwrite a different file already sitting at the destination — leave the loose file where it is.
+            if (fs.existsSync(targetFilePath) && path.normalize(targetFilePath).toLowerCase() !== path.normalize(oldFolderPath).toLowerCase()) {
+                Logger.log(`[Match Series] Conflict: "${path.basename(targetFilePath)}" already exists in the target folder; left the source file in place: ${oldFolderPath}`, 'warn');
+                conflicts++;
+                looseFileConflict = true;
+            } else {
+                // Cross-device-safe: /unmatched and the library are separate mounts in most Docker setups,
+                // where a raw rename dies with EXDEV (discussion #169).
+                await moveFileSafe(oldFolderPath, targetFilePath);
+            }
+        } else if (path.normalize(oldFolderPath).toLowerCase() !== path.normalize(newFolderPath).toLowerCase()) {
+            // Non-destructive folder relocate/merge: a pre-existing target is merged into, never deleted, and
+            // any colliding file is left in place + counted (safeRelocateFolder also handles a plain move when
+            // the destination doesn't exist, and cleans up the emptied source folder).
+            const srcRoot = [...libraries.map(l => l.path), unmatchedDir]
+                .find(r => path.normalize(oldFolderPath).toLowerCase().startsWith(path.normalize(r).toLowerCase()))
+                || path.dirname(oldFolderPath);
+            const { conflicts: folderConflicts } = await safeRelocateFolder(oldFolderPath, newFolderPath, srcRoot);
+            conflicts += folderConflicts;
+            activeFolderPath = newFolderPath;
+            relocatedFolder = true;
+        }
+    } catch (moveError) {
+        const reason = getErrorMessage(moveError);
+        Logger.log(`[Match Series] Couldn't move "${oldFolderPath}" to "${newFolderPath}": ${reason} - the match wasn't saved.`, 'error');
+        return NextResponse.json({
+            error: `Couldn't move "${oldFolderPath}" to "${newFolderPath}": ${reason}. The match wasn't saved. Check that Omnibus can write to the library folder, then match again.`,
+        }, { status: 500 });
+    }
+
     if (existingRecord) {
         if (unmatchedRecord && unmatchedRecord.id !== existingRecord.id) {
             await prisma.issue.updateMany({
@@ -382,44 +476,7 @@ export async function POST(request: Request) {
         title: realName, publisher: realPublisher, year: realYear.toString(), imageUrl: imageUrl, user: "Admin"
     }).catch(() => {});
 
-    const oldStat = await fs.promises.stat(oldFolderPath);
-    const isFile = oldStat.isFile();
-
-    // Count duplicate files we refuse to overwrite (parity with the Standardize-names route). A non-zero
-    // count is returned + logged so a dupe is preserved instead of silently clobbered.
-    let conflicts = 0;
-    // True when a loose file couldn't be placed because a same-named file was already in the target —
-    // the matching file in the folder is then NOT ours, so the rename loop must leave it alone.
-    let looseFileConflict = false;
-
-    let activeFolderPath = oldFolderPath;
-    if (isFile) {
-        if (!fs.existsSync(newFolderPath)) {
-            await ensureLibraryDir(newFolderPath);
-        }
-        activeFolderPath = newFolderPath;
-        const targetFilePath = path.join(newFolderPath, path.basename(oldFolderPath));
-        // Never overwrite a different file already sitting at the destination — leave the loose file where it is.
-        if (fs.existsSync(targetFilePath) && path.normalize(targetFilePath).toLowerCase() !== path.normalize(oldFolderPath).toLowerCase()) {
-            Logger.log(`[Match Series] Conflict: "${path.basename(targetFilePath)}" already exists in the target folder; left the source file in place: ${oldFolderPath}`, 'warn');
-            conflicts++;
-            looseFileConflict = true;
-        } else {
-            // Cross-device-safe: /unmatched and the library are separate mounts in most Docker setups,
-            // where a raw rename dies with EXDEV (discussion #169).
-            await moveFileSafe(oldFolderPath, targetFilePath);
-        }
-    } else if (path.normalize(oldFolderPath).toLowerCase() !== path.normalize(newFolderPath).toLowerCase()) {
-        // Non-destructive folder relocate/merge: a pre-existing target is merged into, never deleted, and
-        // any colliding file is left in place + counted (safeRelocateFolder also handles a plain move when
-        // the destination doesn't exist, and cleans up the emptied source folder).
-        const srcRoot = [...libraries.map(l => l.path), unmatchedDir]
-            .find(r => path.normalize(oldFolderPath).toLowerCase().startsWith(path.normalize(r).toLowerCase()))
-            || path.dirname(oldFolderPath);
-        const { conflicts: folderConflicts } = await safeRelocateFolder(oldFolderPath, newFolderPath, srcRoot);
-        conflicts += folderConflicts;
-        activeFolderPath = newFolderPath;
-
+    if (relocatedFolder) {
         // FIX (comicinfo-embed-stale-path): safeRelocateFolder only moves files on disk. The per-file
         // loop below only updates Issue.filePath for the single "clicked" target file (isTargetFile
         // guard) -- every sibling issue in a folder-level match is left with a filePath pointing at
@@ -492,7 +549,6 @@ export async function POST(request: Request) {
         for (const file of files) {
             const rawExt = path.extname(file);
             if (COMIC_EXTENSIONS.includes(rawExt.toLowerCase())) {
-                const oldName = path.basename(file, rawExt);
                 let finalExt = rawExt.toLowerCase();
                 let issueNumStr = "";
                 let targetIssueMetaId = null;
@@ -558,7 +614,7 @@ export async function POST(request: Request) {
                     // release date is the file's {IssueYear} (#243 - this used the series' year), and
                     // the adopt-or-create below reuses the same rows.
                     // #203: find within the SAME domain — "Annual #1" must never adopt the main run's "#1" row.
-                    let domainRows: Array<{ id: string; number: string; name: string | null; releaseDate: string | null }> = [];
+                    let domainRows: Array<{ id: string; number: string; name: string | null; releaseDate: string | null; filePath: string | null }> = [];
                     if (existingRecord) {
                         try {
                             domainRows = await prisma.issue.findMany({
@@ -566,7 +622,7 @@ export async function POST(request: Request) {
                                 where: isAnnualFile
                                     ? { seriesId: existingRecord.id, isAnnual: true }
                                     : { seriesId: existingRecord.id, isAnnual: false, attachedVolumeId: null },
-                                select: { id: true, number: true, name: true, releaseDate: true },
+                                select: { id: true, number: true, name: true, releaseDate: true, filePath: true },
                             });
                         } catch (e) {
                             Logger.log(`[Match Series] Could not read the series' issues for ${file}: ${getErrorMessage(e)}`, 'warn');
@@ -586,6 +642,20 @@ export async function POST(request: Request) {
 
                     const oldFilePath = path.join(activeFolderPath, file);
                     const newFilePath = path.join(activeFolderPath, newFileName);
+
+                    // #293 (Tobechukwu-Njoku): the issue already holds its own file, under another name
+                    // than this one would get (a year token, an older pattern). Only the new name was
+                    // checked, so the row was repointed at this copy and its file lost its row, with 0
+                    // conflicts reported. It's a duplicate now: the row keeps its file, this copy isn't
+                    // filed (a loose file goes back where it came from) and the reply names the file.
+                    const heldFile = matchedRow?.filePath;
+                    if (matchedRow && heldFile && ![oldFilePath, newFilePath, oldFolderPath].some(p => samePlace(p, heldFile)) && fs.existsSync(heldFile)) {
+                        Logger.log(`[Match Series] Conflict: issue #${matchedRow.number} of "${realName}" already has a file, "${heldFile}"; "${file}" was not filed as a second copy${isFile ? ' and went back to the awaiting-match folder' : ''}.`, 'warn');
+                        conflicts++;
+                        duplicateOf = { issueNumber: matchedRow.number, filePath: heldFile };
+                        if (isFile) { try { await moveFileSafe(oldFilePath, oldFolderPath); } catch (e) {} }
+                        continue;
+                    }
 
                     // 1. Handle OS Rename — never overwrite a different existing file (case-only differences
                     //    are treated as already-correct). On a real collision, leave the duplicate in place,
@@ -718,7 +788,7 @@ export async function POST(request: Request) {
                                     // sidecar cover above is already saved for display.
                                     if (issueCoverEmbed === true) {
                                         const { embedUploadedCoverIntoArchive } = await import('@/lib/pages/insert-cover-core');
-                                        const embedOutcome = await embedUploadedCoverIntoArchive(finalIssueId, (session?.user as any)?.id, 'matcher');
+                                        const embedOutcome = await embedUploadedCoverIntoArchive(finalIssueId, session?.user?.id, 'matcher');
                                         if (!embedOutcome.ok) {
                                             Logger.log(`[Match Series] Cover saved but embedding into the archive failed for ${finalIssueId}: ${embedOutcome.error}`, 'warn');
                                         }
@@ -804,26 +874,26 @@ export async function POST(request: Request) {
         // anything; it only added a second writer to race against. Removed rather than locked.
         //
         // Cost of removing it: this admin edit (SeriesGroup/Universe/Description/etc.) now only
-        // reaches the files on METADATA_SYNC's own embed -- which doesn't happen if that fetch fails,
-        // or if a sync for this series is already in flight and this one gets skipped (metadata.rs's
-        // own in-progress guard). In either case the edit is saved in the DB but waits for the next
-        // successful sync/embed to actually land in the files. A per-file lock in the writer, so a
-        // dedicated embed job could safely coexist with METADATA_SYNC's, would close that gap.
-    } catch (e: any) {
-        Logger.log(`[Match Series] Failed to queue jobs: ${e.message}`, 'warn');
+        // reaches the files on METADATA_SYNC's own embed -- which doesn't happen if that fetch fails;
+        // the edit is then saved in the DB but waits for the next successful sync/embed to land in
+        // the files. A sync for this series already in flight no longer swallows this one (#275):
+        // metadata.rs's in-progress guard queues it, and it runs once the running sync ends, reading
+        // the series fresh and carrying this match's "Write to file" choice.
+    } catch (e) {
+        Logger.log(`[Match Series] Failed to queue jobs: ${getErrorMessage(e)}`, 'warn');
     }
 
     if (conflicts > 0) {
         Logger.log(`[Match Series] Completed with ${conflicts} duplicate-file conflict(s) — left in place, not overwritten.`, 'warn');
     }
 
-    const userId = (session?.user as any)?.id;
+    const userId = session?.user?.id;
     if (userId) {
         await AuditLogger.log('MATCH_SERIES', { oldPath: oldFolderPath, newPath: activeFolderPath, conflicts }, userId);
     }
 
     revalidateTag('library'); revalidatePath('/library'); revalidatePath('/library/series');
-    return NextResponse.json({ success: true, newPath: activeFolderPath, metadataId: targetMetaId, conflicts, requestsClosed });
+    return NextResponse.json({ success: true, newPath: activeFolderPath, metadataId: targetMetaId, conflicts, requestsClosed, ...(duplicateOf ? { duplicateOf } : {}) } satisfies MatchSeriesOk);
 
   } catch (error: unknown) {
     Logger.log(`[Match Series API] Error: ${getErrorMessage(error)}`, 'error');

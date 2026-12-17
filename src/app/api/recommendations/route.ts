@@ -6,18 +6,19 @@ import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { getErrorMessage } from '@/lib/utils/error';
 import { Logger } from '@/lib/logger';
 import { getAccessibleLibraryIds, seriesAccessWhere } from '@/lib/library-access';
+import type { RecommendationsPayload } from '@/types/api/shelves';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(request: Request) {
+export async function GET(_request: Request) {
     const authOptions = await getAuthOptions();
     const session = await getServerSession(authOptions);
-    const userId = (session?.user as any)?.id;
+    const userId = session?.user?.id;
 
     if (!userId) return NextResponse.json({ series: [], basedOn: null });
 
     // Per-library access: only recommend series from libraries the user has been granted.
-    const accessibleLibs = await getAccessibleLibraryIds(userId, (session?.user as any)?.role);
+    const accessibleLibs = await getAccessibleLibraryIds(userId, session?.user?.role);
 
     try {
         // Seed rotation: collapse the last reads to DISTINCT series and pick by day bucket, so the
@@ -129,7 +130,7 @@ export async function GET(request: Request) {
             };
         });
 
-        return NextResponse.json({ series: formatted, basedOn: seedRead.issue.series.name });
+        return NextResponse.json({ series: formatted, basedOn: seedRead.issue.series.name } satisfies RecommendationsPayload);
 
     } catch (error: unknown) {
         Logger.log(`[Recommendations API] Error: ${getErrorMessage(error)}`, 'error');

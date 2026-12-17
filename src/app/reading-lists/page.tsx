@@ -4,11 +4,13 @@
 import { deDate } from "@/lib/date-de"
 import { requestListItem } from "@/lib/request-list-item"
 import { RequestSearch } from "@/components/request-search"
-import { useState, useEffect, Suspense } from "react"
+import { useState, useEffect, useRef, Suspense } from "react"
+import { getErrorMessage } from "@/lib/utils/error"
+import type { ReadingListSummary } from "@/types/api/reading-lists"
 import { useSession } from "next-auth/react"
 import { AllSources, BatcaveButton, GetComicsButton, RequestIconButton } from "@/components/batcave-button"
 import { useSearchParams } from "next/navigation"
-import { DragDropContext, Droppable, Draggable } from "@hello-pangea/dnd"
+import { DragDropContext, Droppable, Draggable, type DropResult } from "@hello-pangea/dnd"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
@@ -19,8 +21,8 @@ import { useToast } from "@/components/ui/use-toast"
 import { copyText } from "@/lib/utils/clipboard"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import {
-    BookOpen, Trash2, Plus, GripVertical, Loader2, Image as ImageIcon,
-    ArrowLeft, ListOrdered, Calendar, Minus, FolderOpen, CloudDownload,
+    BookOpen, Trash2, Plus, GripVertical, Loader2, 
+    ArrowLeft, ListOrdered, Minus, FolderOpen, CloudDownload,
     Check, DownloadCloud, Sparkles, Globe, ExternalLink, Share2, Info,
     ChevronDown, LayoutList, List, RefreshCw, Star, User as UserIcon
 } from "lucide-react"
@@ -32,6 +34,8 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ReadingListPicker } from "@/components/reading-list-picker"
 import { nextInList } from "@/lib/reading-list-next"
 import { SeriesLink } from "@/components/series-link"
+
+type ListSeries = { id: string; name: string; folderPath: string | null; metadataId: string | null; metadataSource: string | null }
 
 // Fork: series an entry belongs to, also when the issue is not in the library ("Catwoman (2011) #47" -> "Catwoman (2011)")
 const seriesOfItem = (item: any): string => item.issue?.series
@@ -206,15 +210,31 @@ function ReadingListsContent() {
   // Fork: compact table in reading order (default) or the drag & drop list for reordering
   const [viewMode, setViewMode] = useState<'table' | 'flat'>('table')
 
+  // #270: the list on screen, as the ?id= effect below needs it without re-running on it.
+  const activeListIdRef = useRef<string | null>(null)
+
   useEffect(() => {
     setIsMounted(true)
-    fetchLists(paramId)
+    // #270: an ?id= this page wrote itself, for the list already open, needs no reload.
+    if (!paramId || paramId !== activeListIdRef.current) fetchLists(paramId)
 
     const savedRequests = localStorage.getItem('omnibus_requested_issues');
     if (savedRequests) {
         try { setRequestedIds(new Set(JSON.parse(savedRequests))); } catch (e) {}
     }
+    // Only when ?id= changes (#270). fetchLists also reads the open list (it picks the first list
+    // only when none is open), but it's a new function every render: listing it would reload the
+    // lists on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paramId])
+
+  // #270: the open list goes in the address (replacing, not adding, a history entry), so Back from
+  // the reader - or a reload - opens this list again instead of the first one.
+  useEffect(() => {
+    activeListIdRef.current = activeListId
+    if (!activeListId || new URLSearchParams(window.location.search).get('id') === activeListId) return
+    window.history.replaceState(null, '', `?id=${encodeURIComponent(activeListId)}`)
+  }, [activeListId])
 
   useEffect(() => {
     if (!activeListId) { setActiveDetail(null); return; }
@@ -247,7 +267,7 @@ function ReadingListsContent() {
       setFavoriteIds(favorites)
       if (!selectId && !activeListId) selectId = favorites[0] || null
       if (res.ok) {
-        const data = await res.json()
+        const data: ReadingListSummary[] = await res.json()
         setLists(data)
         setDetailNonce(n => n + 1) // reload the open list too (callers refetch after changing it)
         if (selectId && data.find((l:any) => l.id === selectId)) {
@@ -316,8 +336,8 @@ function ReadingListsContent() {
           } else {
               throw new Error(data.error);
           }
-      } catch (e: any) {
-          toast({ title: "Auto-Build Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Auto-Build Failed", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsAutoBuilding(false);
       }
@@ -356,7 +376,7 @@ function ReadingListsContent() {
       if (!activeList || isRefreshingList) return;
       setIsRefreshingList(true);
       try {
-          const uniqueSeries = new Map<string, any>();
+          const uniqueSeries = new Map<string, ListSeries>();
           if (isAdmin) {
               for (const item of activeList.items) {
                   const s = item.issue?.series;
@@ -400,7 +420,7 @@ function ReadingListsContent() {
   }
 
   // Per-row admin resync for a linked series (one live provider call via refresh-series).
-  const handleResyncSeries = async (series: any) => {
+  const handleResyncSeries = async (series: ListSeries) => {
       if (!series?.metadataId || resyncingSeriesIds.has(series.id)) return;
       setResyncingSeriesIds(prev => new Set(prev).add(series.id));
       try {
@@ -416,8 +436,8 @@ function ReadingListsContent() {
               const data = await res.json().catch(() => ({}));
               toast({ title: "Resync failed", description: data.error || "Request failed", variant: "destructive" });
           }
-      } catch (e: any) {
-          toast({ title: "Resync failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Resync failed", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setResyncingSeriesIds(prev => { const next = new Set(prev); next.delete(series.id); return next; });
       }
@@ -454,8 +474,8 @@ function ReadingListsContent() {
           } else {
               throw new Error(data.error);
           }
-      } catch (e: any) {
-          toast({ title: "Import Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Import Failed", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsImportingCsv(false);
       }
@@ -489,8 +509,8 @@ function ReadingListsContent() {
           } else {
               throw new Error(data.error);
           }
-      } catch (e: any) {
-          toast({ title: "Import Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Import Failed", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsImportingCbl(false);
       }
@@ -824,8 +844,8 @@ function ReadingListsContent() {
                                       variant="outline"
                                       className="h-10 sm:h-auto font-bold border-border"
                                       onClick={async () => {
-                                          if ((activeList as any).shareId) {
-                                              const url = `${window.location.origin}/reading-lists/shared/${(activeList as any).shareId}`;
+                                          if (activeList.shareId) {
+                                              const url = `${window.location.origin}/reading-lists/shared/${activeList.shareId}`;
                                               if (await copyText(url)) toast({ title: "Link Copied!" });
                                               else toast({ title: "Copy failed", description: url, variant: "destructive" });
                                           } else {
@@ -833,7 +853,7 @@ function ReadingListsContent() {
                                           }
                                       }}
                                   >
-                                      <Share2 className="w-4 h-4 mr-2" /> {(activeList as any).shareId ? "Copy Link" : "Share"}
+                                      <Share2 className="w-4 h-4 mr-2" /> {activeList.shareId ? "Copy Link" : "Share"}
                                   </Button>
 
                                   {missingItems.length > 0 && (
@@ -930,7 +950,7 @@ function ReadingListsContent() {
                     <div className="text-center py-20 border-2 border-dashed rounded-xl border-border bg-muted/30">
                         <BookOpen className="w-12 h-12 mx-auto text-muted-foreground/50 mb-3" />
                         <h3 className="text-lg font-bold text-foreground">This list is empty</h3>
-                        <p className="text-sm text-muted-foreground mt-1">Navigate to any series and use the "Add to List" button on an issue.</p>
+                        <p className="text-sm text-muted-foreground mt-1">Navigate to any series and use the &quot;Add to List&quot; button on an issue.</p>
                     </div>
                   ) : viewMode === 'table' ? (
                       /* Fork: one compact row per entry, in reading order */
@@ -999,9 +1019,10 @@ function ReadingListsContent() {
                                               return (
                                                   <Draggable key={item.id} draggableId={item.id} index={index}>
                                                       {(provided, snapshot) => (
-                                                          <div 
-                                                              ref={provided.innerRef} 
-                                                              {...provided.draggableProps} 
+                                                          <div
+                                                              ref={provided.innerRef}
+                                                              {...provided.draggableProps}
+                                                              data-item-id={item.id}
                                                               className={`flex items-center gap-4 p-3 bg-muted/50 border border-dashed rounded-xl opacity-80 transition-all ${snapshot.isDragging ? 'shadow-xl scale-[1.02] border-primary z-50 bg-background' : 'border-border'}`}
                                                           >
                                                               <div {...provided.dragHandleProps} className="px-2 py-4 text-muted-foreground hover:text-primary cursor-grab active:cursor-grabbing">
@@ -1009,7 +1030,7 @@ function ReadingListsContent() {
                                                               </div>
                                                               
                                                               <div className="w-12 h-16 shrink-0 rounded overflow-hidden bg-muted border border-border flex items-center justify-center grayscale">
-                                                                  <img src={coverUrl} className="w-full h-full object-cover" alt="" />
+                                                                  <img loading="lazy" decoding="async" src={coverUrl} className="w-full h-full object-cover" alt="" />
                                                               </div>
 
                                                               <div className="flex-1 min-w-0">
@@ -1034,6 +1055,7 @@ function ReadingListsContent() {
                                               );
                                           }
 
+                                          // A linked item: its issue always comes with its series (series! below).
                                           return (
                                               <Draggable key={item.id} draggableId={item.id} index={index}>
                                                   {(provided, snapshot) => (
@@ -1064,8 +1086,8 @@ function ReadingListsContent() {
 
                                                           <div className="flex items-center gap-2 shrink-0 pr-2">
                                                               {isAdmin && (
-                                                                  <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-primary hidden sm:flex" title={`Resync metadata for ${series.name}`} onClick={() => handleResyncSeries(series)} disabled={resyncingSeriesIds.has(series.id)}>
-                                                                      {resyncingSeriesIds.has(series.id) ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
+                                                                  <Button variant="ghost" size="icon" className="h-8 w-8 text-muted-foreground hover:text-primary hidden sm:flex" title={`Resync metadata for ${series!.name}`} onClick={() => handleResyncSeries(series!)} disabled={resyncingSeriesIds.has(series!.id)}>
+                                                                      {resyncingSeriesIds.has(series!.id) ?<Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
                                                                   </Button>
                                                               )}
                                                               <Button size="sm" asChild className="h-8 shadow-sm font-bold bg-primary hover:bg-primary/90 text-primary-foreground">
@@ -1139,12 +1161,12 @@ function ReadingListsContent() {
                     <Label>Description (Optional)</Label>
                     <Input placeholder="e.g. A custom list of great stories." value={newListDesc} onChange={e => setNewListDesc(e.target.value)} className="bg-background border-border" />
                 </div>
-                {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 mt-2 p-3 bg-muted border border-border rounded-lg">
                         <Switch id="global-toggle" checked={isGlobal} onCheckedChange={setIsGlobal} />
                         <div className="grid gap-0.5">
                             <Label htmlFor="global-toggle" className="font-bold cursor-pointer">Make public for all users</Label>
-                            <p className="text-[10px] text-muted-foreground">Global lists appear on every user's profile.</p>
+                            <p className="text-[10px] text-muted-foreground">Global lists appear on every user&apos;s profile.</p>
                         </div>
                     </div>
                 )}
@@ -1198,7 +1220,7 @@ function ReadingListsContent() {
                         : "Find the ID in the URL of the event on Metron.Cloud (e.g. /arc/52/)"}
                 </p>
 
-                {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="auto-global-toggle" checked={autoBuildGlobal} onCheckedChange={setAutoBuildGlobal} />
                         <div className="grid gap-0.5">
@@ -1208,12 +1230,12 @@ function ReadingListsContent() {
                     </div>
                 )}
 
-                {(isAdmin || (session?.user as any)?.canRequest) && (
+                {(isAdmin || session?.user?.canRequest) && (
                     <div className="flex items-center gap-3 mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="auto-add-missing-toggle" checked={autoBuildAddMissing} onCheckedChange={setAutoBuildAddMissing} />
                         <div className="grid gap-0.5">
                             <Label htmlFor="auto-add-missing-toggle" className="font-bold cursor-pointer">Add missing series to my library</Label>
-                            <p className="text-[10px] text-muted-foreground">Series from this arc you don't own at all are added metadata-only and monitored. Nothing downloads now, but future releases auto-download like any monitored series.</p>
+                            <p className="text-[10px] text-muted-foreground">Series from this arc you don&apos;t own at all are added metadata-only and monitored. Nothing downloads now, but future releases auto-download like any monitored series.</p>
                         </div>
                     </div>
                 )}
@@ -1272,7 +1294,7 @@ function ReadingListsContent() {
                     />
                 </div>
 
-                {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="csv-global-toggle" checked={csvIsGlobal} onCheckedChange={setCsvIsGlobal} />
                         <div className="grid gap-0.5">
@@ -1363,7 +1385,7 @@ function ReadingListsContent() {
                     />
                 </div>
 
-                {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 mt-2 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="cbl-global-toggle" checked={cblIsGlobal} onCheckedChange={setCblIsGlobal} />
                         <div className="grid gap-0.5">
@@ -1405,7 +1427,7 @@ function ReadingListsContent() {
                           <p className="text-[10px] text-muted-foreground">Omnibus will queue missing titles for download.</p>
                       </div>
                   </div>
-                  {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                  {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="anilist-global-toggle" checked={aniListIsGlobal} onCheckedChange={setAniListIsGlobal} />
                         <div className="grid gap-0.5">
@@ -1447,7 +1469,7 @@ function ReadingListsContent() {
                           <p className="text-[10px] text-muted-foreground">Omnibus will queue missing titles for download.</p>
                       </div>
                   </div>
-                  {(isAdmin || (session?.user as any)?.canCreateGlobalLists) && (
+                  {(isAdmin || session?.user?.canCreateGlobalLists) && (
                     <div className="flex items-center gap-3 p-3 bg-primary/5 border border-primary/20 rounded-lg">
                         <Switch id="mal-global-toggle" checked={malIsGlobal} onCheckedChange={setMalIsGlobal} />
                         <div className="grid gap-0.5">

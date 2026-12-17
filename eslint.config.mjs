@@ -17,7 +17,9 @@ const eslintConfig = [
   ...compat.extends("next/core-web-vitals", "next/typescript"),
   {
     // Preserve eslint-config-next's default ignores under flat config.
-    ignores: [".next/**", "out/**", "build/**", "next-env.d.ts"],
+    // `.claude/` holds local session notes, lab scripts and old backup copies of app files - not app
+    // code, never shipped (vitest.config.ts excludes it too), so its findings only bury the real ones.
+    ignores: [".next/**", "out/**", "build/**", "next-env.d.ts", ".claude/**"],
   },
   {
     // Pragmatic relaxation of stock next/typescript strictness. This codebase uses `any` pervasively
@@ -32,14 +34,31 @@ const eslintConfig = [
         varsIgnorePattern: "^_",
         // Don't flag unused `catch (e)` bindings — `catch (e) {}` is idiomatic and not dead code.
         caughtErrors: "none",
+        // `const { password, ...safeUser } = user` names a field in order to leave it out.
+        ignoreRestSiblings: true,
       }],
       "react/no-unescaped-entities": "warn",
+      // Off on purpose (beta.018): next/image doesn't fit how Omnibus serves images. Its optimizer
+      // fetches each image on the server WITHOUT the viewer's cookies, so every library cover
+      // (/api/library/cover, a signed-in route) would come back 401; that route already makes its
+      // own resized WebP thumbnails (?w=, src/lib/utils/cover-url.ts), and reader pages shouldn't be
+      // re-encoded on the server. The rest are provider URLs (no `images` allow-list here) and
+      // data:/blob: previews. With `unoptimized` it renders the same <img> and only adds layout rules.
+      "@next/next/no-img-element": "off",
     },
   },
   {
     // Standalone CommonJS Node scripts (src/scripts/*.js) legitimately use require().
     files: ["**/*.js", "**/*.cjs"],
     rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
+  {
+    // Tests (beta.020): `any` is allowed. Nearly all of it is mocks and partial fixtures - a Prisma row
+    // with only the three fields a test needs - where a typed version would need an `as never` cast
+    // anyway and say nothing more. Every other rule still applies to tests; the app's own code keeps
+    // the `any` warning.
+    files: ["__tests__/**"],
+    rules: { "@typescript-eslint/no-explicit-any": "off" },
   },
 ];
 

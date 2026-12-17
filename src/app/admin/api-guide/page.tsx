@@ -10,6 +10,7 @@ import { ArrowLeft, Webhook, Terminal, Copy, Check, FileJson, Play, Loader2, X }
 import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
 import { copyText } from "@/lib/utils/clipboard"
+import { errorMessageOr } from '@/lib/utils/error';
 
 export default function ApiGuidePage() {
   const [copied, setCopied] = useState(false);
@@ -41,8 +42,8 @@ export default function ApiGuidePage() {
       });
       const data = await res.json().catch(() => ({ error: "The endpoint did not return JSON." }));
       setTestResult({ status: res.status, body: JSON.stringify(data, null, 2) });
-    } catch (e: any) {
-      setTestResult({ status: null, body: JSON.stringify({ error: e.message || "Failed to reach endpoint." }, null, 2) });
+    } catch (e) {
+      setTestResult({ status: null, body: JSON.stringify({ error: errorMessageOr(e, "Failed to reach endpoint.") }, null, 2) });
     } finally {
       setIsTesting(false);
     }
@@ -135,7 +136,7 @@ export default function ApiGuidePage() {
         <CardContent className="space-y-4">
             <div className="bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/50 p-4 rounded-lg">
                 <p className="text-sm text-amber-800 dark:text-amber-400 font-medium">
-                    <strong>Note:</strong> Due to Homepage's strict YAML parsing logic for custom APIs, you must use the nested field mapping syntax <code className="bg-amber-100 dark:bg-amber-900/50 px-1 rounded font-mono">field: &#123; data: key &#125;</code> as shown in the example below.
+                    <strong>Note:</strong> Due to Homepage&apos;s strict YAML parsing logic for custom APIs, you must use the nested field mapping syntax <code className="bg-amber-100 dark:bg-amber-900/50 px-1 rounded font-mono">field: &#123; data: key &#125;</code> as shown in the example below.
                 </p>
             </div>
             

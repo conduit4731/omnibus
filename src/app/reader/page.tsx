@@ -16,6 +16,29 @@ import { useToast } from "@/components/ui/use-toast"
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { readerHref, nextInList } from "@/lib/reading-list-nav"
+import { getErrorMessage } from '@/lib/utils/error';
+import type { BookmarksResponse } from '@/types/api/bookmarks';
+import type { LibraryIssueDetailReply } from '@/types/api/library-issue';
+import type { SeriesReply } from '@/types/api/series';
+
+// In-reader tagging (#199 round 2, concept by CapitanoNemo78; admin-only): note characters,
+// teams, locations, and credits spotted while reading. Nothing saves per-tag — additions
+// accumulate and are written ONCE on close via the existing PATCH /api/library/issue (which
+// also queues the ComicInfo.xml embed), so a six-tag session costs one archive rewrite, not six.
+// Categories map 1:1 onto the route's ARRAY_FIELDS whitelist — all eleven ComicInfo credit and
+// appearance roles since inker/editor/translator gained per-issue columns (Call-3 Beta A).
+// Module-level: fixed data, so the hooks that use them don't list them as dependencies.
+const TAG_CATEGORY_LABELS = {
+  characters: 'Character', teams: 'Team', locations: 'Location',
+  writers: 'Writer', artists: 'Penciller', inker: 'Inker', coverArtists: 'Cover Artist',
+  colorists: 'Colorist', letterers: 'Letterer', editor: 'Editor', translator: 'Translator',
+} as const;
+type TagCategory = keyof typeof TAG_CATEGORY_LABELS;
+const emptyPendingTags = (): Record<TagCategory, string[]> => ({
+  characters: [], teams: [], locations: [], writers: [], artists: [], inker: [],
+  coverArtists: [], colorists: [], letterers: [], editor: [], translator: [],
+});
 
 // Fork: Batcave's reader look — top bar height, magnifier size and power
 const BAR_H = 54;
@@ -64,7 +87,9 @@ function ReaderContent() {
   const filePath = searchParams.get('path');
   const seriesPath = searchParams.get('series');
   const pageParam = searchParams.get('page'); // Support linking directly to a bookmarked page
-  const listId = searchParams.get('list'); // Opened from a reading list: "next issue" follows the list, not the series
+  // #270: opened from a Reading List - the list and the entry, so "next" follows the list.
+  const listId = searchParams.get('list');
+  const listItemId = searchParams.get('item');
   const { toast } = useToast();
 
   const [pages, setPages] = useState<string[]>([]);
@@ -91,22 +116,7 @@ function ReaderContent() {
   const exitAfterManagerRef = useRef(false);
   const managerAppliedRef = useRef(false);
 
-  // In-reader tagging (#199 round 2, concept by CapitanoNemo78; admin-only): note characters,
-  // teams, locations, and credits spotted while reading. Nothing saves per-tag — additions
-  // accumulate and are written ONCE on close via the existing PATCH /api/library/issue (which
-  // also queues the ComicInfo.xml embed), so a six-tag session costs one archive rewrite, not six.
-  // Categories map 1:1 onto the route's ARRAY_FIELDS whitelist — all eleven ComicInfo credit and
-  // appearance roles since inker/editor/translator gained per-issue columns (Call-3 Beta A).
-  const TAG_CATEGORY_LABELS = {
-    characters: 'Character', teams: 'Team', locations: 'Location',
-    writers: 'Writer', artists: 'Penciller', inker: 'Inker', coverArtists: 'Cover Artist',
-    colorists: 'Colorist', letterers: 'Letterer', editor: 'Editor', translator: 'Translator',
-  } as const;
-  type TagCategory = keyof typeof TAG_CATEGORY_LABELS;
-  const emptyPendingTags = (): Record<TagCategory, string[]> => ({
-    characters: [], teams: [], locations: [], writers: [], artists: [], inker: [],
-    coverArtists: [], colorists: [], letterers: [], editor: [], translator: [],
-  });
+  // In-reader tagging (#199 round 2): the categories and the empty set live above the component.
   const [pendingTags, setPendingTags] = useState<Record<TagCategory, string[]>>(emptyPendingTags());
   const [tagDialogOpen, setTagDialogOpen] = useState(false);
   const [tagCategory, setTagCategory] = useState<TagCategory>('characters');
@@ -133,10 +143,10 @@ function ReaderContent() {
     setIsSavingTags(true);
     try {
       const res = await fetch(`/api/library/issue?id=${issueId}`, { headers: getAuthHeaders() });
-      const current = await res.json();
+      const current: LibraryIssueDetailReply = await res.json();
       if (!res.ok || current.error) throw new Error(current.error || "Couldn't load current issue metadata");
 
-      const payload: Record<string, any> = { issueId };
+      const payload: Record<string, unknown> = { issueId };
       (Object.keys(TAG_CATEGORY_LABELS) as TagCategory[]).forEach(cat => {
         if (pendingTags[cat].length === 0) return;
         const base: string[] = Array.isArray(current[cat]) ? current[cat] : [];
@@ -160,12 +170,13 @@ function ReaderContent() {
           : "Saved to the library."
       });
       setPendingTags(emptyPendingTags());
-    } catch (e: any) {
-      toast({ title: "Couldn't save tags", description: e.message, variant: "destructive" });
+    } catch (e) {
+      toast({ title: "Couldn't save tags", description: getErrorMessage(e), variant: "destructive" });
     } finally {
       setIsSavingTags(false);
     }
-    // TAG_CATEGORY_LABELS/emptyPendingTags are stable-shape locals, not reactive state.
+    // getAuthHeaders is a stable useCallback declared further down: listing it here would read it
+    // before its declaration (a render-time error), so the rule is told to leave it out.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isAdmin, issueId, pendingTagCount, pendingTags, toast]);
 
@@ -231,7 +242,19 @@ function ReaderContent() {
   const zHeld = useRef(false);
   const [lens, setLens] = useState<{ x: number, y: number, src: string, w: number, h: number, bx: number, by: number } | null>(null);
 
-  const [nextIssue, setNextIssue] = useState<{ path: string, name: string, series: string } | null>(null);
+  // Where "next" goes: the series' next issue, or (#270) the list's next entry - `list` names the list
+  // for the button and the toast, `skipped` the entries passed over that aren't in the library.
+  const [nextIssue, setNextIssue] = useState<{ href: string, name: string, list?: { name: string, skipped: number } } | null>(null);
+
+  // #270: the page last written to /api/progress (or the one the issue opened at), so Close can write
+  // a page turn the 1.5 s debounce hadn't sent yet - and only that.
+  const syncedPageRef = useRef<number | null>(null);
+
+  // The issue was finished when it opened. It opens at page 1, and the progress API counts page 1 as
+  // not finished, so the sync below writes nothing until a page is turned (a re-read) - opening a
+  // finished issue just to look used to mark it unread about two seconds later.
+  const openedFinishedRef = useRef(false);
+
   const [prevIssue, setPrevIssue] = useState<{ path: string, name: string, series: string } | null>(null);
   const nextIssueHref = (n: { path: string, series: string }) =>
     `/reader?path=${encodeURIComponent(n.path)}&series=${encodeURIComponent(n.series)}${listId ? `&list=${encodeURIComponent(listId)}` : ''}`;
@@ -267,19 +290,35 @@ function ReaderContent() {
     });
   };
 
+  // #270: the debounced progress sync is cancelled when the reader unmounts, so a page turned just
+  // before Close used to be lost - and a Reading List's Continue point came back one issue behind.
+  // Writes the page on screen if it isn't the one last written (or opened at); nothing otherwise, so
+  // opening a finished issue and closing it again leaves it finished.
+  const flushProgress = useCallback(async () => {
+    if (!isReadyToSync || !filePath || pages.length === 0 || syncedPageRef.current === currentIndex) return;
+    syncedPageRef.current = currentIndex;
+    await fetch('/api/progress', {
+        method: 'POST',
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ filePath, currentPage: currentIndex, totalPages: pages.length })
+    }).catch(() => {});
+  }, [isReadyToSync, filePath, pages.length, currentIndex, getAuthHeaders]);
+
   // Close intercept: pending tags save silently first (#199 round 2 — additive and non-destructive,
-  // so no review step needed; a failed save toasts but never traps the user in the reader). Flagged
-  // pages then go through the Page Manager for explicit confirm; the exit continues when the manager
-  // closes. No flags → plain exit. useCallback so the Escape handler always calls the current version.
+  // so no review step needed; a failed save toasts but never traps the user in the reader), then the
+  // page you're on (#270). Flagged pages then go through the Page Manager for explicit confirm; the
+  // exit continues when the manager closes. No flags → plain exit. useCallback so the Escape handler
+  // always calls the current version.
   const handleReaderClose = useCallback(async () => {
     await savePendingTagsIfAny();
+    await flushProgress();
     if (isAdmin && issueId && filePath && flaggedPages.size > 0) {
       exitAfterManagerRef.current = true;
       setPageManagerOpen(true);
       return;
     }
     router.back();
-  }, [savePendingTagsIfAny, isAdmin, issueId, filePath, flaggedPages, router]);
+  }, [savePendingTagsIfAny, flushProgress, isAdmin, issueId, filePath, flaggedPages, router]);
 
   const handleManagerOpenChange = (open: boolean) => {
     setPageManagerOpen(open);
@@ -301,7 +340,13 @@ function ReaderContent() {
   useEffect(() => {
     if (!filePath) return;
     setLoading(true);
-    
+    // Progress syncing starts half a second after the issue loads. That timer belongs to this load: it
+    // is cancelled when the reader closes or moves to another issue, and a load that settles after that
+    // starts none. Until beta.043 neither held - the Jobs page's twin fired after a test file's jsdom
+    // teardown and failed a whole CI run.
+    let alive = true;
+    let readyTimer: ReturnType<typeof setTimeout> | undefined;
+
     // Reset reader state immediately when navigating to a new issue
     setCurrentIndex(0);
     setIsReadyToSync(false);
@@ -310,31 +355,50 @@ function ReaderContent() {
     setFlaggedPages(new Set());
     setPendingTags(emptyPendingTags());
     setIssueId(null);
-    
+    syncedPageRef.current = null;
+    openedFinishedRef.current = false;
+
     Promise.all([
       fetch(`/api/reader/pages?path=${encodeURIComponent(filePath)}`).then(res => res.json()),
       fetch(`/api/progress?path=${encodeURIComponent(filePath)}`, { headers: getAuthHeaders() }).then(res => res.json()),
-      fetch(`/api/progress/bookmark?path=${encodeURIComponent(filePath)}`, { headers: getAuthHeaders() }).then(res => res.ok ? res.json() : { bookmarks: [] }),
-      seriesPath ? fetch(`/api/library/series?path=${encodeURIComponent(seriesPath)}`, { headers: getAuthHeaders() }).then(res => res.json()) : Promise.resolve(null),
+      fetch(`/api/progress/bookmarks?path=${encodeURIComponent(filePath)}`, { headers: getAuthHeaders() }).then((res): Promise<BookmarksResponse> | BookmarksResponse => res.ok ? res.json() : { bookmarks: [] }),
+      seriesPath ? fetch(`/api/library/series?path=${encodeURIComponent(seriesPath)}`, { headers: getAuthHeaders() }).then((res): Promise<SeriesReply> => res.json()) : Promise.resolve(null),
+      // #270: the Reading List it was opened from - its items in reading order, only what this user
+      // may see. A list that is gone or no longer visible just means the series decides "next".
       listId ? fetch(`/api/reading-lists?id=${encodeURIComponent(listId)}`).then(res => res.ok ? res.json() : null).catch(() => null) : Promise.resolve(null)
     ])
       .then(([pageData, progressData, bookmarkData, seriesData, listData]) => {
         if (pageData.error) throw new Error(pageData.error);
         setPages(pageData.pages);
-        
+
         if (bookmarkData.bookmarks) {
-            setBookmarks(bookmarkData.bookmarks.map((b: any) => b.pageIndex));
+            setBookmarks(bookmarkData.bookmarks.map((b) => b.pageIndex));
         }
 
-        if (seriesData && seriesData.downloadedIssues) {
-            if (seriesData.isManga) setSettings(s => ({ ...s, readingMode: 'rtl' }));
+        if (seriesData && seriesData.downloadedIssues && seriesData.isManga) setSettings(s => ({ ...s, readingMode: 'rtl' }));
+
+        // #270: opened from a list that still holds this file → the list decides what's next, from any
+        // series, and its last entry you have a file for is the end even when the series goes on.
+        type ListEntry = { id: string, issue: { filePath: string | null, number: string, series: { name: string, folderPath: string | null } | null } | null };
+        const inList = listId && listData && Array.isArray(listData.items)
+            ? nextInList(listData.items as ListEntry[], { itemId: listItemId, filePath })
+            : null;
+        if (listId && inList?.found) {
+            const next = inList.next;
+            setNextIssue(next?.issue?.filePath ? {
+                href: readerHref(next.issue.filePath, next.issue.series?.folderPath, { listId, itemId: next.id }),
+                name: `${next.issue.series?.name ?? 'Issue'} #${next.issue.number}`,
+                list: { name: String(listData.name || 'the list'), skipped: inList.skipped },
+            } : null);
+        } else if (seriesPath && seriesData && seriesData.downloadedIssues) {
             // #203: annuals read AFTER the main run — same order as the series page and OPDS, so
             // "next issue" from the run's finale is Annual #1, not a mid-run jump.
             const sortedIssues = [...seriesData.downloadedIssues].sort((a, b) =>
-                (((a as any).isAnnual ? 1 : 0) - ((b as any).isAnnual ? 1 : 0)) || ((a.parsedNum ?? 0) - (b.parsedNum ?? 0)));
-            const currentIdx = sortedIssues.findIndex((issue: any) => issue.fullPath === filePath);
+                ((a.isAnnual ? 1 : 0) - (b.isAnnual ? 1 : 0)) || ((a.parsedNum ?? 0) - (b.parsedNum ?? 0)));
+            const currentIdx = sortedIssues.findIndex((issue) => issue.fullPath === filePath);
             if (currentIdx > -1 && currentIdx < sortedIssues.length - 1) {
-                setNextIssue({ path: sortedIssues[currentIdx + 1].fullPath, name: sortedIssues[currentIdx + 1].name, series: seriesPath! });
+                const next = sortedIssues[currentIdx + 1];
+                setNextIssue({ href: readerHref(next.fullPath, seriesPath), name: next.name });
             } else {
                 setNextIssue(null); // Ensure we clear it if it's the last issue
             }
@@ -343,12 +407,10 @@ function ReaderContent() {
             setNextIssue(null);
             setPrevIssue(null);
         }
-        // Reading list: the next unread entry after this one that has a file, whatever its series
+        // Fork: "previous issue" follows the reading list too ("next" is upstream's #270 above)
         const listItems: any[] = listData?.items || [];
         const listIdx = listItems.findIndex(i => i.issue?.filePath === filePath);
         if (listIdx > -1) {
-            const next = listItems.slice(listIdx + 1).find(i => i.issue?.filePath && i.issue.series?.folderPath && !i.progress?.isCompleted);
-            setNextIssue(next ? { path: next.issue.filePath, name: `${next.issue.series.name} #${next.issue.number}`, series: next.issue.series.folderPath } : null);
             const prev = listItems.slice(0, listIdx).reverse().find(i => i.issue?.filePath && i.issue.series?.folderPath);
             setPrevIssue(prev ? { path: prev.issue.filePath, name: `${prev.issue.series.name} #${prev.issue.number}`, series: prev.issue.series.folderPath } : null);
         }
@@ -368,34 +430,41 @@ function ReaderContent() {
         }
 
         // Apply progress or URL query param for the specific issue
+        let startPage = 0; // Explicitly start at 0 if no progress exists
         if (pageParam && !isNaN(parseInt(pageParam))) {
-            const requestedPage = Math.min(parseInt(pageParam), pageData.pages.length - 1);
-            setCurrentIndex(requestedPage);
+            startPage = Math.min(parseInt(pageParam), pageData.pages.length - 1);
         } else if (progressData && progressData.currentPage > 0 && !progressData.isCompleted) {
-            const safePage = Math.min(progressData.currentPage, pageData.pages.length - 1);
-            setCurrentIndex(safePage);
-        } else {
-            setCurrentIndex(0); // Explicitly start at 0 if no progress exists
+            startPage = Math.min(progressData.currentPage, pageData.pages.length - 1);
         }
-        
+        setCurrentIndex(startPage);
+        syncedPageRef.current = startPage; // #270: closing on this page has nothing new to write
+        openedFinishedRef.current = !!progressData?.isCompleted;
+
         setIsMarkedRead(progressData?.isCompleted || false);
         setIssueId(progressData?.issueId || null);
-        setTimeout(() => setIsReadyToSync(true), 500);
+        if (alive) readyTimer = setTimeout(() => setIsReadyToSync(true), 500);
       })
       .catch(err => setError(err.message))
       .finally(() => setLoading(false));
-  }, [filePath, seriesPath, pageParam, getAuthHeaders]);
+    return () => {
+      alive = false;
+      if (readyTimer) clearTimeout(readyTimer);
+    };
+  }, [filePath, seriesPath, pageParam, listId, listItemId, getAuthHeaders]);
 
   // Sync Progress
   const unmarkedAtPage = useRef<number | null>(null);
   useEffect(() => {
     if (loading || !isReadyToSync || pages.length === 0) return;
     if (unmarkedAtPage.current !== currentIndex) unmarkedAtPage.current = null; // a page turn ends the unmark
-    
+    // A finished issue stays finished while it's still on the page it opened at (see openedFinishedRef).
+    if (openedFinishedRef.current && currentIndex === syncedPageRef.current) return;
+
     // Automatic bookmark off: no resume position; the last page still finishes the issue when auto-read is on
     if (!settings.autoBookmark && !(settings.autoMarkRead && currentIndex >= pages.length - 2)) return;
     const timer = setTimeout(() => {
         if (unmarkedAtPage.current === currentIndex) return; // unmarked while this save was pending: stays unread
+        syncedPageRef.current = currentIndex;
         fetch('/api/progress', {
             method: 'POST',
             headers: getAuthHeaders(),
@@ -510,25 +579,30 @@ function ReaderContent() {
       toast({ title: "Available Offline", description: "Issue has been fully downloaded to your device." });
   };
 
+  // The route is /api/progress/bookmarks; from v1.0.7-beta.004 until beta.011 the reader called
+  // /api/progress/bookmark, which doesn't exist, and a refused save showed nothing at all.
   const toggleBookmark = async () => {
     const isBookmarked = bookmarks.includes(currentIndex);
     const method = isBookmarked ? 'DELETE' : 'POST';
-    
+
     try {
-        const res = await fetch('/api/progress/bookmark', {
+        const res = await fetch('/api/progress/bookmarks', {
             method,
             headers: getAuthHeaders(),
             body: JSON.stringify({ filePath, pageIndex: currentIndex })
         });
-        
+
         if (res.ok) {
             if (isBookmarked) {
                 setBookmarks(prev => prev.filter(i => i !== currentIndex));
                 toast({ title: "Bookmark Removed" });
             } else {
                 setBookmarks(prev => [...prev, currentIndex]);
-                toast({ title: "Bookmark Added", description: `Saved page ${currentIndex + 1} to your profile.` });
+                toast({ title: "Bookmark Added", description: `Page ${currentIndex + 1} is marked on the page slider.` });
             }
+        } else {
+            const data = await res.json().catch(() => ({}));
+            toast({ title: "Couldn't save the bookmark", description: data.error || `The server answered ${res.status}.`, variant: "destructive" });
         }
     } catch (e) {
         toast({ title: "Error", description: "Failed to update bookmark", variant: "destructive" });
@@ -579,17 +653,20 @@ function ReaderContent() {
         if (settings.autoMarkRead) fetch('/api/progress', {
             method: 'POST',
             headers: getAuthHeaders(),
-            body: JSON.stringify({ 
-                filePath, 
-                currentPage: pages.length, 
-                totalPages: pages.length 
+            body: JSON.stringify({
+                filePath,
+                currentPage: pages.length,
+                totalPages: pages.length
             })
         }).catch(() => {});
 
-        toast({ title: "Loading Next Issue...", description: nextIssue.name });
-        router.replace(nextIssueHref(nextIssue));
+        const skipped = nextIssue.list?.skipped ?? 0;
+        toast(nextIssue.list
+            ? { title: `Next in ${nextIssue.list.name}`, description: `${nextIssue.name}${skipped > 0 ? ` (skipped ${skipped} not in your library)` : ''}` }
+            : { title: "Loading Next Issue...", description: nextIssue.name });
+        // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
+        router.replace(nextIssue.href);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- nextIssueHref only reads listId from the URL
   }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders, settings.autoMarkRead]);
 
   const prevPage = useCallback(() => {
@@ -606,6 +683,7 @@ function ReaderContent() {
       setIsMarkedRead(newStatus);
       // Fork: unmarked on (or near) the last page — the page sync would mark it read again 1.5 s later
       unmarkedAtPage.current = newStatus ? null : currentIndex;
+      syncedPageRef.current = currentIndex; // #270: Close mustn't overwrite the mark with the page on screen
       await fetch('/api/progress', {
           method: 'POST',
           headers: getAuthHeaders(),
@@ -642,7 +720,7 @@ function ReaderContent() {
           setIsMarkedRead(true);
           await fetch('/api/progress', { method: 'POST', headers: getAuthHeaders(), body: JSON.stringify({ filePath, currentPage: pages.length, totalPages: pages.length }) });
       }
-      if (goNext && nextIssue) router.replace(nextIssueHref(nextIssue));
+      if (goNext && nextIssue) router.replace(nextIssue.href);
       else handleReaderClose();
   };
 
@@ -654,7 +732,7 @@ function ReaderContent() {
       const obs = new IntersectionObserver(([e]) => {
           if (!e.isIntersecting) return;
           obs.disconnect();
-          if (settings.autoMarkRead) finishIssue(true); else router.replace(nextIssueHref(nextIssue));
+          if (settings.autoMarkRead) finishIssue(true); else router.replace(nextIssue.href);
       });
       const t = setTimeout(() => obs.observe(el), 1500);  // not while the pages are still loading in at the top
       return () => { clearTimeout(t); obs.disconnect(); };
@@ -864,7 +942,7 @@ function ReaderContent() {
                 <span className="text-[9px] font-semibold uppercase tracking-[0.77px] text-[rgba(235,235,245,0.4)]">Table of contents</span>
                 <span className="truncate max-w-full">{issueName}</span>
             </button>
-            <button type="button" aria-label="Next issue" title={nextIssue?.name} disabled={!nextIssue} onClick={() => nextIssue && router.replace(nextIssueHref(nextIssue))} className="p-1.5 text-[#ffa332] disabled:opacity-30">
+            <button type="button" aria-label="Next issue" title={nextIssue?.name} disabled={!nextIssue} onClick={() => nextIssue && router.replace(nextIssue.href)} className="p-1.5 text-[#ffa332] disabled:opacity-30">
                 <ChevronRight className="w-4 h-4" strokeWidth={3} />
             </button>
         </div>

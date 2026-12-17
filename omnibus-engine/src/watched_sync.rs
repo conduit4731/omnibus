@@ -184,20 +184,76 @@ pub async fn process_watched_folder(db: Db) -> Result<(i32, i32, String)> {
     sweep_folders(db, watched_dir, unmatched_dir).await
 }
 
+/// Every comic file in the watched folder (hidden entries skipped), plus the other files it skipped.
+/// A folder that can't be read fails the sweep.
+fn watched_comic_files(watched_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
+    for entry in crate::walk::parallel(watched_dir) {
+        let path = entry?.path();
+        if path.is_file() {
+            let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+            if matches!(ext.as_str(), "cbz" | "cbr" | "zip" | "rar" | "cb7" | "epub") {
+                files.push(path);
+            } else {
+                skipped.push(path);
+            }
+        }
+    }
+    Ok((files, skipped))
+}
+
+/// How many skipped-file names the summary line lists.
+const SKIPPED_NAMES_SHOWN: usize = 5;
+
+fn escape_log_text(value: &str) -> String {
+    let mut escaped = String::new();
+    for ch in value.chars() {
+        if ch.is_control() || matches!(ch, '\\' | '\u{2028}' | '\u{2029}') {
+            escaped.extend(ch.escape_debug());
+        } else {
+            escaped.push(ch);
+        }
+    }
+    escaped
+}
+
+/// #290: one line per sweep for the files it can't import, or `None` when nothing was skipped.
+fn skipped_summary(skipped: &[PathBuf]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut counts = std::collections::BTreeMap::<String, usize>::new();
+    for path in skipped {
+        let ext = path.extension()
+            .filter(|ext| !ext.is_empty())
+            .map(|ext| ext.to_string_lossy().to_lowercase())
+            .unwrap_or_else(|| "no extension".to_string());
+        *counts.entry(ext).or_default() += 1;
+    }
+    let counts = counts.iter()
+        .map(|(ext, n)| format!("{}: {n}", escape_log_text(ext)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut names = skipped.iter()
+        .take(SKIPPED_NAMES_SHOWN)
+        .map(|path| escape_log_text(&path.file_name().unwrap_or_default().to_string_lossy()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if skipped.len() > SKIPPED_NAMES_SHOWN {
+        names.push_str(&format!(" and {} more", skipped.len() - SKIPPED_NAMES_SHOWN));
+    }
+    let noun = if skipped.len() == 1 { "file" } else { "files" };
+    Some(format!("Skipped {} unsupported {noun} in the watched folder ({counts}): {names}", skipped.len()))
+}
+
 async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Result<(i32, i32, String)> {
     std::fs::create_dir_all(&watched_dir)?;
     std::fs::create_dir_all(&unmatched_dir)?;
 
-    let mut files_to_process = Vec::new();
-    for entry in jwalk::WalkDir::new(&watched_dir) {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_file() {
-            let ext = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-            if matches!(ext.as_str(), "cbz" | "cbr" | "zip" | "rar" | "cb7" | "epub") {
-                files_to_process.push(path);
-            }
-        }
+    let (files_to_process, skipped) = watched_comic_files(Path::new(&watched_dir))?;
+    if let Some(line) = skipped_summary(&skipped) {
+        log::info!("[Watched Sync] {}", line);
     }
 
     if files_to_process.is_empty() {
@@ -309,11 +365,8 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
             // #203: annual domain flag from the file's own signals (Format / Number shape / the
             // ORIGINAL filename — checked before any rename). The number keeps its ComicInfo-only
             // contract above; the flag rides beside it into dedupe + the row.
-            let is_annual = crate::scanner::annual_flag_for_signals(
-                info.format.as_deref(),
-                info.number.as_deref(),
-                &path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
-            );
+            let source_file_name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let is_annual = crate::scanner::annual_flag_for_signals(info.format.as_deref(), info.number.as_deref(), &source_file_name);
             
             let manga_str = info.manga.as_deref().unwrap_or("").to_lowercase();
             let mut is_manga = manga_str == "yes" || manga_str == "yesandrighttoleft";
@@ -350,6 +403,25 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
             } else {
                 ("LOCAL".to_string(), String::new())
             };
+
+            // Per-issue provider ID (parity with metadata-extractor.ts + importer.ts): prefer the
+            // dedicated ComicVineIssueId/MetronIssueId tags, else the numeric id in the <Web> URL
+            // (.../4000-<id>/ for ComicVine, metron.cloud/issue/<id> for Metron; Metron takes
+            // precedence). With a real per-issue id the issue is MATCHED under that id; without one
+            // it is imported UNMATCHED under an `unmatched_<uuid>` placeholder so the follow-up
+            // metadata sync can match it (Node: matchState = metadataIssueId ? 'MATCHED' : 'UNMATCHED').
+            let cv_issue_id = info.comic_vine_issue_id.as_deref().and_then(only_digits).or_else(|| {
+                if web.contains("comicvine") {
+                    re_cv_issue().captures(web).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+                } else { None }
+            });
+            let metron_issue_id = info.metron_issue_id.as_deref().and_then(only_digits).or_else(|| {
+                if web.contains("metron.cloud") {
+                    re_metron_issue().captures(web).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
+                } else { None }
+            });
+            let resolved_issue_id = metron_issue_id.clone().or_else(|| cv_issue_id.clone());
+            let issue_id_source = if metron_issue_id.is_some() || meta_source == "METRON" { "METRON" } else { "COMICVINE" };
 
             if meta_source == "LOCAL" || meta_id.is_empty() {
                 log::info!("[Watched Sync] '{}' has no ComicVine/Metron ID; routing to unmatched for review.", series_name);
@@ -440,6 +512,15 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
                 };
                 dest_folder = segments.iter().fold(PathBuf::from(&fallback_lib_path), |folder, segment| folder.join(segment));
             }
+
+            // #271: a file whose only Annual sign is its <Format> while its ComicInfo carries the issue
+            // id of the series' same-number run row IS that run issue — it fills the run's row under
+            // the run's name instead of arriving as an annual twin beside it.
+            let is_annual = is_annual && !(
+                had_existing_series
+                    && crate::scanner::annual_by_format_only(info.format.as_deref(), info.number.as_deref(), &source_file_name)
+                    && run_holds_issue_id(&db, &series_id, resolved_issue_id.as_deref().map(|id| (issue_id_source, id)), &issue_num).await
+            );
 
             // A curated nonblank Series imprint is authoritative. Otherwise a new or unlocked
             // existing series may adopt the archive's standard ComicInfo value for this import.
@@ -549,23 +630,6 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
 
                 let issue_id = uuid::Uuid::new_v4().to_string();
 
-                // Per-issue provider ID (parity with metadata-extractor.ts + importer.ts): prefer the
-                // dedicated ComicVineIssueId/MetronIssueId tags, else the numeric id in the <Web> URL
-                // (.../4000-<id>/ for ComicVine, metron.cloud/issue/<id> for Metron; Metron takes
-                // precedence). With a real per-issue id the issue is MATCHED under that id; without one
-                // it is imported UNMATCHED under an `unmatched_<uuid>` placeholder so the follow-up
-                // metadata sync can match it (Node: matchState = metadataIssueId ? 'MATCHED' : 'UNMATCHED').
-                let cv_issue_id = info.comic_vine_issue_id.as_deref().and_then(only_digits).or_else(|| {
-                    if web.contains("comicvine") {
-                        re_cv_issue().captures(web).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
-                    } else { None }
-                });
-                let metron_issue_id = info.metron_issue_id.as_deref().and_then(only_digits).or_else(|| {
-                    if web.contains("metron.cloud") {
-                        re_metron_issue().captures(web).and_then(|c| c.get(1)).map(|m| m.as_str().to_string())
-                    } else { None }
-                });
-                let resolved_issue_id = metron_issue_id.clone().or_else(|| cv_issue_id.clone());
                 // Credits parsed from ComicInfo.xml (parity with the main importer).
                 let writers_json = split_to_json(info.writer.as_deref());
                 let artists_json = split_to_json(info.penciller.as_deref());
@@ -573,7 +637,7 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
 
                 let (issue_meta_id, issue_meta_source, issue_match_state): (String, String, &str) = match &resolved_issue_id {
                     Some(id) => {
-                        let src = if metron_issue_id.is_some() || meta_source == "METRON" { "METRON" } else { "COMICVINE" };
+                        let src = issue_id_source;
                         // Local-first ingest (discussion #182, parity with the scanner): an id AND
                         // creative credits from the file = enrichment-complete → DEEP_SYNCED, so
                         // opening the imported issue never costs a provider call.
@@ -699,6 +763,32 @@ async fn sweep_folders(db: Db, watched_dir: String, unmatched_dir: String) -> Re
     Ok((success_count, unmatched_count, format!("Processed watched folder. Imported: {}. Moved to unmatched: {}.", success_count, unmatched_count)))
 }
 
+/// #271: whether one of the series' run rows (neither an annual nor on a lane) holds this provider
+/// issue id for the same number — crate::scanner::main_run_holds_issue_id over the series' rows.
+async fn run_holds_issue_id(db: &Db, series_id: &str, embedded: Option<(&str, &str)>, issue_num: &str) -> bool {
+    if embedded.is_none() {
+        return false;
+    }
+    let rows: Vec<(String, String, String, bool)> = sqlx::query(
+        r#"SELECT "metadataSource", "metadataId", number, CAST("isAnnual" AS INTEGER) AS is_annual, "attachedVolumeId"
+           FROM "Issue" WHERE "seriesId" = $1 AND "metadataId" IS NOT NULL"#,
+    )
+    .bind(series_id)
+    .fetch_all(&db.pool)
+    .await
+    .unwrap_or_default()
+    .iter()
+    .map(|r| (
+        r.try_get::<Option<String>, _>("metadataSource").unwrap_or(None).unwrap_or_default(),
+        r.get::<String, _>("metadataId"),
+        r.get::<String, _>("number"),
+        r.try_get::<i64, _>("is_annual").map(|v| v == 0).unwrap_or(false)
+            && r.try_get::<Option<String>, _>("attachedVolumeId").unwrap_or(None).is_none(),
+    ))
+    .collect();
+    crate::scanner::main_run_holds_issue_id(embedded, issue_num, &rows)
+}
+
 /// What a handed-off file became (#240 PR B, "ImportHandoff".outcome). PENDING is the importer's
 /// row; the sweep only ever writes these two.
 const HANDOFF_IMPORTED: &str = "IMPORTED";
@@ -741,7 +831,7 @@ fn extract_comicinfo(path: &Path) -> Option<ComicInfo> {
     
     for i in 0..archive.len() {
         if let Ok(mut file) = archive.by_index(i) {
-            if file.name().eq_ignore_ascii_case("comicinfo.xml") {
+            if file.name().is_ok_and(|n| n.eq_ignore_ascii_case("comicinfo.xml")) {
                 let mut xml_content = String::new();
                 if file.read_to_string(&mut xml_content).is_ok() {
                     // Sanitize bare ampersands so a "Cloak & Dagger"-style tag doesn't fail parse and
@@ -842,8 +932,7 @@ fn probe_reaches(watched: &Path, unmatched: &Path) -> bool {
         // Nothing can be parked in a folder nothing can be written to, so there is nothing to stop.
         return false;
     }
-    let seen = jwalk::WalkDir::new(watched)
-        .into_iter()
+    let seen = crate::walk::parallel(watched)
         .filter_map(|entry| entry.ok())
         .any(|entry| entry.file_name().to_str() == Some(name.as_str()));
     let _ = std::fs::remove_file(&probe);
@@ -1035,6 +1124,38 @@ mod tests {
         (base, src, to)
     }
 
+    #[test]
+    fn skipped_summary_is_silent_when_nothing_was_skipped() {
+        assert_eq!(skipped_summary(&[]), None);
+    }
+
+    #[test]
+    fn skipped_summary_counts_each_extension() {
+        let skipped: Vec<PathBuf> = ["a.pdf", "b.PDF", "notes.txt", "README", "README."].iter().map(PathBuf::from).collect();
+        assert_eq!(
+            skipped_summary(&skipped).as_deref(),
+            Some("Skipped 5 unsupported files in the watched folder (no extension: 2, pdf: 2, txt: 1): a.pdf, b.PDF, notes.txt, README, README.")
+        );
+    }
+
+    #[test]
+    fn skipped_summary_escapes_controls_in_names_and_extensions() {
+        let skipped = [PathBuf::from("part\n2.p\r\t\nDf")];
+        assert_eq!(
+            skipped_summary(&skipped).as_deref(),
+            Some(r"Skipped 1 unsupported file in the watched folder (p\r\t\ndf: 1): part\n2.p\r\t\nDf")
+        );
+    }
+
+    #[test]
+    fn skipped_summary_caps_the_names() {
+        let skipped: Vec<PathBuf> = (1..=7).map(|i| PathBuf::from(format!("dir/{i}.pdf"))).collect();
+        assert_eq!(
+            skipped_summary(&skipped).as_deref(),
+            Some("Skipped 7 unsupported files in the watched folder (pdf: 7): 1.pdf, 2.pdf, 3.pdf, 4.pdf, 5.pdf and 2 more")
+        );
+    }
+
     fn names_in(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string()).collect();
@@ -1111,6 +1232,31 @@ mod tests {
         let base = std::env::temp_dir().join(format!("omnibus_probe_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    // #282: while rayon's shared pool was busy, the watched-folder walk failed the whole sweep with
+    // "rayon thread-pool too busy", and the probe walk missed an unmatched folder inside the watched one.
+
+    #[test]
+    fn the_sweep_lists_the_watched_folder_while_the_pool_is_busy() {
+        use crate::walk::test_support::{busy_pool, file_names, walk_tree};
+        let root = walk_tree();
+        let (found, skipped) = busy_pool(|| watched_comic_files(&root)).expect("a busy pool doesn't fail the sweep");
+        assert_eq!(skipped, [root.join("sub").join("notes.txt")]);
+        assert_eq!(file_names(found), ["a.cbz", "b.cbr", "c.zip"]);
+        assert!(watched_comic_files(&root.join("missing")).is_err(), "a folder that can't be read still fails it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_probe_sees_unmatched_inside_the_watched_folder_while_the_pool_is_busy() {
+        let base = probe_fixture();
+        let watched = base.join("watched");
+        let unmatched = watched.join("deeper").join("unmatched");
+        std::fs::create_dir_all(&unmatched).unwrap();
+
+        assert!(crate::walk::test_support::busy_pool(|| probe_reaches(&watched, &unmatched)));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1748,6 +1894,92 @@ mod handoff_tests {
             assert!(!e.to_string().contains("or inside it"), "a folder of its own is never refused: {}", e);
         }
         assert!(names_in(&unmatched).is_empty(), "the probe is removed");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #271: a file whose only Annual sign is its <Format> but whose ComicInfo carries the issue id of
+    // the run's same-number row is that run issue: it fills the run's row under the run's name. With
+    // no run issue's id the Format still decides, as before.
+    #[tokio::test]
+    async fn a_format_only_annual_with_a_run_issues_id_fills_the_runs_row() {
+        let base = std::env::temp_dir().join(format!("omnibus_ws271_{}", uuid::Uuid::new_v4()));
+        let (watched, unmatched, lib) = (base.join("watched"), base.join("unmatched"), base.join("lib"));
+        let series_dir = lib.join("DC Comics").join("Worlds Finest (2022)");
+        for d in [&watched, &unmatched, &series_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let db = handoff_db(&base).await;
+        for ddl in [
+            r#"CREATE TABLE "SystemSetting" (key TEXT PRIMARY KEY, value TEXT)"#,
+            r#"CREATE TABLE "Library" (id TEXT PRIMARY KEY, name TEXT, path TEXT, "isDefault" BOOLEAN NOT NULL DEFAULT false, "isManga" BOOLEAN NOT NULL DEFAULT false)"#,
+            r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER, "folderPath" TEXT, "metadataId" TEXT,
+                "metadataSource" TEXT, "matchState" TEXT, "isManga" BOOLEAN NOT NULL DEFAULT false, "seriesGroup" TEXT, "libraryId" TEXT,
+                imprint TEXT, "hasCustomMetadata" BOOLEAN NOT NULL DEFAULT false, "updatedAt" DATETIME)"#,
+            r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, number TEXT, "isAnnual" BOOLEAN NOT NULL DEFAULT false, status TEXT,
+                "filePath" TEXT, name TEXT, description TEXT, writers TEXT, artists TEXT, characters TEXT, "matchState" TEXT,
+                "metadataId" TEXT, "metadataSource" TEXT, "pageCount" INTEGER NOT NULL DEFAULT 0, "releaseDate" TEXT,
+                "attachedVolumeId" TEXT, "fileAddedAt" DATETIME, "createdAt" DATETIME)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.expect("create table");
+        }
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path, "isDefault") VALUES ('lib', 'Comics', $1, true)"#)
+            .bind(lib.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('wf', 'Worlds Finest', 'DC Comics', 2022, $1, '141907', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(series_dir.to_string_lossy().to_string()).execute(&db.pool).await.unwrap();
+        // The run's #2 (WANTED); an annual row and a Special's lane row that hold ids too - neither is
+        // the run, so a file carrying their ids proves nothing about the run.
+        for (id, number, annual, lane, mid) in [
+            ("run_2", "2", false, None, "911244"),
+            ("ann_4", "4", true, None, "911246"),
+            ("sp_5", "5", false, Some("av_special"), "911247"),
+        ] {
+            sqlx::query(&format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", "attachedVolumeId", status, "metadataId", "metadataSource", "matchState")
+                   VALUES ($1, 'wf', $2, {}, $3, 'WANTED', $4, 'COMICVINE', 'MATCHED')"#,
+                if annual { "true" } else { "false" }
+            ))
+            .bind(id).bind(number).bind(lane).bind(mid).execute(&db.pool).await.unwrap();
+        }
+        let drop_in = |name: &str, number: &str, issue_id: &str| {
+            use std::io::Write as _;
+            let mut zw = zip::ZipWriter::new(std::fs::File::create(watched.join(name)).unwrap());
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(format!(
+                r#"<?xml version="1.0"?><ComicInfo><Series>Worlds Finest</Series><Number>{number}</Number><Year>2022</Year><Format>Annual</Format><Publisher>DC Comics</Publisher><ComicVineVolumeId>141907</ComicVineVolumeId><ComicVineIssueId>{issue_id}</ComicVineIssueId></ComicInfo>"#
+            ).as_bytes()).unwrap();
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+        };
+        drop_in("Worlds Finest 002.cbz", "2", "911244");
+        drop_in("Worlds Finest 003.cbz", "3", "555555");
+        drop_in("Worlds Finest 004.cbz", "4", "911246");
+        drop_in("Worlds Finest 005.cbz", "5", "911247");
+
+        let (imported, _, _) = sweep_folders(db.clone(), watched.to_string_lossy().to_string(), unmatched.to_string_lossy().to_string())
+            .await.expect("the sweep runs");
+        assert_eq!(imported, 4);
+
+        let rows: Vec<(String, String, i64, Option<String>)> = sqlx::query_as(
+            r#"SELECT id, number, CAST("isAnnual" AS INTEGER), "filePath" FROM "Issue" ORDER BY number, id"#,
+        ).fetch_all(&db.pool).await.unwrap();
+        let file_of = |f: &Option<String>| f.clone().unwrap_or_default();
+        let row = |id: &str| rows.iter().find(|r| r.0 == id).cloned().unwrap_or_else(|| panic!("no row {id}: {rows:?}"));
+        let run2 = row("run_2");
+        assert_eq!(run2.2, 0);
+        assert!(run2.3.is_some() && !file_of(&run2.3).contains("Annual"), "the run's #2 takes the file, named as the run's issue: {rows:?}");
+        let new3: Vec<_> = rows.iter().filter(|r| r.1 == "3").collect();
+        assert_eq!(new3.len(), 1);
+        assert!(new3[0].2 == 1 && file_of(&new3[0].3).contains("Annual"), "no run issue's id: the Format still decides");
+        // An annual row's id is no run issue's: the file is that annual's.
+        let ann4 = row("ann_4");
+        assert!(ann4.2 == 1 && file_of(&ann4.3).contains("Annual"), "{rows:?}");
+        // A lane row's id is no run issue's either: the file stays an annual of its own.
+        assert!(row("sp_5").3.is_none(), "the Special's row is untouched: {rows:?}");
+        let new5: Vec<_> = rows.iter().filter(|r| r.1 == "5" && r.0 != "sp_5").collect();
+        assert!(new5.len() == 1 && new5[0].2 == 1, "{rows:?}");
+        assert_eq!(rows.len(), 5, "{rows:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

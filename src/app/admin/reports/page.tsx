@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from "react"
 import Link from "next/link"
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card"
+import { Card, CardContent } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
@@ -10,6 +10,8 @@ import { Loader2, ArrowLeft, AlertTriangle, MessageSquare, CheckCircle2, User, B
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { Textarea } from "@/components/ui/textarea"
 import { Label } from "@/components/ui/label"
+import { getErrorMessage } from '@/lib/utils/error';
+import type { IssueReportEntry } from '@/types/api/admin';
 
 export default function AdminReportsPage() {
   // SET PAGE TITLE
@@ -17,11 +19,11 @@ export default function AdminReportsPage() {
     document.title = "Omnibus - Issues";
   }, []);
 
-  const [reports, setReports] = useState<any[]>([])
+  const [reports, setReports] = useState<IssueReportEntry[]>([])
   const [loading, setLoading] = useState(true)
   
   const [resolveModalOpen, setResolveModalOpen] = useState(false)
-  const [selectedReport, setSelectedReport] = useState<any>(null)
+  const [selectedReport, setSelectedReport] = useState<IssueReportEntry | null>(null)
   const [adminComment, setAdminComment] = useState("")
   const [resolving, setResolving] = useState(false)
   
@@ -40,6 +42,8 @@ export default function AdminReportsPage() {
 
   useEffect(() => {
     fetchReports()
+    // Once, on mount. fetchReports only calls state setters and toast (both never change).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const handleResolveSubmit = async () => {
@@ -65,14 +69,14 @@ export default function AdminReportsPage() {
       } else {
         throw new Error("Failed to update report");
       }
-    } catch (e: any) {
-      toast({ title: "Error", description: e.message, variant: "destructive" });
+    } catch (e) {
+      toast({ title: "Error", description: getErrorMessage(e), variant: "destructive" });
     } finally {
       setResolving(false);
     }
   }
 
-  const openResolveModal = (report: any) => {
+  const openResolveModal = (report: IssueReportEntry) => {
     setSelectedReport(report);
     setAdminComment("");
     setResolveModalOpen(true);
@@ -104,7 +108,7 @@ export default function AdminReportsPage() {
         
         {openReports.length === 0 ? (
             <div className="p-10 text-center text-muted-foreground border-2 border-dashed rounded-xl border-border bg-muted/30">
-                No active issue reports. You're all caught up!
+                No active issue reports. You&apos;re all caught up!
             </div>
         ) : (
             <div className="grid gap-4">
@@ -116,7 +120,7 @@ export default function AdminReportsPage() {
                                     <h3 className="font-bold text-lg leading-tight text-foreground">{report.series?.name || "Unknown Series"}</h3>
                                     <Badge variant="destructive" className="text-[10px] uppercase font-bold border-none">Needs Review</Badge>
                                 </div>
-                                <p className="text-sm text-foreground/80 bg-background p-3 rounded border border-border">"{report.description}"</p>
+                                <p className="text-sm text-foreground/80 bg-background p-3 rounded border border-border">&quot;{report.description}&quot;</p>
                                 <div className="flex flex-wrap gap-x-4 gap-y-2 text-[10px] text-muted-foreground pt-1">
                                     <span className="flex items-center gap-1 font-medium"><User className="w-3 h-3 text-primary" /> Reported by: {report.user?.username || "Unknown"}</span>
                                     <span className="flex items-center gap-1 font-medium"><Calendar className="w-3 h-3" /> {new Date(report.createdAt).toLocaleString()}</span>
@@ -151,7 +155,7 @@ export default function AdminReportsPage() {
                             <h3 className="font-bold text-sm text-foreground/70">{report.series?.name}</h3>
                             <span className="text-[10px] text-muted-foreground font-mono">{new Date(report.updatedAt).toLocaleDateString()}</span>
                         </div>
-                        <p className="text-xs text-muted-foreground italic">"{report.description}"</p>
+                        <p className="text-xs text-muted-foreground italic">&quot;{report.description}&quot;</p>
                         {report.adminComment && (
                             <div className="mt-2 bg-muted p-2 rounded text-xs flex gap-2 border border-border">
                                 <MessageSquare className="w-3.5 h-3.5 shrink-0 mt-0.5 text-primary" />

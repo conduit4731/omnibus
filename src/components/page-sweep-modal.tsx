@@ -10,10 +10,12 @@
 import { useState, useEffect, useRef } from "react"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import { useToast } from "@/components/ui/use-toast"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import { Loader2, Trash2, AlertTriangle, ScanSearch, XCircle, CheckCircle2, FileArchive } from "lucide-react"
+import { errorMessageOr } from '@/lib/utils/error';
+import type { PageSweepResult } from '@/lib/pages/page-sweep';
+import type { PageSweepMatch, PageSweepScanReply, PageSweepStatusReply } from '@/types/api/page-sweep';
 
 export interface PageSweepSource {
   issueId: string
@@ -22,13 +24,7 @@ export interface PageSweepSource {
   entryName: string
 }
 
-interface SweepMatch {
-  issueId: string
-  label: string
-  filePath: string
-  entryName: string
-  index: number
-}
+type SweepMatch = PageSweepMatch
 
 interface Props {
   open: boolean
@@ -54,7 +50,7 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
   const [error, setError] = useState<string | null>(null)
   const [confirmOpen, setConfirmOpen] = useState(false)
   const [enqueuing, setEnqueuing] = useState(false)
-  const [run, setRun] = useState<any>(null) // last polled sweep result
+  const [run, setRun] = useState<PageSweepResult | null>(null) // last polled sweep result
   const [cancelling, setCancelling] = useState(false)
   const runIdRef = useRef<string | null>(null)
   const notifiedDone = useRef(false)
@@ -98,17 +94,17 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
               candidateIssueIds: batch.map(b => b.issueId),
             }),
           })
-          const data = await res.json().catch(() => ({}))
+          const data: PageSweepScanReply = await res.json().catch(() => ({}))
           if (!res.ok) throw new Error(data?.error || `Scan failed (${res.status})`)
           if (cancelled) return
           setMatches(prev => [...prev, ...(data.matches || [])])
-          setSkipped(prev => [...prev, ...(data.skipped || []).map((s: any) => ({ label: s.label || labelById.get(s.issueId) || s.issueId, reason: s.reason }))])
-          setScanErrors(prev => [...prev, ...(data.errors || []).map((e: any) => ({ label: e.label || labelById.get(e.issueId) || e.issueId, error: e.error }))])
+          setSkipped(prev => [...prev, ...(data.skipped || []).map((s) => ({ label: s.label || labelById.get(s.issueId) || s.issueId, reason: s.reason }))])
+          setScanErrors(prev => [...prev, ...(data.errors || []).map((e) => ({ label: e.label || labelById.get(e.issueId) || e.issueId, error: e.error }))])
           setScanProgress({ scanned: Math.min(i + batch.length, candidates.length), total: candidates.length })
         }
         if (!cancelled) setPhase('review')
-      } catch (e: any) {
-        if (!cancelled) { setError(e?.message || 'Scan failed.'); setPhase('error') }
+      } catch (e) {
+        if (!cancelled) { setError(errorMessageOr(e, 'Scan failed.')); setPhase('error') }
       }
     }
     scan()
@@ -123,7 +119,7 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
     const poll = async () => {
       try {
         const res = await fetch('/api/library/issue/pages/sweep', { cache: 'no-store' })
-        const data = await res.json().catch(() => ({}))
+        const data: PageSweepStatusReply = await res.json().catch(() => ({}))
         if (stopped) return
         const result = data?.result
         if (result && result.runId === runIdRef.current) {
@@ -163,9 +159,9 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
       setConfirmOpen(false)
       setPhase('running')
       toast({ title: "Page sweep started", description: `${data.total} file(s) queued — it runs in the background, safe to close this window.` })
-    } catch (e: any) {
+    } catch (e) {
       setConfirmOpen(false)
-      toast({ title: "Couldn't start the sweep", description: e?.message || 'Unknown error', variant: "destructive" })
+      toast({ title: "Couldn't start the sweep", description: errorMessageOr(e, 'Unknown error'), variant: "destructive" })
     } finally {
       setEnqueuing(false)
     }
@@ -203,7 +199,6 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
 
           {source && (
             <div className="shrink-0 flex items-center gap-3 p-2 rounded-lg border border-border bg-muted/30">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={`/api/reader/image?path=${encodeURIComponent(source.filePath)}&page=${encodeURIComponent(source.entryName)}`}
                 alt="Source page" className="w-12 aspect-[2/3] object-cover rounded bg-muted"
@@ -228,7 +223,7 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
           {phase === 'error' && (
             <div className="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-4 text-center">
               <AlertTriangle className="w-8 h-8 text-amber-500" />
-              <p className="font-semibold text-foreground">The scan didn't finish</p>
+              <p className="font-semibold text-foreground">The scan didn&apos;t finish</p>
               <p className="text-sm text-muted-foreground max-w-md">{error}</p>
             </div>
           )}
@@ -257,7 +252,6 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
                         })}
                         className="accent-red-600 shrink-0"
                       />
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
                       <img
                         src={`/api/reader/image?path=${encodeURIComponent(m.filePath)}&page=${encodeURIComponent(m.entryName)}`}
                         alt="" loading="lazy" className="w-9 aspect-[2/3] object-cover rounded bg-muted shrink-0"
@@ -279,7 +273,7 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
               {scanErrors.length > 0 && (
                 <div className="flex items-start gap-2 p-3 rounded border border-red-500/40 bg-red-500/10 text-xs text-red-500">
                   <AlertTriangle className="w-4 h-4 shrink-0 mt-px" />
-                  <span>{scanErrors.length} file{scanErrors.length !== 1 ? 's' : ''} couldn't be scanned: {scanErrors.slice(0, 4).map(e => e.label).join(', ')}{scanErrors.length > 4 ? ` +${scanErrors.length - 4} more` : ''}</span>
+                  <span>{scanErrors.length} file{scanErrors.length !== 1 ? 's' : ''} couldn&apos;t be scanned: {scanErrors.slice(0, 4).map(e => e.label).join(', ')}{scanErrors.length > 4 ? ` +${scanErrors.length - 4} more` : ''}</span>
                 </div>
               )}
             </div>
@@ -306,13 +300,13 @@ export default function PageSweepModal({ open, onOpenChange, source, onApplied }
               </div>
               {phase === 'running' && (
                 <p className="text-xs text-muted-foreground">
-                  Runs on the server — it's safe to close this window. Progress also shows in Job History, and the admin bell announces completion.
+                  Runs on the server — it&apos;s safe to close this window. Progress also shows in Job History, and the admin bell announces completion.
                 </p>
               )}
-              {run?.failedCount > 0 && (
+              {run && run.failedCount > 0 && (
                 <div className="p-3 rounded border border-red-500/40 bg-red-500/10 text-xs text-red-500 space-y-1">
                   <p className="font-semibold">{run.failedCount} file(s) failed:</p>
-                  {(run.failed || []).slice(0, 8).map((f: any, i: number) => (
+                  {(run.failed || []).slice(0, 8).map((f, i) => (
                     <p key={i} className="truncate">{f.label}: {f.error}</p>
                   ))}
                 </div>

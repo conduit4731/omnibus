@@ -9,6 +9,8 @@ import { COMIC_EXT_REGEX } from '@/lib/utils/formats';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { markRequestsCompleted } from '@/lib/request-fulfilment';
+import { requestedIssueRows } from '@/lib/requested-release';
+import type { AdminRequestRow } from '@/types/api/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -37,8 +39,10 @@ export async function GET(request: Request) {
         select: { metadataId: true, metadataSource: true, name: true, year: true, folderPath: true }
     });
     const seriesMap = new Map(seriesList.map(s => [`${s.metadataSource}:${s.metadataId}`, s]));
+    // The release date an UNRELEASED request waits for: the one the Series Monitor moves it on by.
+    const waitingRows = await requestedIssueRows(requests.filter(r => r.status === 'UNRELEASED'));
 
-    const formattedRequests = requests.map(req => {
+    const formattedRequests = requests.map((req): AdminRequestRow => {
       const series = seriesMap.get(`${req.metadataSource || 'COMICVINE'}:${req.volumeId}`);
       let issueNumberStr = "";
       if (req.activeDownloadName) {
@@ -57,6 +61,7 @@ export async function GET(request: Request) {
         userName: req.user?.username || 'System',
         createdAt: req.createdAt,
         updatedAt: req.updatedAt,
+        releaseDate: waitingRows.get(req.id)?.row.releaseDate ?? null,
         status: req.status,
         // WHY it is in that state (beta.008): admins only - My Requests' route doesn't pass it on.
         statusNote: req.statusNote ?? null,
@@ -134,7 +139,7 @@ export async function DELETE(request: Request) {
   try {
     const authOptions = await getAuthOptions();
     const session = await getServerSession(authOptions);
-    const userId = session?.user ? (session.user as any).id : 'System';
+    const userId = session?.user ? session.user.id : 'System';
 
     let idsToDelete: string[] = [];
     const { searchParams } = new URL(request.url);

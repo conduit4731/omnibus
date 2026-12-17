@@ -3,20 +3,21 @@
 import { useState, useEffect } from "react"
 import { useToast } from "@/components/ui/use-toast"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent } from "@/components/ui/card"
+import { Card } from "@/components/ui/card"
 import { Badge } from "@/components/ui/badge"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Loader2, ShieldAlert, Ghost, FileQuestion, FileWarning, Trash2, CheckCircle2, Search, ArrowLeft, EyeOff, Files, Star, AlertTriangle, RefreshCw } from "lucide-react"
 import Link from "next/link"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
+import type { CorruptedFile, DiagnosticsScanReply, DuplicateGroup, GhostRow, OrphanFile } from "@/types/api/diagnostics"
 
 // Stable key per duplicate group. seriesId + attached lane + issue number identifies the group (#203:
 // two annual volumes on one series each own a "#1"); the index keeps it unique even in the
 // impossible event of a collision.
-const groupKey = (g: any, idx: number) => `${g.seriesId}_${g.attachedVolumeId || ''}_${g.issueNumber}_${idx}`;
+const groupKey = (g: DuplicateGroup, idx: number) => `${g.seriesId}_${g.attachedVolumeId || ''}_${g.issueNumber}_${idx}`;
 // What a group is called: "Annual #1", "Vol. 2" for a collected book, "Special #1" (#255), prefixed with the attached
 // volume's own name when the group lives in one — "The Amazing Spider-Man '96 · Annual #1".
-const groupLabel = (g: any) => {
+const groupLabel = (g: DuplicateGroup) => {
     const domain = g.laneKind === 'COLLECTED' ? 'Vol.' : g.laneKind === 'SPECIAL' ? 'Special' : g.isAnnual ? 'Annual' : 'Issue';
     return `${g.laneName ? `${g.laneName} · ` : ''}${domain} #${g.issueNumber}`;
 };
@@ -36,14 +37,16 @@ export default function DiagnosticsPage() {
     const [isScanning, setIsScanning] = useState(false);
     const [isResolving, setIsResolving] = useState(false);
     
-    const [ghosts, setGhosts] = useState<any[] | null>(null);
-    const [orphans, setOrphans] = useState<any[] | null>(null);
-    const [corrupted, setCorrupted] = useState<any[] | null>(null);
+    const [ghosts, setGhosts] = useState<GhostRow[] | null>(null);
+    const [orphans, setOrphans] = useState<OrphanFile[] | null>(null);
+    const [corrupted, setCorrupted] = useState<CorruptedFile[] | null>(null);
 
     // Multi-select state for orphans
     const [selectedOrphans, setSelectedOrphans] = useState<Set<string>>(new Set());
+    // #284: Delete asks first - a file no issue points to can still be the only copy of an issue.
+    const [confirmOrphanDelete, setConfirmOrphanDelete] = useState(false);
 
-    const [duplicates, setDuplicates] = useState<any[] | null>(null);
+    const [duplicates, setDuplicates] = useState<DuplicateGroup[] | null>(null);
     // Per-group keeper selection: groupKey -> the file id to KEEP (or DELETE_ALL to remove every copy).
     const [keepMap, setKeepMap] = useState<Record<string, string>>({});
     // Files queued for a confirmed deletion.
@@ -59,16 +62,18 @@ export default function DiagnosticsPage() {
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ action: type })
             });
-            const data = await res.json();
+            const data: DiagnosticsScanReply = await res.json();
 
-            if (type === 'scan-ghosts') setGhosts(data.ghosts);
+            // A failed scan answers { error } without its list: the tab stays "not scanned" (every read
+            // below checks the list for truth, so null and the old undefined render the same).
+            if (type === 'scan-ghosts') setGhosts(data.ghosts ?? null);
             if (type === 'scan-orphans') {
-                setOrphans(data.orphans);
+                setOrphans(data.orphans ?? null);
                 setSelectedOrphans(new Set()); // Reset selection on new scan
             }
-            if (type === 'scan-integrity') setCorrupted(data.corrupted);
+            if (type === 'scan-integrity') setCorrupted(data.corrupted ?? null);
             if (type === 'scan-duplicates') {
-                const groups: any[] = data.duplicates || [];
+                const groups = data.duplicates || [];
                 setDuplicates(groups);
                 // Default keeper for each group is the largest file (usually the most complete copy).
                 // Suspected mispairs default to keeping EVERY copy — the files are probably different
@@ -79,7 +84,7 @@ export default function DiagnosticsPage() {
                         km[groupKey(g, idx)] = KEEP_ALL;
                         return;
                     }
-                    const largest = [...g.files].sort((a: any, b: any) => (b.size || 0) - (a.size || 0))[0];
+                    const largest = [...g.files].sort((a, b) => (b.size || 0) - (a.size || 0))[0];
                     km[groupKey(g, idx)] = largest?.id ?? DELETE_ALL;
                 });
                 setKeepMap(km);
@@ -107,19 +112,19 @@ export default function DiagnosticsPage() {
 
     // Delete every copy the admin didn't mark "keep" for this group. DELETE_ALL removes them all;
     // KEEP_ALL deletes none (so "Resolve All" naturally skips suspected-mispair groups).
-    const idsToDeleteFor = (group: any, key: string): string[] => {
+    const idsToDeleteFor = (group: DuplicateGroup, key: string): string[] => {
         const keepId = keepMap[key];
         if (keepId === KEEP_ALL) return [];
         return group.files
-            .filter((f: any) => keepId === DELETE_ALL || f.id !== keepId)
-            .map((f: any) => f.id);
+            .filter((f) => keepId === DELETE_ALL || f.id !== keepId)
+            .map((f) => f.id);
     };
 
     // One-click steer for suspected mispairs: queue a metadata re-sync for the series — the
     // number-anchored pairing re-links crossed records in place, which is the actual fix (the
     // resolver's delete would remove a real comic). Only offered when the series is provider-matched.
     const [refreshingKey, setRefreshingKey] = useState<string | null>(null);
-    const queueMetadataRefresh = async (group: any, key: string) => {
+    const queueMetadataRefresh = async (group: DuplicateGroup, key: string) => {
         setRefreshingKey(key);
         try {
             const res = await fetch('/api/library/refresh-metadata', {
@@ -169,16 +174,27 @@ export default function DiagnosticsPage() {
         } finally { setIsResolving(false); }
     };
 
+    // Runs only from the confirmation dialog (#284).
     const deleteOrphans = async () => {
         if (selectedOrphans.size === 0) return;
         setIsResolving(true);
         try {
             const paths = Array.from(selectedOrphans);
-            await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths } }) });
-            toast({ title: "Orphans Deleted", description: "Physical files removed from disk." });
-            setOrphans(prev => prev ? prev.filter(o => !selectedOrphans.has(o.path)) : null);
-            setSelectedOrphans(new Set());
-        } finally { setIsResolving(false); }
+            const res = await fetch('/api/admin/diagnostics', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'delete-orphans', payload: { paths } }) });
+            const data: { deleted?: string[]; error?: string } = await res.json().catch(() => ({}));
+            if (!res.ok) {
+                toast({ title: "Nothing Deleted", description: data.error || "The server couldn't delete the files.", variant: "destructive" });
+                return;
+            }
+            // Only what the server really deleted leaves the list (a blocked path or a file already gone stays).
+            const gone = new Set(data.deleted ?? paths);
+            toast({ title: "Files Deleted", description: `${gone.size} file${gone.size === 1 ? '' : 's'} removed from disk.` });
+            setOrphans(prev => prev ? prev.filter(o => !gone.has(o.path)) : null);
+            setSelectedOrphans(prev => new Set([...prev].filter(p => !gone.has(p))));
+        } finally {
+            setIsResolving(false);
+            setConfirmOrphanDelete(false);
+        }
     };
 
     const ignoreOrphans = async () => {
@@ -293,7 +309,7 @@ export default function DiagnosticsPage() {
                     <div className="flex justify-between items-center bg-primary/10 border border-primary/20 p-4 rounded-xl">
                         <div>
                             <h3 className="font-bold text-primary">Orphaned Files</h3>
-                            <p className="text-sm text-primary/80">Physical comic files taking up space on your hard drive that are NOT linked in Omnibus.</p>
+                            <p className="text-sm text-primary/80">Comic files on disk that no issue in Omnibus points to. A file a scan skipped can be the only copy of an issue, so check before deleting, or use Ignore to keep it off this list.</p>
                         </div>
                         <Button onClick={() => runScan('scan-orphans')} disabled={isScanning} className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold">
                             {isScanning ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : <Search className="w-4 h-4 mr-2" />} Scan Disks
@@ -310,7 +326,7 @@ export default function DiagnosticsPage() {
                     {orphans && orphans.length > 0 && (
                         <Card className="border-primary/20 bg-background overflow-hidden">
                             <div className="flex flex-col sm:flex-row justify-between sm:items-center p-4 border-b border-border bg-muted/50 gap-4">
-                                <span className="font-bold text-primary">Found {orphans.length} Wasted Files</span>
+                                <span className="font-bold text-primary">Found {orphans.length} file{orphans.length === 1 ? '' : 's'} no issue in Omnibus points to</span>
                                 <div className="flex flex-wrap items-center gap-2">
                                     <Button size="sm" variant="outline" className="border-border hover:bg-muted text-foreground" onClick={() => {
                                         if (selectedOrphans.size === orphans.length) setSelectedOrphans(new Set());
@@ -322,7 +338,7 @@ export default function DiagnosticsPage() {
                                         {isResolving ? <Loader2 className="w-4 h-4 animate-spin mr-2"/> : <EyeOff className="w-4 h-4 mr-2"/>} 
                                         Ignore ({selectedOrphans.size})
                                     </Button>
-                                    <Button size="sm" variant="destructive" onClick={deleteOrphans} disabled={selectedOrphans.size === 0 || isResolving}>
+                                    <Button size="sm" variant="destructive" onClick={() => setConfirmOrphanDelete(true)} disabled={selectedOrphans.size === 0 || isResolving}>
                                         {isResolving ? <Loader2 className="w-4 h-4 animate-spin mr-2"/> : <Trash2 className="w-4 h-4 mr-2"/>} 
                                         Delete ({selectedOrphans.size})
                                     </Button>
@@ -469,7 +485,7 @@ export default function DiagnosticsPage() {
                                             <div className="flex flex-wrap items-center justify-between gap-2 mb-3 p-3 rounded border border-amber-500/40 bg-amber-500/10">
                                                 <p className="text-xs text-amber-600 dark:text-amber-400 flex-1 min-w-[16rem]">
                                                     <AlertTriangle className="w-3.5 h-3.5 inline mr-1 -mt-0.5" />
-                                                    These files disagree about which issue they are ({group.files.map((f: any) => `#${f.parsedNumber}`).join(' vs ')}), so they are probably <strong>different comics</strong> mislabeled with the same number by an earlier metadata mix-up — not real duplicates. Deleting a copy would remove a real issue. Refresh Metadata re-pairs the records instead; nothing here is pre-selected for deletion.
+                                                    These files disagree about which issue they are ({group.files.map((f) => `#${f.parsedNumber}`).join(' vs ')}), so they are probably <strong>different comics</strong> mislabeled with the same number by an earlier metadata mix-up — not real duplicates. Deleting a copy would remove a real issue. Refresh Metadata re-pairs the records instead; nothing here is pre-selected for deletion.
                                                 </p>
                                                 {group.seriesMetadataId && (
                                                     <Button size="sm" variant="outline" className="border-amber-500/60 text-amber-600 dark:text-amber-400 hover:bg-amber-500/10 shrink-0"
@@ -481,7 +497,7 @@ export default function DiagnosticsPage() {
                                             </div>
                                         )}
                                         <div className="space-y-2">
-                                            {group.files.map((file: any) => {
+                                            {group.files.map((file) => {
                                                 const isKeep = keepId === file.id;
                                                 const willDelete = keepId === DELETE_ALL || (keepId !== KEEP_ALL && !isKeep);
                                                 return (
@@ -533,6 +549,20 @@ export default function DiagnosticsPage() {
                 title="Delete duplicate files?"
                 description={`${pendingDelete?.label ?? ''} This permanently removes the file(s) from disk and cannot be undone.`}
                 confirmText="Delete"
+                variant="destructive"
+                isLoading={isResolving}
+            />
+
+            {/* #284: an orphan isn't necessarily a spare copy - say so before anything is deleted. */}
+            <ConfirmationDialog
+                isOpen={confirmOrphanDelete}
+                onClose={() => setConfirmOrphanDelete(false)}
+                onConfirm={deleteOrphans}
+                title={`Delete ${selectedOrphans.size} file${selectedOrphans.size === 1 ? '' : 's'} from disk?`}
+                description={selectedOrphans.size === 1
+                    ? "This permanently deletes the file and can't be undone. No issue in Omnibus points to it, but that doesn't make it a spare copy: a file a scan skipped can be the only copy of an issue you own. To keep a file off this list without deleting it, use Ignore."
+                    : "This permanently deletes these files and can't be undone. No issue in Omnibus points to them, but that doesn't make them spare copies: a file a scan skipped can be the only copy of an issue you own. To keep a file off this list without deleting it, use Ignore."}
+                confirmText={`Delete ${selectedOrphans.size} file${selectedOrphans.size === 1 ? '' : 's'}`}
                 variant="destructive"
                 isLoading={isResolving}
             />

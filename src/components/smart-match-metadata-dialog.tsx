@@ -22,6 +22,7 @@ import SmartMatchBoundIssue from "@/components/smart-match-bound-issue"
 // consumers (the Smart Matcher page, tests) keep this import path.
 export { COMIC_INFO_DEFAULT_KEYS } from "@/lib/utils/comicinfo-fields"
 export type { ComicInfoDefaults } from "@/lib/utils/comicinfo-fields"
+import { errorMessageOr } from '@/lib/utils/error';
 
 // The metadata an admin can pin to an unmatched item before accepting it. Stored per-item on the
 // Smart Matcher page and merged into the /api/library/match-series request on Accept.
@@ -51,9 +52,9 @@ export interface SmartMatchOverride extends ComicInfoDefaults {
   issueTitle?: string
 }
 
-interface Seed {
+export interface SmartMatchSeed {
   name?: string
-  year?: string | number
+  year?: string | number | null
   publisher?: string
   description?: string
   /** The provider's cover thumbnail (suggestion.image), shown as the current cover. */
@@ -101,7 +102,7 @@ interface Props {
   /** Folder/file name shown in the header so the admin knows which item they're editing. */
   targetLabel?: string
   /** Seed values from the current suggestion / Custom ID lookup. */
-  seed?: Seed
+  seed?: SmartMatchSeed | null
   /** The active folder_naming_pattern, used to render the live folder-path preview. */
   folderPattern: string
   /** An existing override to re-edit. */
@@ -148,7 +149,7 @@ interface Props {
 // gives no folder inside the library (the match is refused then).
 export function buildFolderPreview(
   pattern: string,
-  v: { name?: string; year?: string | number; publisher?: string; universe?: string; seriesGroup?: string; imprint?: string }
+  v: { name?: string | null; year?: string | number | null; publisher?: string | null; universe?: string | null; seriesGroup?: string | null; imprint?: string | null }
 ): string {
   const segments = seriesFolderSegments(pattern || "{Publisher}/{Series} ({Year})", {
     publisher: v.publisher, series: v.name, seriesYear: v.year,
@@ -353,8 +354,8 @@ export default function SmartMatchMetadataDialog({
       }
       onIssueIdChange?.(id)
       toast({ title: "Issue re-matched", description: `Now bound to issue #${issueNumber} — Accept will import it as that issue.` })
-    } catch (e: any) {
-      toast({ title: "Couldn't re-resolve", description: e?.message || "Unknown error", variant: "destructive" })
+    } catch (e) {
+      toast({ title: "Couldn't re-resolve", description: errorMessageOr(e, "Unknown error"), variant: "destructive" })
     } finally {
       setRefreshingIssueId(false)
     }

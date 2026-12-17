@@ -1,11 +1,11 @@
 // src/components/comic-grid.tsx
 "use client"
 
-import { useState, useEffect, useMemo } from "react"
+import { useState, useEffect } from "react"
 import { useSession } from "next-auth/react"
 import { AllSources, BatcaveButton, GetComicsButton, RequestIconButton } from "@/components/batcave-button"
 import { Button } from "@/components/ui/button"
-import { Loader2, ChevronLeft, ChevronRight, Plus, Info, Calendar, Paintbrush, PenTool, Image as ImageIcon, ExternalLink, Layers, Download, CheckCircle2, Clock, Users, Globe, Activity, Library, FileCheck, Tags, BookMarked, MapPin, Shield } from "lucide-react"
+import { Loader2, ChevronLeft, ChevronRight, Plus, Info, Calendar, Paintbrush, PenTool, Image as ImageIcon, ExternalLink, Layers, Download, Clock, Users, Activity, Library, FileCheck, Tags, BookMarked, MapPin, Shield } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
 import { useLibraryOwnership } from "@/hooks/use-library-ownership"
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogHeader } from "@/components/ui/dialog"
@@ -15,6 +15,7 @@ import { Search as SearchIcon } from "lucide-react"
 import { InteractiveSearchModal } from "./interactive-search-modal"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { cn } from "@/lib/utils"
+import type { SeriesIssueResult, SeriesIssuesReply } from "@/types/api/series-issues"
 
 interface Comic {
   id: number;
@@ -39,6 +40,8 @@ interface Comic {
   isVolume?: boolean;
   isReleased?: boolean;
   volumeName?: string;
+  /** COMICVINE or METRON - which provider the ids belong to (absent = ComicVine). */
+  metadataSource?: string;
 }
 
 interface Props {
@@ -61,7 +64,7 @@ function ComicGridSkeleton({ count = 14 }: { count?: number }) {
 export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
   const { data: session } = useSession()
   // Admins, or users granted the Request permission, may make requests. Civilians cannot.
-  const canRequest = (session?.user as any)?.role === 'ADMIN' || !!(session?.user as any)?.canRequest
+  const canRequest = session?.user?.role === 'ADMIN' || !!session?.user?.canRequest
   const [comics, setComics] = useState<Comic[]>([])
   const [loading, setLoading] = useState(true)
   
@@ -77,7 +80,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
   const { getVolumeStatus, getIssueStatus, setMonitoredSeries, setRequestedVolumes, setRequestedIssues, setActiveRequests } = useLibraryOwnership(refreshSignal);
 
   const [selectedComic, setSelectedComic] = useState<Comic | null>(null)
-  const [relatedIssues, setRelatedIssues] = useState<Comic[]>([])
+  const [relatedIssues, setRelatedIssues] = useState<SeriesIssueResult[]>([])
   const [loadingRelated, setLoadingRelated] = useState(false)
   // Fork: the owned series' folder, for "Open series" (same lookup as the search dialog)
   const [seriesPath, setSeriesPath] = useState<string | null>(null)
@@ -119,10 +122,14 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
       .finally(() => setLoading(false))
   }, [currentIndex, type, refreshSignal, limit, isInitialized, offsets])
 
+  // Keyed on the id AND the provider: the same number on the other provider is another comic. Not
+  // on the whole selection, which this effect rewrites with the details it fetches.
+  const selectedComicId = selectedComic?.id;
+  const selectedComicSource = selectedComic?.metadataSource || 'COMICVINE';
   useEffect(() => {
-    if (!selectedComic?.id) return;
-    
-    fetch(`/api/issue-details?id=${selectedComic.id}&type=issue&provider=${(selectedComic as any).metadataSource || 'COMICVINE'}&_t=${Date.now()}`)
+    if (!selectedComicId) return;
+
+    fetch(`/api/issue-details?id=${selectedComicId}&type=issue&provider=${selectedComicSource}&_t=${Date.now()}`)
       .then(res => res.json())
       .then(data => {
         if (data && !data.error) {
@@ -140,23 +147,23 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
           });
         }
       });
-  }, [selectedComic?.id]);
+  }, [selectedComicId, selectedComicSource]);
 
   useEffect(() => {
     if (!selectedComic?.volumeId || String(selectedComic.volumeId) === "0") { setRelatedIssues([]); return; }
     setLoadingRelated(true)
-    fetch(`/api/series-issues?volumeId=${selectedComic.volumeId}&provider=${(selectedComic as any).metadataSource || 'COMICVINE'}`)
+    fetch(`/api/series-issues?volumeId=${selectedComic.volumeId}&provider=${selectedComic.metadataSource || 'COMICVINE'}`)
       .then(res => res.json())
-      .then(data => {
+      .then((data: SeriesIssuesReply) => {
         if (data.results) {
-           const sorted = data.results.sort((a: any, b: any) => (parseFloat(b.issueNumber) || 0) - (parseFloat(a.issueNumber) || 0));
+           const sorted = data.results.sort((a, b) => (parseFloat(b.issueNumber) || 0) - (parseFloat(a.issueNumber) || 0));
            setRelatedIssues(sorted);
         }
       })
       .finally(() => setLoadingRelated(false))
   }, [selectedComic?.volumeId, selectedComic])
 
-  const handleRequest = async (id: number, name: string, image: string, year: string, type: 'volume' | 'issue', publisher: string, monitored: boolean = false, directSource?: string, issueNumber?: string, monitorOnly: boolean = false, metadataSource: string = 'COMICVINE') => {
+  const handleRequest = async (id: number, name: string, image: string | null, year: string, type: 'volume' | 'issue', publisher: string, monitored: boolean = false, directSource?: string, issueNumber?: string, monitorOnly: boolean = false, metadataSource: string = 'COMICVINE') => {
     if (!canRequest) {
         toast({ title: "Requests not enabled", description: "Ask an admin to grant you the Request permission.", variant: "destructive" });
         return;
@@ -207,7 +214,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                   { 
                       volumeId: id.toString(), 
                       name: exactIssueName, 
-                      status: (session?.user as any)?.role === 'ADMIN' ? 'PENDING' : 'PENDING_APPROVAL' 
+                      status: session?.user?.role === 'ADMIN' ? 'PENDING' : 'PENDING_APPROVAL' 
                   }
               ]);
           }
@@ -407,7 +414,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                                         <Button 
                                             className="w-full gap-1.5 shadow-sm h-auto min-h-10 py-1.5 text-sm font-bold bg-blue-600 hover:bg-blue-700 text-white whitespace-normal" 
                                             variant="default" 
-                                            onClick={() => handleRequest(selectedComic.volumeId, seriesBaseName, selectedComic.image, selectedComic.year, 'volume', selectedComic.publisher || 'Unknown', true, undefined, undefined, true, (selectedComic as any).metadataSource || 'COMICVINE')} 
+                                            onClick={() => handleRequest(selectedComic.volumeId, seriesBaseName, selectedComic.image, selectedComic.year, 'volume', selectedComic.publisher || 'Unknown', true, undefined, undefined, true, selectedComic.metadataSource || 'COMICVINE')} 
                                             disabled={requestingTarget === `vol-${selectedComic.volumeId}`}
                                         >
                                             {requestingTarget === `vol-${selectedComic.volumeId}` ? <Loader2 className="w-4 h-4 animate-spin shrink-0" /> : (
@@ -627,7 +634,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
             publisher: selectedComic.publisher || 'Unknown',
             image: selectedComic.image,
             type: interactiveQuery.type,
-            metadataSource: (selectedComic as any).metadataSource || 'COMICVINE'
+            metadataSource: selectedComic.metadataSource || 'COMICVINE'
           }}
         />
       )}

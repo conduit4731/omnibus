@@ -6,8 +6,8 @@ import { searchKind, SEARCH_KIND_LABEL, type SearchKind } from "@/lib/search-kin
 import { Chip } from "@/components/list-cards"
 import { useState, useEffect, useMemo } from "react"
 import { useSession } from "next-auth/react"
-import { AllSources, BatcaveButton, GetComicsButton, RequestIconButton } from "@/components/batcave-button" 
-import { Search, Loader2, X, Plus, Calendar, Info, Layers, ChevronLeft, Download, CheckCircle2, Clock, Globe, PenTool, Paintbrush, Users, Image as ImageIcon, Activity, Library, FileCheck, Tags, BookMarked, Shield, MapPin, ExternalLink } from "lucide-react"
+import { AllSources, BatcaveButton, GetComicsButton, RequestIconButton } from "@/components/batcave-button"
+import { Search, Loader2, X, Plus, Calendar, Info, Layers, ChevronLeft, Download, Clock, PenTool, Paintbrush, Users, Image as ImageIcon, Activity, Library, FileCheck, Tags, BookMarked, Shield, MapPin, ExternalLink } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogTitle, DialogDescription, DialogHeader } from "@/components/ui/dialog"
@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import Link from "next/link"
 import { InteractiveSearchModal } from "./interactive-search-modal"
 import { cn } from "@/lib/utils"
+import type { IssueDetailsReply } from "@/types/api/issue-details"
 
 interface SearchResult {
   id: number;
@@ -61,6 +62,25 @@ interface Issue {
   isReleased?: boolean;
 }
 
+// The detail pane's item: a search result (a volume - isVolume) or one of its issues (the first, or the
+// one picked under More in this Series), with the volume's provider id and source. It is then topped up
+// from GET /api/issue-details, whose fields win - except an empty name, an "Unknown" publisher, a "????"
+// year, no image, a blank description and a missing volumeId (a Metron issue the provider gave no series
+// for answers null; the search result's volume then stays - beta.044).
+type SelectedItem = Omit<Partial<IssueDetailsReply>, 'error'> & {
+  id: number | string;
+  name: string;
+  year: string;
+  publisher?: string;
+  image: string | null;
+  description?: string;
+  volumeId: number | string | null;
+  metadataSource: string;
+  isVolume?: boolean;
+  issueNumber?: string;
+  isReleased?: boolean;
+};
+
 
 // variant "header": a search icon in the site header (fork) — same results dialog, the input in a small dialog
 // variant "find": a small "Find" button that searches for `query` right away (reading list: series not in the library)
@@ -69,13 +89,13 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
   const [askOpen, setAskOpen] = useState(false)
   const { data: session } = useSession()
   // Admins, or users granted the Request permission, may make requests. Civilians cannot.
-  const canRequest = (session?.user as any)?.role === 'ADMIN' || !!(session?.user as any)?.canRequest
+  const canRequest = session?.user?.role === 'ADMIN' || !!session?.user?.canRequest
   const [open, setOpen] = useState(false)
   const [homeQuery, setHomeQuery] = useState("")
   const [searchSort, setSearchSort] = useState("relevance")
   const [interactiveQuery, setInteractiveQuery] = useState<{ query: string, type: 'volume' | 'issue' } | null>(null)
   
-  const [monitorPrompt, setMonitorPrompt] = useState<{ id: number, name: string, image: string, year: string, publisher: string, metadataSource?: string } | null>(null);
+  const [monitorPrompt, setMonitorPrompt] = useState<{ id: number | string | null, name: string, image: string | null, year: string, publisher: string, metadataSource?: string } | null>(null);
   
   const [results, setResults] = useState<SearchResult[]>([])
   const [loading, setLoading] = useState(false)
@@ -84,7 +104,7 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
   const [hasMoreSearch, setHasMoreSearch] = useState(false);
   const [isSearchingMore, setIsSearchingMore] = useState(false);
 
-  const [selectedItem, setSelectedItem] = useState<any>(null)
+  const [selectedItem, setSelectedItem] = useState<SelectedItem | null>(null)
   const [volumeIssues, setVolumeIssues] = useState<Issue[]>([])
   
   const [requestingTarget, setRequestingTarget] = useState<string | null>(null)
@@ -106,6 +126,7 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
   }, [selectedItem?.volumeId])
   const openSeries = (path: string) => { setOpen(false); router.push(`/library/series?path=${encodeURIComponent(path)}`) }
   const subscribeAndOpen = async () => {
+      if (!selectedItem?.volumeId) return
       setOpening(true)
       await handleRequest(selectedItem.volumeId, seriesBaseName, selectedItem.image, selectedItem.year, 'volume', selectedItem.publisher || 'Unknown', true, undefined, true, selectedItem.metadataSource || 'COMICVINE')
       // the series row is written with the request; a moment later at most
@@ -204,19 +225,31 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
       }
   }
 
+  // Keyed on what the details answer depends on - the id, issue or volume, and the provider (the same
+  // number on the other provider is another comic) - not on the whole selection, which this effect
+  // rewrites with what it fetches. (The route reads id, type and provider only: no volume id.)
+  const selectedItemId = selectedItem?.id;
+  const selectedItemIsVolume = selectedItem?.isVolume;
+  const selectedItemSource = selectedItem?.metadataSource || 'COMICVINE';
   useEffect(() => {
-    if (!selectedItem?.id) return;
-    const itemType = selectedItem.isVolume ? 'volume' : 'issue';
-    
-    fetch(`/api/issue-details?id=${selectedItem.id}&type=${itemType}&volId=${selectedItem.volumeId || ''}&provider=${selectedItem.metadataSource || 'COMICVINE'}&_t=${Date.now()}`)
+    if (!selectedItemId) return;
+    const itemType = selectedItemIsVolume ? 'volume' : 'issue';
+
+    fetch(`/api/issue-details?id=${selectedItemId}&type=${itemType}&provider=${selectedItemSource}&_t=${Date.now()}`)
       .then(res => res.json())
-      .then(data => {
+      .then((data: IssueDetailsReply) => {
         if (data && !data.error) {
-          setSelectedItem((prev: any) => {
-            if (String(prev?.id) !== String(data.id)) return prev; 
+          setSelectedItem((prev) => {
+            // A reply for an item no longer shown (or none at all) changes nothing.
+            if (!prev || String(prev.id) !== String(data.id)) return prev;
             return {
                 ...prev,
                 ...data,
+                // A reply with no volume (Metron's, when its issue names no series) keeps the search
+                // result's. Until beta.044 its null replaced it, and every request from the pane went out
+                // with cvId null: an issue was filed under volume "0", tied to no series, and a series
+                // request made the server guess the series by its name.
+                volumeId: data.volumeId ?? prev.volumeId,
                 name: data.name || prev?.name,
                 publisher: (data.publisher && data.publisher !== 'Unknown') ? data.publisher : prev?.publisher,
                 year: (data.year && data.year !== '????') ? data.year : prev?.year,
@@ -226,9 +259,10 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
           });
         }
       });
-  }, [selectedItem?.id, selectedItem?.isVolume]);
+  }, [selectedItemId, selectedItemIsVolume, selectedItemSource]);
 
-  const handleRequest = async (id: number, name: string, image: string, year: string, type: 'volume' | 'issue', publisher: string, monitored: boolean = false, issueNumber?: string, monitorOnly: boolean = false, metadataSource: string = 'COMICVINE', directSource?: 'getcomics') => {
+  // id, image and publisher as the detail pane holds them (see SelectedItem).
+  const handleRequest = async (id: number | string | null, name: string, image: string | null, year: string, type: 'volume' | 'issue', publisher: string | undefined, monitored: boolean = false, issueNumber?: string, monitorOnly: boolean = false, metadataSource: string = 'COMICVINE', directSource?: 'getcomics') => {
     if (!canRequest) {
         toast({ title: "Requests not enabled", description: "Ask an admin to grant you the Request permission.", variant: "destructive" });
         return;
@@ -276,9 +310,9 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
             setActiveRequests(prev => [
                 ...prev, 
                 { 
-                    volumeId: id.toString(), 
+                    volumeId: String(id), 
                     name: exactIssueName, 
-                    status: (session?.user as any)?.role === 'ADMIN' ? 'PENDING' : 'PENDING_APPROVAL' 
+                    status: session?.user?.role === 'ADMIN' ? 'PENDING' : 'PENDING_APPROVAL' 
                 }
             ]);
         }
@@ -399,7 +433,7 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
                       
                       <div className="relative aspect-[2/3] w-full rounded-lg overflow-hidden border bg-muted shadow-md border-border transition-colors duration-300">
                         {item.image ? (
-                            <img src={item.image} alt={item.name} className="absolute inset-0 w-full h-full object-contain transition-transform duration-200 ease-out group-hover:scale-105" />
+                            <img loading="lazy" decoding="async" src={item.image} alt={item.name} className="absolute inset-0 w-full h-full object-contain transition-transform duration-200 ease-out group-hover:scale-105" />
                         ) : (
                             <div className="absolute inset-0 w-full h-full flex flex-col items-center justify-center bg-muted text-muted-foreground/30">
                                 <ImageIcon className="w-10 h-10 mb-2" />
@@ -581,11 +615,11 @@ export function RequestSearch({ variant = 'home', query }: { variant?: 'home' | 
                       <div className="space-y-6">
                              {hasCreators && (
                                 <div className="grid grid-cols-2 gap-4 bg-muted/50 p-4 rounded-lg border border-border transition-colors duration-300">
-                                    {selectedItem.writers?.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Writer</p><p className="text-sm font-medium text-foreground">{selectedItem.writers.join(", ")}</p></div>)}
-                                    {selectedItem.artists?.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Artist</p><p className="text-sm font-medium text-foreground">{selectedItem.artists.join(", ")}</p></div>)}
-                                    {selectedItem.coverArtists?.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><ImageIcon className="w-3 h-3" /> Cover Artist</p><p className="text-sm font-medium text-foreground">{selectedItem.coverArtists.join(", ")}</p></div>)}
-                                    {selectedItem.colorists?.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Colorist</p><p className="text-sm font-medium text-foreground">{selectedItem.colorists.join(", ")}</p></div>)}
-                                    {selectedItem.letterers?.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Letterer</p><p className="text-sm font-medium text-foreground">{selectedItem.letterers.join(", ")}</p></div>)}
+                                    {selectedItem.writers && selectedItem.writers.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Writer</p><p className="text-sm font-medium text-foreground">{selectedItem.writers.join(", ")}</p></div>)}
+                                    {selectedItem.artists && selectedItem.artists.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Artist</p><p className="text-sm font-medium text-foreground">{selectedItem.artists.join(", ")}</p></div>)}
+                                    {selectedItem.coverArtists && selectedItem.coverArtists.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><ImageIcon className="w-3 h-3" /> Cover Artist</p><p className="text-sm font-medium text-foreground">{selectedItem.coverArtists.join(", ")}</p></div>)}
+                                    {selectedItem.colorists && selectedItem.colorists.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Colorist</p><p className="text-sm font-medium text-foreground">{selectedItem.colorists.join(", ")}</p></div>)}
+                                    {selectedItem.letterers && selectedItem.letterers.length > 0 && (<div><p className="text-[10px] sm:text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Letterer</p><p className="text-sm font-medium text-foreground">{selectedItem.letterers.join(", ")}</p></div>)}
                                 </div>
                              )}
 

@@ -3,7 +3,6 @@ export const dynamic = 'force-dynamic';
 
 import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
-import axios from 'axios';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { Logger } from '@/lib/logger';
@@ -18,6 +17,7 @@ import { getAccessibleLibraryIds, canAccessLibraryId } from '@/lib/library-acces
 import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import { issueIdentityMismatch } from '@/lib/metadata/issue-identity';
 import { normalizeCoverage } from '@/lib/utils/coverage';
+import type { LibraryIssueDetail } from '@/types/api/library-issue';
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -41,7 +41,7 @@ export async function GET(request: Request) {
     // Per-library access: the issue's series must be in a library the user has been granted (admins bypass).
     const authOptions = await getAuthOptions();
     const session = await getServerSession(authOptions);
-    const accessibleLibs = await getAccessibleLibraryIds((session?.user as any)?.id, (session?.user as any)?.role);
+    const accessibleLibs = await getAccessibleLibraryIds(session?.user?.id, session?.user?.role);
     if (!canAccessLibraryId(accessibleLibs, issue.series?.libraryId)) {
         return NextResponse.json({ error: "You don't have access to this library." }, { status: 403 });
     }
@@ -68,9 +68,10 @@ export async function GET(request: Request) {
     const parsedEditor = safeParse((issue as any).editor);
     const parsedTranslator = safeParse((issue as any).translator);
     const parsedTags = safeParse((issue as any).tags);
-    // #199 Call-3 Beta B: the typed/scalar per-issue remainder, returned on BOTH response paths so
-    // the (Beta C) editor never loads blanks it could then save over. Providers don't supply these —
-    // they come from files, embeds, and admins — so the deep-fetch path returns the stored values.
+    // #199 Call-3 Beta B: the typed/scalar per-issue remainder, returned on EVERY reply (the Metron
+    // deep fetch included since beta.039) so the (Beta C) editor never loads blanks it could then
+    // save over. Providers don't supply these — they come from files, embeds, and admins — so the
+    // deep-fetch replies return the stored values. LibraryIssueDetail requires them on all three.
     const issueComicInfoRest = {
         tags: parsedTags,
         mainCharacterOrTeam: (issue as any).mainCharacterOrTeam ?? null,
@@ -139,6 +140,12 @@ export async function GET(request: Request) {
                     const mergedArcs = mergeList(deepData.storyArcs, parsedStoryArcs);
                     const finalStoryArcs = mergedArcs.length > 0 ? mergedArcs : ["NONE"];
                     const finalTeams = mergeList(deepData.teams, parsedTeams);
+                    // Metron's own inker/editor/translator credits (the provider splits them out) — stored
+                    // and answered like ComicVine's. Until beta.039 this reply had none of them, so the
+                    // editor and the reader's tagging, loading from it, saved blanks over the stored ones.
+                    const finalInker = mergeList(deepData.inker, parsedInker);
+                    const finalEditor = mergeList(deepData.editor, parsedEditor);
+                    const finalTranslator = mergeList(deepData.translator, parsedTranslator);
 
                     await prisma.issue.update({
                         where: { id: issue.id },
@@ -148,6 +155,9 @@ export async function GET(request: Request) {
                             coverArtists: JSON.stringify(finalCoverArtists),
                             colorists: JSON.stringify(finalColorists),
                             letterers: JSON.stringify(finalLetterers),
+                            inker: JSON.stringify(finalInker),
+                            editor: JSON.stringify(finalEditor),
+                            translator: JSON.stringify(finalTranslator),
                             characters: JSON.stringify(finalCharacters),
                             storyArcs: JSON.stringify(finalStoryArcs),
                             teams: JSON.stringify(finalTeams),
@@ -168,13 +178,18 @@ export async function GET(request: Request) {
                         coverArtists: finalCoverArtists,
                         colorists: finalColorists,
                         letterers: finalLetterers,
+                        inker: finalInker,
+                        editor: finalEditor,
+                        translator: finalTranslator,
                         characters: finalCharacters,
                         genres: parsedGenres,
                         storyArcs: finalStoryArcs,
                         teams: finalTeams,
                         locations: parsedLocations,
-                        description: safeDescription(newDescription)
-                    });
+                        ...issueComicInfoRest,
+                        description: safeDescription(newDescription),
+                        hasCustomMetadata: !!issue.hasCustomMetadata
+                    } satisfies LibraryIssueDetail);
                 }
 
             } catch (e) {
@@ -282,7 +297,7 @@ export async function GET(request: Request) {
                             ...issueComicInfoRest,
                             description: safeDescription(newDescription),
                             hasCustomMetadata: !!issue.hasCustomMetadata
-                        });
+                        } satisfies LibraryIssueDetail);
                     }
                 } catch (e) {
                     Logger.log(`Deep fetch failed, falling back to DB data: ${getErrorMessage(e)}`, 'error');
@@ -314,7 +329,7 @@ export async function GET(request: Request) {
         description: safeDescription(issue.description),
         // Manual-edits lock state — the metadata editor shows it and offers the unlock (issue #194 (f)).
         hasCustomMetadata: !!issue.hasCustomMetadata
-    });
+    } satisfies LibraryIssueDetail);
   } catch (error: unknown) {
     Logger.log(`[Library Issue API] Error: ${getErrorMessage(error)}`, 'error');
     return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
@@ -349,7 +364,7 @@ export async function PATCH(request: Request) {
                 where: { id: issueId },
                 data: { hasCustomMetadata: false, matchState: 'MATCHED' },
             });
-            await AuditLogger.log('RESTORE_ISSUE_DEFAULTS', { issueId, issueName, scope: 'single' }, (session.user as any).id);
+            await AuditLogger.log('RESTORE_ISSUE_DEFAULTS', { issueId, issueName, scope: 'single' }, session.user.id);
             return NextResponse.json({ success: true, unlocked: true });
         }
 
@@ -371,7 +386,7 @@ export async function PATCH(request: Request) {
             }
             if (normalized !== ((existing as any).coversIssues ?? null)) {
                 await prisma.issue.update({ where: { id: issueId }, data: { coversIssues: normalized } });
-                await AuditLogger.log('UPDATE_ISSUE_COVERAGE', { issueId, issueName, coversIssues: normalized }, (session.user as any).id);
+                await AuditLogger.log('UPDATE_ISSUE_COVERAGE', { issueId, issueName, coversIssues: normalized }, session.user.id);
                 coverageChanged = true;
             }
             const otherKeys = Object.keys(body).filter(k => k !== 'issueId' && k !== 'coversIssues');
@@ -439,7 +454,7 @@ export async function PATCH(request: Request) {
         // Zero changes → zero writes: no lock, no DEEP_SYNCED stamp, no ComicInfo embed. The
         // #194 terminal state was exactly a no-op blank save locking an already-blank row forever.
         if (changedFields.length === 0) {
-            await AuditLogger.log('UPDATE_ISSUE_METADATA', { issueId, issueName, changed: false, wroteToFile: false }, (session.user as any).id);
+            await AuditLogger.log('UPDATE_ISSUE_METADATA', { issueId, issueName, changed: false, wroteToFile: false }, session.user.id);
             return NextResponse.json({ success: true, changed: false, wroteToFile: false });
         }
 
@@ -478,7 +493,7 @@ export async function PATCH(request: Request) {
             issueName,
             changedFields,
             wroteToFile: !!writeToFile
-        }, (session.user as any).id);
+        }, session.user.id);
 
         return NextResponse.json({ success: true, changed: true, changedFields, wroteToFile: !!writeToFile });
     } catch (error: unknown) {
@@ -509,7 +524,7 @@ export async function DELETE(request: Request) {
         await AuditLogger.log('DELETE_ISSUE', { 
             issueId, 
             deletedPhysicalFile: deleteFile ? fullPath : 'None' 
-        }, (session.user as any).id);
+        }, session.user.id);
         
         return NextResponse.json({ success: true });
     } catch (error: unknown) {

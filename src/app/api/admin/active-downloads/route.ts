@@ -8,6 +8,8 @@ import { decryptSecret } from '@/lib/encryption';
 import { qbitAuthHeaders } from '@/lib/download-clients';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
+import { createTransmissionRpc, getTransmissionTorrents, mapTransmissionDownloads } from '@/lib/transmission';
+import type { ActiveDownloadRow, ActiveDownloadsReply } from '@/types/api/admin';
 
 export async function GET() {
   // NOTE: the per-client polling below duplicates DownloadService.getAllActiveDownloads()
@@ -16,14 +18,14 @@ export async function GET() {
   try {
     // Defense-in-depth behind the middleware /api/admin/* gate — enforce admin in-handler too.
     const session = await getServerSession(await getAuthOptions());
-    if ((session?.user as any)?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
+    if (session?.user?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
 
     const clients = await prisma.downloadClient.findMany();
     if (clients.length === 0) {
         return NextResponse.json({ success: true, activeDownloads: [] });
     }
 
-    const allDownloads: any[] = [];
+    const allDownloads: ActiveDownloadRow[] = [];
     
     const customHeaders = await prisma.customHeader.findMany();
     const headers: any = { 'User-Agent': 'Omnibus/1.0' };
@@ -68,6 +70,11 @@ export async function GET() {
                     clientName: client.name
                 }));
                 allDownloads.push(...mapped);
+            }
+            else if (client.type === 'transmission') {
+                const rpc = createTransmissionRpc(client, headers, 15000);
+                const torrents = await getTransmissionTorrents(rpc);
+                allDownloads.push(...mapTransmissionDownloads(torrents, categoryString, client.name));
             }
             else if (client.type === 'deluge') {
                 const authRes = await axios.post(`${cleanUrl}/json`, { method: "auth.login", params: [client.pass], id: 1 }, { headers, timeout: 15000 });
@@ -128,7 +135,7 @@ export async function GET() {
                     }
                 } catch (e) { Logger.log(`[Active Downloads] Failed to fetch NZBGet history`, 'warn'); }
             }
-        } catch (e: any) {
+        } catch (e) {
             Logger.log(`[Active Downloads] ${client.name} failed to respond or timed out. Skipping.`, 'warn');
             continue; 
         }
@@ -149,7 +156,7 @@ export async function GET() {
 
     const filteredDownloads = allDownloads.filter(d => !ignoredIds.includes(d.id) || linkedHashes.includes(d.id));
 
-    return NextResponse.json({ success: true, activeDownloads: filteredDownloads });
+    return NextResponse.json({ success: true, activeDownloads: filteredDownloads } satisfies ActiveDownloadsReply);
 
   } catch (error: unknown) {
     Logger.log(`[Active Downloads API] Error: ${getErrorMessage(error)}`, 'error');

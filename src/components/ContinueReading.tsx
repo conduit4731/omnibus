@@ -8,6 +8,8 @@ import Link from "next/link";
 import { Logger } from "@/lib/logger";
 import { getErrorMessage } from "@/lib/utils/error";
 import { seriesHref } from "@/components/series-link";
+import type { SeriesIssueResult } from "@/types/api/series-issues";
+import type { RecentProgressItem, RecentProgressReply } from "@/types/api/shelves";
 
 function DynamicCover({ metadataId, metadataSource, issueNumber, fallbackUrl, altName }: { metadataId: string | null, metadataSource: string, issueNumber: string, fallbackUrl: string, altName: string }) {
     const [cover, setCover] = useState<string | null>(fallbackUrl);
@@ -17,7 +19,7 @@ function DynamicCover({ metadataId, metadataSource, issueNumber, fallbackUrl, al
         const cacheKey = `meta-vol-${metadataSource}-${metadataId}`;
         const cached = sessionStorage.getItem(cacheKey);
         
-        const extractCover = (issues: any[]) => {
+        const extractCover = (issues: SeriesIssueResult[]) => {
             const parsedNum = parseFloat(issueNumber);
             const matched = issues.find(cv => parseFloat(cv.issueNumber || cv.issue_number) === parsedNum);
             if (matched && matched.image && typeof matched.image === 'string') {
@@ -55,14 +57,14 @@ function DynamicCover({ metadataId, metadataSource, issueNumber, fallbackUrl, al
 
 // excludePaths (fork): issues the main reading list shelf already shows
 export function ContinueReading({ excludePaths }: { excludePaths?: Set<string> } = {}) {
-  const [items, setItems] = useState<any[]>([]);
+  const [items, setItems] = useState<RecentProgressItem[]>([]);
   const [loading, setLoading] = useState(true);
   const router = useRouter();
 
   useEffect(() => {
     fetch('/api/progress/recent')
       .then(res => res.json())
-      .then(data => {
+      .then((data: RecentProgressReply) => {
         if (data.items) setItems(data.items);
       })
       .catch(err => console.error("Failed to fetch recent progress:", err))
@@ -107,7 +109,7 @@ export function ContinueReading({ excludePaths }: { excludePaths?: Set<string> }
               onClick={() => router.push(`/reader?path=${encodeURIComponent(item.filePath)}&series=${encodeURIComponent(item.seriesPath)}`)}
             >
               <DynamicCover 
-                  metadataId={item.metadataId || (item.seriesCvId ? item.seriesCvId.toString() : null)} 
+                  metadataId={item.metadataId || null} 
                   metadataSource={item.metadataSource || 'COMICVINE'}
                   issueNumber={item.issueNumber} 
                   fallbackUrl={item.seriesCoverUrl} 

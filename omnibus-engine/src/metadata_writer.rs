@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde::Deserialize;
 use tokio::task::JoinSet;
-use zip::{ZipArchive, ZipWriter, write::FileOptions};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 
 #[derive(Deserialize, Debug)]
 pub struct EmbedRequest {
@@ -98,7 +98,7 @@ pub async fn process_embed_job(db: Db, payload: EmbedRequest) -> anyhow::Result<
                s.gtin, s.notes, s."scanInformation", s.review,
                s."mainCharacterOrTeam", s."alternateSeries", s."alternateNumber",
                CAST(s."alternateCount" AS TEXT) AS "alternateCountText", s."storyArcNumber",
-               av."volumeId" as attached_volume_id, av."metadataSource" as attached_source
+               av."volumeId" as attached_volume_id, av."metadataSource" as attached_source, av.kind as attached_kind, av.name as attached_name
         FROM "Issue" i
         JOIN "Series" s ON i."seriesId" = s.id
         LEFT JOIN "AttachedVolume" av ON i."attachedVolumeId" = av.id
@@ -283,9 +283,11 @@ fn build_comic_info_xml(row: &sqlx::any::AnyRow, omit_issue_id: bool) -> String 
     let imprint = g("imprint").unwrap_or_default();
     // #203: an annual row's <Format> is its domain — "Annual" wins over the series default so the
     // flag survives the ComicInfo round-trip (scan reads Format back) even for files whose NAME
-    // lacks the token. Non-annual rows keep the series value exactly as before.
+    // lacks the token. #257: a book on a COLLECTED shelf is a collected edition, not one of the
+    // run's issues — its edition's kind (TPB / HC / Omnibus / GN, read from the edition's name) wins
+    // the same way. Other rows keep the series value exactly as before.
     let issue_is_annual = row.try_get::<i64, _>("issue_is_annual").map(|v| v != 0).unwrap_or(false);
-    let format = if issue_is_annual { "Annual".to_string() } else { g("format").unwrap_or_default() };
+    let format = collected_or_series_format(issue_is_annual, g("attached_kind").as_deref(), g("attached_name").as_deref(), &series_name, g("format"));
     let language_iso = g("languageISO").unwrap_or_default();
     let age_rating = g("ageRating").unwrap_or_default();
     // #199 Call-3 Beta B: the genuinely-per-issue fields flip to the same issue-wins pairing as
@@ -498,6 +500,45 @@ fn format_month_year(date_str: &str) -> String {
     match parts.next().and_then(|m| m.parse::<usize>().ok()) {
         Some(m) if (1..=12).contains(&m) => format!("{} {}", MONTH_NAMES[m - 1], year),
         _ => year,
+    }
+}
+
+/// A collected edition's kind as its name says it (#257): "Omnibus", "HC" (hardcover, deluxe,
+/// absolute), "GN" (graphic novel), else "TPB". Read from the NAME — the one thing about a local
+/// edition that series.json restores — so a rebuilt library writes the same Format. Only the part
+/// the edition adds to its series' name counts ("Absolute Batman TPB" is a TPB, not an Absolute
+/// HC). Whole words, case-insensitive. EXACT twin of collectedFormatFromName (collected-edition.ts).
+pub(crate) fn collected_format_from_name(name: &str, series: &str) -> &'static str {
+    let own = crate::scanner::strip_series_prefix(name, series).unwrap_or_else(|| name.to_string());
+    let name = own.as_str();
+    static OMNIBUS: OnceLock<Regex> = OnceLock::new();
+    static HC: OnceLock<Regex> = OnceLock::new();
+    static GN: OnceLock<Regex> = OnceLock::new();
+    let omnibus = OMNIBUS.get_or_init(|| Regex::new(r"(?i)\bomnibus\b").unwrap());
+    let hc = HC.get_or_init(|| Regex::new(r"(?i)\b(?:hc|hard\s?cover|deluxe|absolute)\b").unwrap());
+    let gn = GN.get_or_init(|| Regex::new(r"(?i)\b(?:graphic novel|ogn|gn)\b").unwrap());
+    if omnibus.is_match(name) {
+        "Omnibus"
+    } else if hc.is_match(name) {
+        "HC"
+    } else if gn.is_match(name) {
+        "GN"
+    } else {
+        "TPB"
+    }
+}
+
+/// A file's ComicInfo <Format>: "Annual" for an annual (#203), the edition's kind for a book on a
+/// COLLECTED shelf (#257), else the series' own value (blank when it has none). #271: a series value
+/// naming Annual is never stamped on one of the run's issues — the scanner reads <Format> Annual
+/// back as an annual, so every rescan would turn the run into annual twins.
+fn collected_or_series_format(is_annual: bool, attached_kind: Option<&str>, attached_name: Option<&str>, series_name: &str, series_format: Option<String>) -> String {
+    if is_annual {
+        "Annual".to_string()
+    } else if attached_kind == Some("COLLECTED") {
+        collected_format_from_name(attached_name.unwrap_or(""), series_name).to_string()
+    } else {
+        series_format.filter(|f| crate::scanner::find_annual_token(f).is_none()).unwrap_or_default()
     }
 }
 
@@ -805,7 +846,7 @@ fn read_comicinfo_from_zip(path: &Path) -> anyhow::Result<Option<String>> {
     let mut archive = ZipArchive::new(file)?;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
-        if entry.name().eq_ignore_ascii_case("comicinfo.xml") {
+        if entry.name()?.eq_ignore_ascii_case("comicinfo.xml") {
             let mut s = String::new();
             entry.read_to_string(&mut s)?;
             return Ok(Some(s));
@@ -980,8 +1021,9 @@ fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
 
     let tmp_path = crate::converter::temp_sibling(path, "embed");
 
-    let result = (|| -> anyhow::Result<()> {
+    let result = (|| -> anyhow::Result<crate::converter::FileStamp> {
         let file = File::open(path)?;
+        let opened = crate::converter::FileStamp::of(&file.metadata()?);
         let mut archive = ZipArchive::new(file)?;
 
         let tmp_file = File::create(&tmp_path)?;
@@ -989,32 +1031,37 @@ fn inject_xml_into_zip(file_path: &str, generated_xml: &str) -> bool {
 
         for i in 0..archive.len() {
             let mut inner_file = archive.by_index(i)?;
-            if inner_file.name().eq_ignore_ascii_case("comicinfo.xml") { continue; }
+            if inner_file.name()?.eq_ignore_ascii_case("comicinfo.xml") { continue; }
 
             // Preserve the original entry's compression method instead of forcing Stored.
-            let options = FileOptions::default().compression_method(inner_file.compression());
-            zip_writer.start_file(inner_file.name(), options)?;
+            let options = SimpleFileOptions::default().compression_method(inner_file.compression());
+            zip_writer.start_file(inner_file.name()?, options)?;
             std::io::copy(&mut inner_file, &mut zip_writer)?;
         }
 
-        let options = FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         zip_writer.start_file("ComicInfo.xml", options)?;
         zip_writer.write_all(xml_content.as_bytes())?;
         zip_writer.finish()?;
 
-        Ok(())
+        Ok(opened)
     })();
 
     match result {
-        Ok(_) => {
+        Ok(opened) => {
             // FIX (comicinfo-embed-logging): the rename result was silently discarded via .is_ok() --
             // a failure here (e.g. cross-device rename, permissions) left the .tmp file orphaned on
             // disk with no trace in any log.
-            match std::fs::rename(&tmp_path, path) {
-                Ok(_) => true,
+            match crate::converter::replace_if_unchanged(&tmp_path, path, opened) {
+                Ok(true) => true,
+                // #301: Standardize renamed the file (or another writer replaced it) while this
+                // rewrite ran. Renaming over the old name would leave a second copy there.
+                Ok(false) => {
+                    log::warn!("[Writer] {} was moved or changed while its ComicInfo.xml was being written, so it was left as it is; the next metadata sync writes it", file_path);
+                    false
+                }
                 Err(e) => {
                     log::error!("[Writer] Failed to rename {} into place over {}: {}", tmp_path.display(), file_path, e);
-                    let _ = std::fs::remove_file(&tmp_path);
                     false
                 }
             }
@@ -1032,6 +1079,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn comicinfo_format_marks_annuals_and_collected_books() {
+        assert_eq!(collected_or_series_format(true, Some("COLLECTED"), Some("Saga Omnibus"), "Saga", Some("Digital".into())), "Annual");
+        assert_eq!(collected_or_series_format(true, None, None, "Saga", None), "Annual");
+        assert_eq!(collected_or_series_format(false, Some("COLLECTED"), Some("Power Rangers Prime TPB"), "Power Rangers Prime", Some("Digital".into())), "TPB");
+        assert_eq!(collected_or_series_format(false, Some("COLLECTED"), Some("Captain America Omnibus"), "Captain America", None), "Omnibus");
+        assert_eq!(collected_or_series_format(false, Some("COLLECTED"), Some("Absolute Batman TPB"), "Absolute Batman", None), "TPB");
+        assert_eq!(collected_or_series_format(false, Some("COLLECTED"), None, "Saga", None), "TPB");
+        assert_eq!(collected_or_series_format(false, Some("ANNUAL"), Some("Batman Annual"), "Batman", Some("Digital".into())), "Digital");
+        assert_eq!(collected_or_series_format(false, None, None, "Saga", Some("Digital".into())), "Digital");
+        assert_eq!(collected_or_series_format(false, None, None, "Saga", None), "");
+    }
+
+    // #271 guard B: a series format naming Annual is never stamped onto one of the run's issues —
+    // every rescan would read the run back as annuals. An annual row still says "Annual", and any
+    // other series format is written as it is.
+    #[test]
+    fn comicinfo_format_never_stamps_a_series_annual_onto_the_run() {
+        assert_eq!(collected_or_series_format(false, None, None, "Worlds Finest", Some("Annual".into())), "");
+        assert_eq!(collected_or_series_format(false, None, None, "Worlds Finest", Some("Annual Series".into())), "");
+        assert_eq!(collected_or_series_format(false, Some("ANNUAL"), Some("Worlds Finest 2024 Annual"), "Worlds Finest", Some("annual".into())), "");
+        assert_eq!(collected_or_series_format(true, None, None, "Worlds Finest", Some("Annual".into())), "Annual");
+        assert_eq!(collected_or_series_format(false, None, None, "Worlds Finest", Some("Annualized Edition".into())), "Annualized Edition", "word-bounded");
+    }
+
+    // Twin of the collectedFormatFromName cases in __tests__/lib/utils/collected-edition.test.ts.
+    #[test]
+    fn collected_format_reads_the_editions_kind_from_its_name() {
+        for (name, series, kind) in [
+            ("Captain America Omnibus", "Captain America", "Omnibus"),
+            ("Absolute Batman Omnibus", "Absolute Batman", "Omnibus"),
+            ("Absolute Batman TPB", "Absolute Batman", "TPB"),
+            ("Batman - The Dark Knight Returns - Deluxe Edition", "Batman", "HC"),
+            ("Saga HC", "Saga", "HC"),
+            ("Saga Hardcover", "Saga", "HC"),
+            ("Absolute Sandman", "The Sandman", "HC"),
+            ("Maus Graphic Novel", "Maus", "GN"),
+            ("Power Rangers Prime TPB", "Power Rangers Prime", "TPB"),
+            ("Ghost Rider Epic Collection", "Ghost Rider", "TPB"),
+            ("Omnibusman", "Batman", "TPB"),
+            ("Saga", "Saga", "TPB"),
+            ("", "Saga", "TPB"),
+        ] {
+            assert_eq!(collected_format_from_name(name, series), kind, "{name} / {series}");
+        }
+    }
+
+    #[test]
     fn inject_xml_skips_repack_when_unchanged() {
         use std::io::{Cursor, Write as _};
         // Build a cbz with a page + an existing ComicInfo.xml, written to a temp file.
@@ -1039,7 +1133,7 @@ mod tests {
             let mut buf = Vec::new();
             {
                 let mut zw = ZipWriter::new(Cursor::new(&mut buf));
-                let opts: FileOptions = FileOptions::default();
+                let opts: SimpleFileOptions = SimpleFileOptions::default();
                 zw.start_file("page1.jpg", opts).unwrap();
                 zw.write_all(b"not-a-real-image").unwrap();
                 zw.start_file("ComicInfo.xml", opts).unwrap();
@@ -1077,7 +1171,7 @@ mod tests {
         let cbz = dir.join("Batman 001.cbz");
         {
             let mut zw = ZipWriter::new(File::create(&cbz).unwrap());
-            zw.start_file("01.jpg", FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", SimpleFileOptions::default()).unwrap();
             zw.write_all(b"page").unwrap();
             zw.finish().unwrap();
         }
@@ -1096,6 +1190,94 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // #301: Standardize renamed a big trade while its ComicInfo.xml was being written. The rewrite
+    // was then renamed over the old name anyway, which left a second, full copy there.
+    #[test]
+    fn an_embed_never_leaves_a_copy_at_the_name_standardize_moved_the_file_from() {
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_moved_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("Absolute Batman v02 - Abomination (2026).cbz");
+        let renamed = dir.join("Absolute Batman #002.cbz");
+        std::fs::write(&old, crate::converter::stored_zip(&[("01.jpg", b"page")])).unwrap();
+        let before = std::fs::read(&old).unwrap();
+        let to = renamed.clone();
+
+        let ok = crate::converter::test_support::changing_mid_rewrite(move |path| std::fs::rename(path, &to).unwrap(),
+            || inject_xml_into_zip(old.to_str().unwrap(), "<ComicInfo>NEW</ComicInfo>"));
+
+        assert!(!ok, "the embed reports that it wrote nothing");
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left, vec!["Absolute Batman #002.cbz"], "one file: no copy at the old name, no temp file");
+        assert_eq!(std::fs::read(&renamed).unwrap(), before, "the renamed original is untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Some archives from the wild name two entries alike. zip's writer refuses to write a name twice
+    // (since 2.x) and the embed copies every entry, so this proves the copy sees each name once - the
+    // last copy, which by_name always served - and the embed still goes through.
+    #[test]
+    fn embed_rewrites_an_archive_with_a_repeated_entry_name() {
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_dup_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cbz = dir.join("Batman 001.cbz");
+        std::fs::write(&cbz, crate::converter::stored_zip(&[("01.jpg", b"FIRST"), ("02.jpg", b"TWO"), ("01.jpg", b"SECOND")])).unwrap();
+
+        assert!(inject_xml_into_zip(cbz.to_str().unwrap(), "<ComicInfo>NEW</ComicInfo>"));
+
+        let mut za = ZipArchive::new(File::open(&cbz).unwrap()).unwrap();
+        let names: Vec<String> = (0..za.len()).map(|i| za.by_index(i).unwrap().name().unwrap().to_string()).collect();
+        assert_eq!(names, vec!["01.jpg", "02.jpg", "ComicInfo.xml"]);
+        let mut page = String::new();
+        za.by_name("01.jpg").unwrap().read_to_string(&mut page).unwrap();
+        assert_eq!(page, "SECOND");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // zip dates a new entry 1980-01-01 unless its "time" feature is on (Cargo.toml).
+    #[test]
+    fn an_embedded_comicinfo_carries_the_date_it_was_written() {
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_date_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cbz = dir.join("Batman 001.cbz");
+        std::fs::write(&cbz, crate::converter::stored_zip(&[("01.jpg", b"page")])).unwrap();
+
+        assert!(inject_xml_into_zip(cbz.to_str().unwrap(), "<ComicInfo>NEW</ComicInfo>"));
+
+        let mut za = ZipArchive::new(File::open(&cbz).unwrap()).unwrap();
+        let written = za.by_name("ComicInfo.xml").unwrap().last_modified().expect("a timestamp");
+        assert!(written.year() >= 2026, "dated {written:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Some archives compress their pages with bzip2 (zip's "bzip2" feature, Cargo.toml). The embed
+    // keeps every page's compression method, so it has to read and write that one too.
+    #[test]
+    fn embed_keeps_a_bzip2_page_readable_and_bzip2() {
+        let dir = std::env::temp_dir().join(format!("omnibus_embed_bz2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cbz = dir.join("Batman 001.cbz");
+        {
+            let mut zw = ZipWriter::new(File::create(&cbz).unwrap());
+            zw.start_file("01.jpg", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Bzip2)).unwrap();
+            zw.write_all(b"a bzip2 page").unwrap();
+            zw.finish().unwrap();
+        }
+
+        assert!(inject_xml_into_zip(cbz.to_str().unwrap(), "<ComicInfo>NEW</ComicInfo>"));
+
+        let mut za = ZipArchive::new(File::open(&cbz).unwrap()).unwrap();
+        let mut page = za.by_name("01.jpg").unwrap();
+        assert_eq!(page.compression(), zip::CompressionMethod::Bzip2);
+        let mut bytes = String::new();
+        page.read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "a bzip2 page");
+        drop(page);
+        assert_eq!(read_comicinfo_from_zip(&cbz).unwrap().as_deref(), Some("<ComicInfo>NEW</ComicInfo>"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // #199: the full ComicInfo default set — issue-wins pairing, series-only tags, and the B&W
     // tri-state — proven end-to-end through the real embed job against a file-backed SQLite +
     // real cbz (the round-trip test's fixture pattern).
@@ -1108,7 +1290,7 @@ mod tests {
         {
             let f = File::create(&cbz).unwrap();
             let mut zw = ZipWriter::new(f);
-            zw.start_file("01.jpg", FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", SimpleFileOptions::default()).unwrap();
             zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             zw.finish().unwrap();
         }
@@ -1250,9 +1432,9 @@ mod tests {
         let build_cbz = |path: &std::path::Path| {
             let f = File::create(path).unwrap();
             let mut zw = ZipWriter::new(f);
-            zw.start_file("01.jpg", FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", SimpleFileOptions::default()).unwrap();
             zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
-            zw.start_file("ComicInfo.xml", FileOptions::default()).unwrap();
+            zw.start_file("ComicInfo.xml", SimpleFileOptions::default()).unwrap();
             zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Series>Old Name</Series><Title>Old file title</Title><Summary>file summary</Summary><Count>6</Count><PageCount>17</PageCount><Pages><Page Image="0" Type="FrontCover" /><Page Image="1" /></Pages></ComicInfo>"#).unwrap();
             zw.finish().unwrap();
         };
@@ -1337,7 +1519,7 @@ mod tests {
             let p = folder.join(name);
             let f = File::create(&p).unwrap();
             let mut zw = ZipWriter::new(f);
-            zw.start_file("01.jpg", FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", SimpleFileOptions::default()).unwrap();
             zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             zw.finish().unwrap();
             p

@@ -9,15 +9,17 @@ import { Badge } from "@/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from "@/components/ui/dialog"
 import { useToast } from "@/components/ui/use-toast"
-import { Loader2, Calendar as CalendarIcon, Clock, ChevronLeft, ChevronRight, Image as ImageIcon, BookOpen, Download, Plus, Activity, Check, ExternalLink, Eye } from "lucide-react"
+import { Loader2, Calendar as CalendarIcon, Clock, ChevronLeft, ChevronRight, Image as ImageIcon, Download, Plus, Check, ExternalLink, Eye } from "lucide-react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
 import { useSession } from "next-auth/react"
 import { BatcaveButton, GetComicsButton, RequestIconButton } from "@/components/batcave-button"
 import { FollowBell } from "@/components/follow-bell"
+import { CalendarRequestChip } from "@/components/calendar-request-chip"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
 import { ReleaseCalendar } from "@/components/release-calendar"
 import type { CalendarView } from "@/lib/calendar-range"
+import type { CalendarLibraryState } from "@/types/api/calendar"
 
 interface UpcomingIssue {
     id: string | number;
@@ -35,13 +37,16 @@ interface UpcomingIssue {
     parsedDay?: string;
     monitored?: boolean;
     inLibrary?: boolean;
-    libraryState?: 'UNRELEASED' | 'RELEASED' | 'IN_LIBRARY';
+    // The tracked tab and the personal pull list (GET /api/calendar, CalendarRelease): where the issue
+    // stands in the library, and what its request is doing (beta.042).
+    libraryState?: CalendarLibraryState;
+    requestStatus?: string | null;
 }
 
 export default function CalendarPage() {
     const { data: session, status } = useSession();
     const isAdmin = session?.user?.role === 'ADMIN';
-    const canRequest = isAdmin || (session?.user as any)?.canRequest;
+    const canRequest = isAdmin || session?.user?.canRequest;
 
     // Personal-first since the follow feature landed: the pull list IS the user's calendar. The
     // tracked and global tabs keep their values ("my-pulls" predates the personal tab; renaming
@@ -257,6 +262,7 @@ export default function CalendarPage() {
                                     <div>
                                         <p className="font-bold text-xs truncate text-foreground group-hover:text-primary transition-colors" title={issue.seriesName}>{issue.seriesName}</p>
                                         <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest mt-0.5">Issue #{issue.issueNumber}</p>
+                                        <CalendarRequestChip state={issue.libraryState} status={issue.requestStatus} />
                                     </div>
                                     <div className="mt-2 pt-2 border-t border-border">
                                         <Badge variant="secondary" className="w-full justify-center bg-muted text-muted-foreground border-border text-[10px] font-mono">{issue.parsedDay}</Badge>
@@ -557,7 +563,7 @@ export default function CalendarPage() {
                                                                     onClick={(e) => {
                                                                         e.preventDefault();
                                                                         e.stopPropagation();
-                                                                        setMonitorPrompt({ id: volIdKey, name: issue.seriesName, image: issue.coverUrl || "", year: issue.year || "", publisher: issue.publisher, issueNumber: issue.issueNumber, metadataSource: (issue as any).metadataSource || 'METRON' })
+                                                                        setMonitorPrompt({ id: volIdKey, name: issue.seriesName, image: issue.coverUrl || "", year: issue.year || "", publisher: issue.publisher, issueNumber: issue.issueNumber, metadataSource: issue.metadataSource || 'METRON' })
                                                                     }}
                                                                 >
                                                                     {requestingTarget === `vol-${volIdKey}` ? <Loader2 className="w-3 h-3 animate-spin mr-1" /> : <Plus className="w-3 h-3 mr-1" />} Request Series
@@ -607,7 +613,7 @@ export default function CalendarPage() {
                                                             onClick={(e) => {
                                                                 e.preventDefault();
                                                                 e.stopPropagation();
-                                                                setMonitorPrompt({ id: volIdKey, name: issue.seriesName, image: issue.coverUrl || "", year: issue.year || "", publisher: issue.publisher, issueNumber: issue.issueNumber, metadataSource: (issue as any).metadataSource || 'METRON' })
+                                                                setMonitorPrompt({ id: volIdKey, name: issue.seriesName, image: issue.coverUrl || "", year: issue.year || "", publisher: issue.publisher, issueNumber: issue.issueNumber, metadataSource: issue.metadataSource || 'METRON' })
                                                             }}
                                                         >
                                                             {requestingTarget === `vol-${volIdKey}` ? <Loader2 className="w-3 h-3 animate-spin mr-1.5" /> : <Plus className="w-3 h-3 mr-1.5" />} Request Series

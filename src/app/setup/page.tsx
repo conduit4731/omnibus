@@ -3,7 +3,7 @@
 
 import { useState, useEffect, useRef } from "react"
 import { useRouter } from "next/navigation"
-import { Card, CardContent } from "@/components/ui/card"
+import { Card } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -11,19 +11,27 @@ import { Switch } from "@/components/ui/switch"
 import { Checkbox } from "@/components/ui/checkbox"
 import { useToast } from "@/components/ui/use-toast"
 import { restoreCompleteToast } from "@/lib/restore-warnings"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { 
     UserPlus, Database, HardDrive, Download, Search, Settings2, 
     CheckCircle2, Loader2, ArrowRight, ShieldCheck, Play, Plus, Trash2, RefreshCw,
-    Webhook, Bell, User, Zap, FolderOpen, UploadCloud, Send, AlertCircle, Mail, FileText,
+    Bell, User, Zap, FolderOpen, UploadCloud, Send, Mail, FileText,
     Server, Globe, Filter, Fingerprint,
     AlertTriangle
 } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { RECOMMENDED_PUBLISHERS, RECOMMENDED_KEYWORDS } from "@/lib/filter-defaults"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
+import { errorMessageOr } from '@/lib/utils/error';
+import type { ClientConfig, HosterAccountConfig, IndexerConfig, LibraryConfig, ProwlarrIndexerOption, WebhookConfig } from '@/types/api/config';
+
+// The wizard's drafts of the rows it POSTs to /api/admin/config: a new library has no
+// default-access choice yet, and a client set up here always has (possibly empty) login text.
+type LibraryDraft = Omit<LibraryConfig, 'defaultAccess'> & { defaultAccess?: boolean };
+type ClientDraft = ClientConfig & { user: string; pass: string };
+/** An account to create after setup (POST /api/auth/register). */
+interface ExtraUserDraft { username: string; email: string; password: string; canDownload: boolean; autoApproveRequests: boolean; role: string; isApproved: boolean }
 
 const DISCORD_EVENTS = [
   { id: "pending_request", label: "Pending Request", desc: "Includes requester username, cover image, and synopsis." },
@@ -91,33 +99,33 @@ export default function SetupWizard() {
   const [customProwlarrCategories, setCustomProwlarrCategories] = useState("");
 
   // Relational States
-  const [libraries, setLibraries] = useState<any[]>([{ id: 'tmp_1', name: 'Standard Comics', path: '', isManga: false, isDefault: true }]);
-  const [configuredClients, setConfiguredClients] = useState<any[]>([]);
-  const [configuredIndexers, setConfiguredIndexers] = useState<any[]>([]);
-  const [configuredHosters, setConfiguredHosters] = useState<any[]>([]);
-  const [webhooks, setWebhooks] = useState<any[]>([]);
-  const [extraUsers, setExtraUsers] = useState<any[]>([]);
+  const [libraries, setLibraries] = useState<LibraryDraft[]>([{ id: 'tmp_1', name: 'Standard Comics', path: '', isManga: false, isDefault: true }]);
+  const [configuredClients, setConfiguredClients] = useState<ClientDraft[]>([]);
+  const [configuredIndexers, setConfiguredIndexers] = useState<IndexerConfig[]>([]);
+  const [configuredHosters, setConfiguredHosters] = useState<HosterAccountConfig[]>([]);
+  const [webhooks, setWebhooks] = useState<WebhookConfig[]>([]);
+  const [extraUsers, setExtraUsers] = useState<ExtraUserDraft[]>([]);
 
   // Local helper states for modals/forms
-  const [availableIndexers, setAvailableIndexers] = useState<any[]>([]);
-  
+  const [availableIndexers, setAvailableIndexers] = useState<ProwlarrIndexerOption[]>([]);
+
   // Download Client Modal States
   const [clientModalOpen, setClientModalOpen] = useState(false);
-  const [editingClient, setEditingClient] = useState<any>(null);
+  const [editingClient, setEditingClient] = useState<ClientDraft | null>(null);
 
   // Hoster Modal States
   const [hosterModalOpen, setHosterModalOpen] = useState(false);
-  const [editingHoster, setEditingHoster] = useState<any>(null);
+  const [editingHoster, setEditingHoster] = useState<HosterAccountConfig | null>(null);
 
   // Indexer Modal States
   const [indexerModalOpen, setIndexerModalOpen] = useState(false);
-  const [editingIndexer, setEditingIndexer] = useState<any>({ 
-    id: 0, name: "", priority: 25, seedTime: 0, seedRatio: 0, rss: false, protocol: "torrent" 
+  const [editingIndexer, setEditingIndexer] = useState<IndexerConfig>({
+    id: 0, name: "", priority: 25, seedTime: 0, seedRatio: 0, rss: false, protocol: "torrent"
   });
 
   // Webhook Modal States
   const [webhookModalOpen, setWebhookModalOpen] = useState(false);
-  const [editingWebhook, setEditingWebhook] = useState<any>(null);
+  const [editingWebhook, setEditingWebhook] = useState<WebhookConfig | null>(null);
   const [testingWebhookId, setTestingWebhookId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -130,7 +138,7 @@ export default function SetupWizard() {
       .catch(() => setIsLoading(false));
   }, [router]);
 
-  const updateForm = (key: string, value: any) => {
+  const updateForm = <K extends keyof typeof formData>(key: K, value: (typeof formData)[K]) => {
     setFormData(prev => ({ ...prev, [key]: value }));
     if (testStates[key] !== undefined) {
         setTestStates(prev => ({ ...prev, [key]: 'idle' }));
@@ -162,8 +170,9 @@ export default function SetupWizard() {
       updateForm('prowlarr_categories', finalCategories);
   };
 
-  const updateEditingClient = (key: string, value: any) => {
-      setEditingClient((prev: any) => ({ ...prev, [key]: value }));
+  // Only the client dialog's fields call this, and the dialog is open only with a client in it.
+  const updateEditingClient = (key: keyof ClientDraft, value: string) => {
+      setEditingClient(prev => ({ ...prev!, [key]: value }));
       if (testStates['clients'] !== 'idle') {
           setTestStates(prev => ({ ...prev, clients: 'idle' }));
       }
@@ -202,10 +211,10 @@ export default function SetupWizard() {
           } else {
               throw new Error(data.error || "Failed to restore");
           }
-      } catch (error: any) {
+      } catch (error) {
           toast({ 
               title: "Restore Failed", 
-              description: error.message || "Ensure your NEXTAUTH_SECRET matches the original server.", 
+              description: errorMessageOr(error, "Ensure your NEXTAUTH_SECRET matches the original server."), 
               variant: "destructive" 
           });
       } finally {
@@ -214,7 +223,7 @@ export default function SetupWizard() {
       }
   };
 
-  const handleTestConnection = async (type: string, payload: any, stateKey: string) => {
+  const handleTestConnection = async (type: string, payload: object, stateKey: string) => {
       setIsTesting(stateKey);
       try {
           const res = await fetch('/api/admin/test', {
@@ -241,8 +250,8 @@ export default function SetupWizard() {
   };
 
   const openClientSetup = (type: string) => {
-      const protocols: Record<string, 'Torrent' | 'Usenet'> = { qbit: 'Torrent', deluge: 'Torrent', sab: 'Usenet', nzbget: 'Usenet' };
-      const names: Record<string, string> = { qbit: 'qBittorrent', deluge: 'Deluge', sab: 'SABnzbd', nzbget: 'NZBGet' };
+    const protocols: Record<string, 'Torrent' | 'Usenet'> = { qbit: 'Torrent', deluge: 'Torrent', transmission: 'Torrent', sab: 'Usenet', nzbget: 'Usenet' };
+    const names: Record<string, string> = { qbit: 'qBittorrent', deluge: 'Deluge', transmission: 'Transmission', sab: 'SABnzbd', nzbget: 'NZBGet' };
       setTestStates(prev => ({ ...prev, clients: 'idle' }));
       setEditingClient({
           id: `tmp_${Math.random().toString(36).substr(2, 9)}`,
@@ -310,7 +319,8 @@ export default function SetupWizard() {
       }
   };
 
-  const openIndexerModal = (indexer: any, isEdit = false) => {
+  // An indexer Prowlarr offers (Add), or one already configured here (edit: it has a seed ratio).
+  const openIndexerModal = (indexer: ProwlarrIndexerOption & { seedRatio?: number }, isEdit = false) => {
     const protocol = indexer.protocol || "torrent";
     if (isEdit) {
         setEditingIndexer({ ...indexer, seedRatio: indexer.seedRatio || 0 });
@@ -336,7 +346,7 @@ export default function SetupWizard() {
     toast({ title: "Indexer Removed" });
   };
 
-  const openWebhookModal = (webhook?: any) => {
+  const openWebhookModal = (webhook?: WebhookConfig) => {
     if (webhook) {
       setEditingWebhook({ ...webhook });
     } else {
@@ -382,7 +392,7 @@ export default function SetupWizard() {
     });
   };
 
-  const handleTestWebhook = async (webhook: any) => {
+  const handleTestWebhook = async (webhook: WebhookConfig) => {
     setTestingWebhookId(webhook.id);
     try {
       const res = await fetch('/api/admin/test', {
@@ -533,7 +543,7 @@ export default function SetupWizard() {
       <div className="max-w-4xl w-full space-y-8">
         <div className="text-center space-y-2">
             <h1 className="text-4xl font-black tracking-tight text-slate-900 dark:text-white">Welcome to Omnibus.</h1>
-            <p className="text-muted-foreground text-lg">Let's get your library configured and ready to read.</p>
+            <p className="text-muted-foreground text-lg">Let&apos;s get your library configured and ready to read.</p>
         </div>
 
         <div className="flex items-center justify-between relative px-4">
@@ -627,7 +637,7 @@ export default function SetupWizard() {
                         <div className="grid gap-2">
                             <Label>API Key <span className="text-red-500">*</span></Label>
                             <Input value={formData.cv_api_key} onChange={e => updateForm('cv_api_key', e.target.value)} placeholder="Enter your ComicVine Key..." className="h-12 bg-white dark:bg-slate-900"/>
-                            <p className="text-xs text-muted-foreground mt-1">Don't have one? Get it for free at <a href="https://comicvine.gamespot.com/api/" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">comicvine.gamespot.com/api</a>.</p>
+                            <p className="text-xs text-muted-foreground mt-1">Don&apos;t have one? Get it for free at <a href="https://comicvine.gamespot.com/api/" target="_blank" rel="noopener noreferrer" className="text-blue-500 hover:underline">comicvine.gamespot.com/api</a>.</p>
                         </div>
                         <Button className={`w-full h-12 font-bold mt-2 transition-colors ${getButtonClass('cv')}`} disabled={!formData.cv_api_key || isTesting === 'cv'} onClick={() => handleTestConnection('comicvine', { cv_api_key: formData.cv_api_key }, 'cv')}>
                             {isTesting === 'cv' ? <Loader2 className="w-4 h-4 animate-spin mr-2" /> : testStates['cv'] === 'success' ? <CheckCircle2 className="w-4 h-4 mr-2" /> : <Play className="w-4 h-4 mr-2" />} 
@@ -814,10 +824,10 @@ export default function SetupWizard() {
                     <div className="space-y-4 pt-2">
                         <Label className="uppercase text-xs text-muted-foreground tracking-widest font-bold">Add New Client</Label>
                         <div className="grid grid-cols-2 gap-4 mb-4">
-                            {['qbit', 'sab', 'deluge', 'nzbget'].map(type => (
+                            {[['qbit', 'qBittorrent'], ['sab', 'SABnzbd'], ['deluge', 'Deluge'], ['transmission', 'Transmission'], ['nzbget', 'NZBGet']].map(([type, name]) => (
                                 <Button key={type} variant="outline" className="h-12 font-bold" onClick={() => openClientSetup(type)}>
                                     {configuredClients.some(c => c.type === type) && <CheckCircle2 className="w-4 h-4 text-green-400 mr-2"/>}
-                                    {type.toUpperCase()}
+                                    {name}
                                 </Button>
                             ))}
                         </div>
@@ -876,7 +886,7 @@ export default function SetupWizard() {
                     <div className="space-y-5">
                         <div className="grid gap-2">
                             <Label>Download Scan Root</Label>
-                            <Input value={formData.download_path} onChange={e => updateForm('download_path', e.target.value)} placeholder="e.g. /downloads" className="h-12 bg-white dark:bg-slate-950"/>
+                            <Input value={formData.download_path} onChange={e => updateForm('download_path', e.target.value)} placeholder="e.g. /data/downloads" className="h-12 bg-white dark:bg-slate-950"/>
                             <p className="text-[10px] text-muted-foreground">The folder where your download clients save completed files.</p>
                         </div>
 
@@ -902,7 +912,7 @@ export default function SetupWizard() {
                                                 <Label className="text-xs">Manga Destination</Label>
                                             </div>
                                             <div className="flex items-center gap-2">
-                                                <Switch checked={lib.isDefault} onCheckedChange={v => {
+                                                <Switch checked={lib.isDefault} onCheckedChange={() => {
                                                     const nl = libraries.map(l => {
                                                         if (l.isManga === lib.isManga) return { ...l, isDefault: l.id === lib.id };
                                                         return l;
@@ -1236,7 +1246,7 @@ export default function SetupWizard() {
                                 </div>
                                 <div className="border-t border-slate-200 dark:border-slate-800 pt-4 mt-2">
                                     <Label className="text-sm font-bold text-rose-500 mb-2 block">Redirect URI Setup</Label>
-                                    <p className="text-[12px] text-muted-foreground mb-2">You must add this exact Redirect URI to your OIDC provider's client configuration:</p>
+                                    <p className="text-[12px] text-muted-foreground mb-2">You must add this exact Redirect URI to your OIDC provider&apos;s client configuration:</p>
                                     <Input readOnly value={typeof window !== 'undefined' ? `${window.location.origin}/api/auth/callback/oidc` : ''} className="font-mono text-xs text-muted-foreground bg-slate-100 dark:bg-slate-900 border-dashed border-slate-300 dark:border-slate-700" />
                                 </div>
                             </div>
@@ -1245,7 +1255,7 @@ export default function SetupWizard() {
                         <div className="text-center pt-8 mt-8 border-t border-slate-200 dark:border-slate-800 space-y-4">
                             <CheckCircle2 className="w-16 h-16 text-green-500 mx-auto" />
                             <h2 className="text-2xl font-bold text-foreground">Ready to Launch!</h2>
-                            <p className="text-muted-foreground">We've staged your admin account, {libraries.length} libraries, and {configuredClients.length} clients.</p>
+                            <p className="text-muted-foreground">We&apos;ve staged your admin account, {libraries.length} libraries, and {configuredClients.length} clients.</p>
                             <p className="text-sm font-medium">Click <strong>Finish Setup</strong> to save all configurations and start Omnibus.</p>
                         </div>
                     </div>
@@ -1276,13 +1286,14 @@ export default function SetupWizard() {
                   <div className="grid gap-4 py-4">
                       <div className="grid gap-2">
                           <Label className="text-foreground font-semibold">Server URL</Label>
-                          <Input value={editingClient.url} onChange={e => updateEditingClient('url', e.target.value)} placeholder="http://192.168.1.100:8080" className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
+                          <Input value={editingClient.url} onChange={e => updateEditingClient('url', e.target.value)} placeholder={editingClient.type === 'transmission' ? 'http://192.168.1.100:9091' : 'http://192.168.1.100:8080'} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
+                          {editingClient.type === 'transmission' && <p className="text-[11px] text-muted-foreground">Omnibus uses Transmission&apos;s RPC endpoint at <code>/transmission/rpc</code> (default port 9091). Enter the base URL or full RPC URL.</p>}
                       </div>
 
                       <div className="grid gap-2">
                           <Label className="text-foreground font-semibold">Download Category / Label</Label>
                           <Input value={editingClient.category || ""} onChange={e => updateEditingClient('category', e.target.value)} placeholder="e.g. comics, manga" className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
-                          <p className="text-[11px] text-muted-foreground">Comma-separated list of categories to track. New downloads use the first one. <strong className="text-orange-500">Categories MUST exist in your client!</strong></p>
+                          <p className="text-[11px] text-muted-foreground">Comma-separated categories; the first is used for new downloads. qBittorrent creates categories automatically; Transmission 3+ supports labels (added with the torrent on 4+); Deluge requires its Label plugin. Categories MUST already exist in SABnzbd and NZBGet; Omnibus filters their queues by category.</p>
                       </div>
 
                       <div className="border-t border-border pt-4 mt-2">
@@ -1305,12 +1316,13 @@ export default function SetupWizard() {
                           </p>
                       </div>
 
-                      {['qbit', 'deluge', 'nzbget'].includes(editingClient.type) && (
+                      {['qbit', 'deluge', 'transmission', 'nzbget'].includes(editingClient.type) && (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2 border-t border-border pt-4">
                               <div className="grid gap-2"><Label className="text-foreground font-semibold">User</Label><Input value={editingClient.user} onChange={e => updateEditingClient('user', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
                               <div className="grid gap-2"><Label className="text-foreground font-semibold">Pass</Label><Input type="password" value={editingClient.pass} onChange={e => updateEditingClient('pass', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
                           </div>
                       )}
+                      {editingClient.type === 'transmission' && <p className="text-[11px] text-muted-foreground">Username and password are only needed when RPC authentication is enabled. Transmission supports per-torrent seed ratios, but not a total seeding-time limit.</p>}
                       {['sab'].includes(editingClient.type) && (
                           <div className="grid gap-2 mt-2 border-t border-border pt-4"><Label className="text-foreground font-semibold">API Key</Label><Input value={editingClient.apiKey || ""} onChange={e => updateEditingClient('apiKey', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
                       )}

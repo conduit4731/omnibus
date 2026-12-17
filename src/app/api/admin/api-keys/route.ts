@@ -8,6 +8,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { AuditLogger } from '@/lib/audit-logger';
 import { Logger } from '@/lib/logger';
 import { hashRawKeyForKoreader } from '@/lib/koreader-auth';
+import type { AdminApiKeyRow } from '@/types/api/admin';
 
 export const dynamic = 'force-dynamic';
 
@@ -35,7 +36,7 @@ export async function GET() {
         return NextResponse.json(apiKeys.map(({ syncKeyHash, ...key }) => ({
             ...key,
             koreaderCompatible: Boolean(syncKeyHash)
-        })));
+        })) satisfies AdminApiKeyRow[]);
     } catch (error) {
         Logger.log(`[Admin API Keys] Error: ${getErrorMessage(error)}`, 'error');
         return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
@@ -74,7 +75,7 @@ export async function POST(request: Request) {
                 syncKeyHash,
                 prefix,
                 userId,
-                createdById: (session.user as any).id,
+                createdById: session.user.id,
                 expiresAt
             },
             include: {
@@ -83,7 +84,7 @@ export async function POST(request: Request) {
             }
         });
 
-        await AuditLogger.log('CREATED_ADMIN_API_KEY', { keyName: name, assignedTo: apiKey.user.username }, (session.user as any).id);
+        await AuditLogger.log('CREATED_ADMIN_API_KEY', { keyName: name, assignedTo: apiKey.user.username }, session.user.id);
         
         // Strip keyHash and syncKeyHash out before sending to the client
         const { keyHash: _, syncKeyHash: __, ...safeKey } = apiKey;
@@ -91,7 +92,7 @@ export async function POST(request: Request) {
         return NextResponse.json({
             success: true,
             rawKey,
-            apiKey: { ...safeKey, koreaderCompatible: Boolean(syncKeyHash) }
+            apiKey: { ...safeKey, koreaderCompatible: Boolean(syncKeyHash) } satisfies AdminApiKeyRow
         });
     } catch (error) {
         Logger.log(`[Admin API Keys] Error: ${getErrorMessage(error)}`, 'error');
@@ -112,7 +113,7 @@ export async function DELETE(request: Request) {
         await prisma.apiKey.delete({ where: { id } });
         
         // --- AUDIT LOG ---
-        await AuditLogger.log('REVOKE_API_KEY', { keyId: id }, (session.user as any).id);
+        await AuditLogger.log('REVOKE_API_KEY', { keyId: id }, session.user.id);
 
         return NextResponse.json({ success: true });
     } catch (error) {

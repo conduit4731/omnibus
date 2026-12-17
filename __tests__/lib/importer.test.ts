@@ -437,6 +437,173 @@ describe('File System: Importer Engine', () => {
         });
     });
 
+    // #271: a download whose only Annual sign is its ComicInfo <Format> while its ComicInfo id is the
+    // run's same-number issue is that run issue - it fills the run's row under the run's name instead
+    // of becoming an annual twin that takes the run's id. Any other Annual sign, or no run issue's
+    // id, leaves it an annual as before.
+    describe('a Format-only annual (#271)', () => {
+        const runRow = (over: Record<string, unknown>) => ({
+            id: 'run_2', seriesId: 'series_1', number: '2', isAnnual: false, name: null, description: null, releaseDate: null,
+            writers: null, artists: null, characters: null, metadataId: '911244', metadataSource: 'COMICVINE', matchState: 'MATCHED',
+            attachedVolumeId: null, filePath: null, status: 'WANTED', ...over,
+        });
+        const download = async (activeDownloadName: string, comicInfo: Record<string, unknown>) => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_wf', status: 'DOWNLOADING', activeDownloadName, volumeId: 'cv_123', createdAt: new Date(),
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce({ series: 'Batman', number: '2', format: 'Annual', metadataSource: 'COMICVINE', ...comicInfo });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false,
+            });
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([runRow({})]);
+            await Importer.importRequest('req_wf');
+            const filled = (prisma.issue.update as any).mock.calls.map((c: any[]) => c[0]).filter((u: any) => u.data?.filePath);
+            const created = mocks.createIssue.mock.calls.map((c: any[]) => c[0].data);
+            return { filled, created };
+        };
+        afterEach(async () => {
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([]);
+        });
+
+        it("fills the run's row under the run's name when its ComicInfo id is that run issue's", async () => {
+            const { filled, created } = await download('Batman 02.cbz', { metadataIssueId: '911244' });
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_2' }]);
+            expect(filled[0].data.filePath).toMatch(/Batman #002\.cbz$/);
+            expect(created).toEqual([]);
+        });
+
+        it('stays an annual without a run issue\'s id', async () => {
+            const { filled, created } = await download('Batman 02.cbz', { metadataIssueId: '555555' });
+            expect(filled).toEqual([]);
+            expect(created.at(-1)).toMatchObject({ isAnnual: true, number: '2' });
+            expect(created.at(-1).filePath).toContain('Batman Annual #002');
+        });
+
+        it('stays an annual when its name says Annual too', async () => {
+            const { filled, created } = await download('Batman Annual 02.cbz', { metadataIssueId: '911244' });
+            expect(filled.some((u: any) => u.where?.id === 'run_2')).toBe(false);
+            expect(created.at(-1)).toMatchObject({ isAnnual: true });
+        });
+    });
+
+    // A download never orphans a file the library already has. The run's #1 may already hold a file;
+    // when the download's own ComicInfo names a DIFFERENT issue (an annual with no Annual sign, a
+    // mislabelled release), filling that row would leave its file on disk with no row - so the
+    // download gets a row of its own and the request goes to Needs Review instead. A run download
+    // also never fills a collected edition's book.
+    describe('never orphans a file the library already has', () => {
+        const runRow = (over: Record<string, unknown>) => ({
+            id: 'run_1', seriesId: 'series_1', number: '1', isAnnual: false, name: null, description: null, releaseDate: null,
+            writers: null, artists: null, characters: null, metadataId: '900001', metadataSource: 'COMICVINE', matchState: 'MATCHED',
+            attachedVolumeId: null, filePath: '/library/comics/DC Comics/Batman (2016)/Batman #001.cbz', status: 'DOWNLOADED', ...over,
+        });
+        const download = async (rows: unknown[], comicInfo: Record<string, unknown> | null) => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman 01.cbz', volumeId: 'cv_123', createdAt: new Date(),
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce(comicInfo);
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false,
+            });
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue(rows);
+            (prisma.issue.update as any).mockClear();
+            mocks.createIssue.mockClear();
+            mocks.updateRequest.mockClear();
+            notifierSendAlert.mockClear();
+            await Importer.importRequest('req_1');
+            return {
+                filled: (prisma.issue.update as any).mock.calls.map((c: any[]) => c[0]).filter((u: any) => u.data?.filePath),
+                created: mocks.createIssue.mock.calls.map((c: any[]) => c[0].data),
+                statuses: mocks.updateRequest.mock.calls.map((c: any[]) => c[0].data).filter((d: any) => d.status),
+            };
+        };
+        afterEach(async () => {
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([]);
+        });
+
+        it("keeps the run's file when the download's ComicInfo names another issue: its own row, and Needs Review", async () => {
+            const { filled, created, statuses } = await download([runRow({})],
+                { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
+            expect(filled).toEqual([]);
+            expect(created).toHaveLength(1);
+            expect(created[0]).toMatchObject({ number: '1', metadataId: '700777', metadataSource: 'COMICVINE' });
+            expect(statuses.map((d: any) => d.status)).toEqual(['NEEDS_REVIEW']);
+            expect(statuses[0].statusNote).toMatch(/#1/);
+            expect(notifierSendAlert.mock.calls.some((c: any[]) => c[0] === 'comic_available')).toBe(false);
+        });
+
+        it("fills the row as before when the row's old file is gone", async () => {
+            vi.mocked(fs.existsSync).mockImplementation((p: any) => !String(p).endsWith('Batman (2016)/Batman #001.cbz'));
+            const { filled, created, statuses } = await download([runRow({})],
+                { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+            expect(created).toEqual([]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+        });
+
+        it("replaces the row's file as before when the ComicInfo names the same issue (an upgrade)", async () => {
+            const { filled, statuses } = await download([runRow({})],
+                { series: 'Batman', number: '1', metadataIssueId: '900001', metadataSource: 'COMICVINE' });
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+            expect(statuses.map((d: any) => d.status)).toEqual(['COMPLETED']);
+        });
+
+        it('replaces it as before when the download carries no issue id, or another provider\'s', async () => {
+            for (const ci of [
+                { series: 'Batman', number: '1' },
+                // A file tagged with the series' volume only names its provider, not an issue.
+                { series: 'Batman', number: '1', metadataSource: 'COMICVINE' },
+                { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'METRON' },
+            ]) {
+                const { filled } = await download([runRow({})], ci);
+                expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+            }
+        });
+
+        it('fills a placeholder as before, whatever id the download carries (no file to lose)', async () => {
+            const { filled, created } = await download([runRow({ filePath: null, status: 'WANTED' })],
+                { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+            expect(created).toEqual([]);
+        });
+
+        it('replaces a file as before when the row has only a placeholder id (nothing proven)', async () => {
+            const { filled } = await download([runRow({ metadataId: 'unmatched_abc' })],
+                { series: 'Batman', number: '1', metadataIssueId: '700777', metadataSource: 'COMICVINE' });
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'run_1' }]);
+        });
+
+        it("an annual download still fills its annual lane's row", async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Batman Annual 01.cbz', volumeId: 'cv_123', createdAt: new Date(),
+            });
+            mocks.parseComicInfo.mockResolvedValueOnce({ series: 'Batman', number: '1', format: 'Annual' });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Batman', publisher: 'DC Comics', year: 2016, libraryId: 'lib_1', isManga: false,
+            });
+            const { prisma } = await import('@/lib/db');
+            (prisma.issue.findMany as any).mockResolvedValue([
+                runRow({ id: 'ann_lane_1', isAnnual: true, attachedVolumeId: 'av_2016', metadataId: '600001', filePath: null, status: 'WANTED' }),
+            ]);
+            (prisma.issue.update as any).mockClear();
+            await Importer.importRequest('req_1');
+            const filled = (prisma.issue.update as any).mock.calls.map((c: any[]) => c[0]).filter((u: any) => u.data?.filePath);
+            expect(filled.map((u: any) => u.where)).toEqual([{ id: 'ann_lane_1' }]);
+        });
+
+        it("a run download never fills a collected edition's book", async () => {
+            const { filled, created } = await download(
+                [runRow({ id: 'tpb_1', attachedVolumeId: 'av_tpb', metadataId: 'local_av_tpb_1', metadataSource: 'LOCAL', filePath: null, status: 'WANTED' })],
+                { series: 'Batman', number: '1' });
+            expect(filled.some((u: any) => u.where?.id === 'tpb_1')).toBe(false);
+            expect(created).toHaveLength(1);
+        });
+    });
+
     // The naming cleanup (#244): a download is named by the same rules as every other path - padded
     // by the issue_number_padding setting (it used to pad a single digit only), and "$&" in a series
     // name stays "$&" (string replacement turned it back into the token it replaced).
@@ -555,6 +722,18 @@ describe('File System: Importer Engine', () => {
             expect(copiedTo()).toMatch(/(?:\d+_)?X-Men #038 \(2026\)\.cbz$/);
         });
 
+        it("never takes the year of a collected edition's book with the same number", async () => {
+            xmenDownload();
+            mocks.parseComicInfo.mockResolvedValueOnce({ series: 'X-Men', number: '38', year: 2024 });
+            await libraryRows([
+                { number: '38', releaseDate: '2025-03-01', attachedVolumeId: 'av_tpb' } as any,
+                { number: '38', releaseDate: '2026-01-14' },
+            ]);
+
+            await Importer.importRequest('req_1');
+            expect(copiedTo()).toMatch(/(?:\d+_)?X-Men #038 \(2026\)\.cbz$/);
+        });
+
         it('with neither, falls back to the series year', async () => {
             xmenDownload();
             mocks.parseComicInfo.mockResolvedValueOnce(null);
@@ -649,26 +828,28 @@ describe('File System: Importer Engine', () => {
             id: 'req_1', status: 'DOWNLOADING', activeDownloadName: 'Big Pack.cbz'
         });
 
-        // Engine unreachable (default fetch rejection) → the ZIP's index finds the nested comic
-        // (#240: without loading the pack into memory), then the local AdmZip extraction runs.
-        mocks.readZipEntryNames.mockResolvedValueOnce(['nested/a.cbz', 'readme.txt']);
+        // Engine unreachable (default fetch rejection) → the ZIP's index finds the nested comics
+        // (#240: without loading the pack into memory), then the local AdmZip extraction runs. Two of
+        // them: a ZIP holding just one comic is a wrapper, unpacked and imported as one issue (below).
+        mocks.readZipEntryNames.mockResolvedValueOnce(['nested/a.cbz', 'nested/b.cbz', 'readme.txt']);
         mocks.zipGetEntries.mockReturnValue([
             { entryName: 'nested/a.cbz', isDirectory: false, getData: () => Buffer.from('a') },
+            { entryName: 'nested/b.cbz', isDirectory: false, getData: () => Buffer.from('b') },
             { entryName: 'readme.txt', isDirectory: false, getData: () => Buffer.from('junk') },
         ]);
 
         const result = await Importer.importRequest('req_1');
 
         expect(result).toBe(true);
-        // Only the nested comic was written to the watched folder.
-        expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledTimes(1);
+        // Only the nested comics were written to the watched folder.
+        expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledTimes(2);
         expect(mocks.updateManyRequest).toHaveBeenCalledWith(expect.objectContaining({
             data: expect.objectContaining({ status: 'IMPORTING' })
         }));
         // The destination keeps a collision prefix when the watched folder already holds that name,
         // and the handoff key follows the file it actually wrote. #240 review: it is written per file,
         // BEFORE the extraction writes it.
-        expect(mocks.recordPendingHandoff).toHaveBeenCalledTimes(1);
+        expect(mocks.recordPendingHandoff).toHaveBeenCalledTimes(2);
         expect(mocks.recordPendingHandoff).toHaveBeenCalledWith(expect.objectContaining({
             batchId: 'batch_test',
             requestIds: ['req_1'],
@@ -678,6 +859,151 @@ describe('File System: Importer Engine', () => {
         expect(mocks.recordPendingHandoff.mock.invocationCallOrder[0])
             .toBeLessThan(vi.mocked(fs.writeFileSync).mock.invocationCallOrder[0]);
         expect(notifierSendAlert).not.toHaveBeenCalled();
+    });
+
+    // ==== #240 follow-up (conduit4731): one comic in a wrapper is one download, not a pack. ====
+    // GetComics served "Action Comics #38" as "Action Comics #38 (2015).zip" holding one .cbz. As a
+    // "batch" it went to the watched folder, where the sweep matches by the file's own name and year -
+    // 2015 against "Action Comics (2011)" - and it landed in /unmatched though the request knew its
+    // exact series. It is unpacked into a scratch folder of our own and imported like a plain .cbz.
+    describe('one comic in a wrapper (#240 follow-up)', () => {
+        const WRAPPER = 'Action Comics #38 (2015).zip';
+        const INNER = 'Action Comics 038 (2015).cbz';
+        const scratchFile = `/downloads/.omnibus-unwrap-req_1/${INNER}`;
+        const isScratch = (p: unknown) => /[\\/]\.omnibus-unwrap-req_1$/.test(String(p));
+        // The scratch folder is emptied before unpacking too, so "removed at all" proves nothing: the
+        // clean-up is the removal that comes after the comic has landed.
+        const lastScratchRemoval = () => Math.max(-1, ...vi.mocked(fs.remove).mock.calls
+            .map(([p], i) => (isScratch(p) ? vi.mocked(fs.remove).mock.invocationCallOrder[i] : -1)));
+
+        const actionComicsRequest = (downloadLink = 'https://getcomics.org/dls/action-38') => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: WRAPPER, volumeId: 'cv_7', metadataSource: 'COMICVINE',
+                downloadLink, createdAt: new Date()
+            });
+            mocks.findFirstSeries.mockResolvedValueOnce({
+                id: 'series_1', name: 'Action Comics', publisher: 'DC Comics', year: 2011, libraryId: 'lib_1', isManga: false
+            });
+        };
+        // A GetComics download: only the copy under GetComics/ exists, so it is ours (moved, then gone).
+        const onlyTheGetComicsCopy = () => vi.mocked(fs.existsSync).mockImplementation((p) => {
+            const s = String(p).replace(/\\/g, '/');
+            return !(s.endsWith(`/downloads/${WRAPPER}`));
+        });
+        const engineSaysOneComic = (extracted: { count: number; files?: string[] } = { count: 1, files: [scratchFile] }) => mocks.fetch
+            .mockResolvedValueOnce({ ok: true, json: async () => ({ count: 1, entries: [INNER] }) })
+            .mockResolvedValueOnce({ ok: true, json: async () => extracted });
+
+        afterEach(() => {
+            vi.mocked(fs.existsSync).mockReset();
+            vi.mocked(fs.existsSync).mockReturnValue(true);
+            // clearMocks empties the call history but not queued *Once answers: one left unused here
+            // would answer a later test's engine call. The outer beforeEach puts the defaults back.
+            mocks.fetch.mockReset();
+            mocks.readZipEntryNames.mockReset();
+            mocks.readZipEntryNames.mockResolvedValue(['01.jpg']);
+        });
+
+        it("imports the one comic straight into the request's series - never through the watched folder", async () => {
+            actionComicsRequest();
+            onlyTheGetComicsCopy();
+            engineSaysOneComic();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            // Unpacked into the scratch folder, not the watched folder - emptied first, so a retry
+            // never finds an earlier attempt's file there.
+            const extractBody = JSON.parse(mocks.fetch.mock.calls[1][1].body);
+            expect(extractBody.path).toMatch(/GetComics[\\/]Action Comics #38 \(2015\)\.zip$/);
+            expect(isScratch(extractBody.dest_dir)).toBe(true);
+            const emptied = vi.mocked(fs.remove).mock.calls.findIndex(([p]) => isScratch(p));
+            expect(emptied).toBeGreaterThan(-1);
+            expect(vi.mocked(fs.remove).mock.invocationCallOrder[emptied]).toBeLessThan(mocks.fetch.mock.invocationCallOrder[1]);
+            // Imported into Action Comics (2011) as #38, by the request's own series - no year match needed.
+            expect(fs.move).toHaveBeenCalledWith(
+                scratchFile,
+                expect.stringMatching(/DC Comics[\\/]Action Comics \(2011\)[\\/](?:\d+_)?Action Comics #038\.cbz$/),
+                expect.any(Object)
+            );
+            expect(mocks.createIssue).toHaveBeenCalled();
+            expect(notifierSendAlert).toHaveBeenCalledWith('comic_available', expect.any(Object));
+            // No batch: no handoff rows, no IMPORTING wait, no sweep queued.
+            expect(mocks.recordHandoff).not.toHaveBeenCalled();
+            expect(mocks.recordPendingHandoff).not.toHaveBeenCalled();
+            expect(mocks.updateManyRequest).not.toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'IMPORTING' }) }));
+            expect(omnibusQueue.add).not.toHaveBeenCalledWith('WATCHED_FOLDER_SYNC', expect.anything(), expect.anything());
+        });
+
+        it('deletes our own GetComics wrapper once its comic is in the library, and the scratch folder always', async () => {
+            actionComicsRequest();
+            onlyTheGetComicsCopy();
+            engineSaysOneComic();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(fs.remove).toHaveBeenCalledWith(expect.stringMatching(/GetComics[\\/]Action Comics #38 \(2015\)\.zip$/));
+            expect(lastScratchRemoval()).toBeGreaterThan(vi.mocked(fs.move).mock.invocationCallOrder[0]);
+        });
+
+        it("a download client's wrapper stays where it is (a torrent may be seeding it): the comic is copied", async () => {
+            actionComicsRequest('abc123hash');
+            engineSaysOneComic();
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(fs.copy).toHaveBeenCalledWith(scratchFile, expect.stringMatching(/Action Comics #038\.cbz$/), expect.any(Object));
+            expect(vi.mocked(fs.remove).mock.calls.some(([p]) => String(p).endsWith(WRAPPER))).toBe(false);
+            // The copy is ours to clean up, once it has been copied.
+            expect(lastScratchRemoval()).toBeGreaterThan(vi.mocked(fs.copy).mock.invocationCallOrder[0]);
+        });
+
+        it("a RAR comic in a ZIP wrapper is taken as a RAR, not as the wrapper's ZIP", async () => {
+            actionComicsRequest();
+            onlyTheGetComicsCopy();
+            const innerRar = '/downloads/.omnibus-unwrap-req_1/Action Comics 038 (2015).cbr';
+            engineSaysOneComic({ count: 1, files: [innerRar] });
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            // No ComicInfo read as if it were a ZIP: the RAR goes to the converter instead.
+            expect(mocks.parseComicInfo).not.toHaveBeenCalledWith(innerRar);
+            expect(fs.move).toHaveBeenCalledWith(innerRar, expect.stringMatching(/Action Comics #038\.cbr$/), expect.any(Object));
+        });
+
+        it('unpacks a ZIP itself when the engine is down', async () => {
+            actionComicsRequest();
+            onlyTheGetComicsCopy();
+            mocks.readZipEntryNames.mockResolvedValueOnce([INNER, 'info.txt']);
+            mocks.zipGetEntries.mockReturnValue([
+                { entryName: INNER, isDirectory: false, getData: () => Buffer.from('comic') },
+                { entryName: 'info.txt', isDirectory: false, getData: () => Buffer.from('junk') },
+            ]);
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(vi.mocked(fs.writeFileSync)).toHaveBeenCalledWith(expect.stringMatching(/[\\/]\.omnibus-unwrap-req_1[\\/]Action Comics 038 \(2015\)\.cbz$/), expect.anything());
+            expect(mocks.createIssue).toHaveBeenCalled();
+            expect(mocks.recordPendingHandoff).not.toHaveBeenCalled();
+        });
+
+        it("hands the wrapper to the watched folder as before when its comic can't be unpacked", async () => {
+            mocks.findUniqueRequest.mockResolvedValueOnce({
+                id: 'req_1', status: 'DOWNLOADING', activeDownloadName: WRAPPER, volumeId: 'cv_7', downloadLink: 'https://getcomics.org/dls/action-38'
+            });
+            onlyTheGetComicsCopy();
+            // Listed as one comic, but nothing comes out into the scratch folder (and AdmZip finds none
+            // either) - the watched-folder route still takes it, so nothing is worse than before.
+            engineSaysOneComic({ count: 1, files: [] });
+            mocks.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ count: 1, files: [`/watched/${INNER}`] }) });
+
+            expect(await Importer.importRequest('req_1')).toBe(true);
+
+            expect(mocks.recordHandoff).toHaveBeenCalledWith(expect.objectContaining({ relativePaths: [INNER] }));
+            expect(mocks.updateManyRequest).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ status: 'IMPORTING' }) }));
+            expect(mocks.createIssue).not.toHaveBeenCalled();
+            expect(loggerLog).toHaveBeenCalledWith(expect.stringContaining("Couldn't unpack"), 'warn');
+            expect(lastScratchRemoval()).toBeGreaterThan(mocks.recordHandoff.mock.invocationCallOrder[0]);
+        });
     });
 
     // ==== #240 review: the row must exist BEFORE the file it names does. ====

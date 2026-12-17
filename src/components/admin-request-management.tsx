@@ -11,19 +11,45 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/compone
 import { useToast } from "@/components/ui/use-toast"
 import { 
   Search, Trash2, ExternalLink, Info, Loader2, ChevronsUpDown, AlertTriangle,
-  ChevronUp, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Calendar, Users, CheckCircle2
+  ChevronUp, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Calendar, Users, CheckCircle2,
+  ArrowUpNarrowWide, ArrowDownWideNarrow
 } from "lucide-react"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import { InteractiveSearchModal } from "@/components/interactive-search-modal"
 import { COMPLETABLE_STATUSES, REQUEST_STATUS_FILTERS, requestStatusClass, requestStatusLabel, requestStatusMatches } from "@/lib/request-status"
+import type { AdminRequest } from "@/types/api/admin"
+import type { IssueDetailsReply } from "@/types/api/issue-details"
+import type { SeriesIssuesReply } from "@/types/api/series-issues"
+
+/** The details dialog: the request's volume details, its name and cover as the request knows them. */
+type RequestComicDetails = Partial<IssueDetailsReply> & { overrideName?: string; image?: string | null }
 
 // beta.010: a request still waiting for its issue can be marked completed - what the Smart Matcher and
 // the Series Monitor can't tie to a series (a MyAnimeList import, a request against the other provider,
 // a trade). Not a running download or an import.
 const canComplete = (req: { status: string }) => COMPLETABLE_STATUSES.includes(req.status)
 
+// #265: the phone layout's Sort menu - the table's sortable columns, sharing its order.
+const SORT_COLUMNS = [
+  { key: 'createdAt', label: 'Requested' },
+  { key: 'seriesName', label: 'Series' },
+  { key: 'userName', label: 'User' },
+  { key: 'status', label: 'Status' },
+  { key: 'releaseDate', label: 'Release Date' },
+  { key: 'updatedAt', label: 'Completed' },
+] as const
+type SortKey = (typeof SORT_COLUMNS)[number]['key']
+
+// An UNRELEASED request's release date is a calendar day ('YYYY-MM-DD'): shown as that day wherever the
+// admin is, not as UTC midnight moved into their time zone. Anything else is shown as it came.
+const releaseDay = (date: string) => /^\d{4}-\d{2}-\d{2}$/.test(date)
+  ? new Date(`${date}T00:00:00Z`).toLocaleDateString(undefined, { timeZone: 'UTC' })
+  : date
+
+const REQUEST_POLL_INTERVAL_MS = 15 * 1000; // 15 seconds
+
 export function AdminRequestManagement() {
-  const [requests, setRequests] = useState<any[]>([])
+  const [requests, setRequests] = useState<AdminRequest[]>([])
   const [loading, setLoading] = useState(true)
   
   // Filters
@@ -52,11 +78,11 @@ export function AdminRequestManagement() {
 
   // Details Modal
   const [detailsOpen, setDetailsOpen] = useState(false)
-  const [selectedComicDetails, setSelectedComicDetails] = useState<any>(null)
+  const [selectedComicDetails, setSelectedComicDetails] = useState<RequestComicDetails | null>(null)
   const [loadingDetails, setLoadingDetails] = useState(false)
 
   // Interactive Search Modal
-  const [interactiveSearchReq, setInteractiveSearchReq] = useState<any>(null)
+  const [interactiveSearchReq, setInteractiveSearchReq] = useState<AdminRequest | null>(null)
 
   // Column Resizing State
   const [colWidths, setColWidths] = useState<Record<string, number>>({
@@ -65,6 +91,7 @@ export function AdminRequestManagement() {
     userName: 120,
     status: 140,
     createdAt: 100,
+    releaseDate: 110,
     updatedAt: 100,
     actions: 170
   })
@@ -82,8 +109,6 @@ export function AdminRequestManagement() {
       setLoading(false)
     }
   }
-
-  const REQUEST_POLL_INTERVAL_MS = 15 * 1000; // 15 seconds
 
   useEffect(() => {
     fetchRequests()
@@ -105,8 +130,12 @@ export function AdminRequestManagement() {
 
   const sortedRequests = useMemo(() => {
     return [...filteredRequests].sort((a, b) => {
-      let aValue = a[sortConfig.key];
-      let bValue = b[sortConfig.key];
+      // Only UNRELEASED requests have a release date; the rest go last whichever way it's sorted.
+      if (sortConfig.key === 'releaseDate' && !a.releaseDate !== !b.releaseDate) return a.releaseDate ? -1 : 1;
+      // The sort keys are text columns; releaseDate alone can be null (one-sided: handled just above;
+      // both: equal either way).
+      let aValue = a[sortConfig.key as SortKey] ?? '';
+      let bValue = b[sortConfig.key as SortKey] ?? '';
       
       if (typeof aValue === 'string') aValue = aValue.toLowerCase();
       if (typeof bValue === 'string') bValue = bValue.toLowerCase();
@@ -202,13 +231,24 @@ export function AdminRequestManagement() {
     } finally { setIsCompleting(false); }
   }
 
+  // #265: Select all covers the page on screen. It adds that page to the selection or takes it out, so
+  // picks on other pages stay; comparing the selection's size with the page's read page 2 as ticked
+  // after a full page 1, and replaced the selection on a shorter page.
+  const pageSelected = paginatedRequests.length > 0 && paginatedRequests.every(r => selectedIds.has(r.id))
+
   const toggleAll = () => {
-    if (selectedIds.size === paginatedRequests.length) setSelectedIds(new Set());
-    else setSelectedIds(new Set(paginatedRequests.map(r => r.id)));
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      for (const r of paginatedRequests) {
+        if (pageSelected) next.delete(r.id);
+        else next.add(r.id);
+      }
+      return next;
+    });
   }
 
   // --- Details Fetcher ---
-  const openDetails = async (req: any) => {
+  const openDetails = async (req: AdminRequest) => {
     setDetailsOpen(true);
     setLoadingDetails(true);
     try {
@@ -220,9 +260,9 @@ export function AdminRequestManagement() {
           fetch(`/api/issue-details?id=${req.volumeId}&type=volume&provider=${req.metadataSource || 'COMICVINE'}`),
           fetch(`/api/series-issues?volumeId=${req.volumeId}&provider=${req.metadataSource || 'COMICVINE'}`)
         ]);
-        const volData = await volRes.json();
-        const issuesData = await issuesRes.json();
-        const specificIssue = issuesData.results?.find((i: any) => parseFloat(i.issueNumber) === targetIssueNum);
+        const volData: IssueDetailsReply = await volRes.json();
+        const issuesData: SeriesIssuesReply = await issuesRes.json();
+        const specificIssue = issuesData.results?.find((i) => parseFloat(i.issueNumber) === targetIssueNum);
 
         setSelectedComicDetails({
           overrideName: req.activeDownloadName || req.seriesName?.replace(/Issue #0*(\d+)/i, '#$1'),
@@ -233,7 +273,7 @@ export function AdminRequestManagement() {
         });
       } else {
         const res = await fetch(`/api/issue-details?id=${req.volumeId}&type=volume&provider=${req.metadataSource || 'COMICVINE'}`);
-        const data = await res.json();
+        const data: IssueDetailsReply = await res.json();
         setSelectedComicDetails({ 
           ...data, 
           overrideName: req.activeDownloadName || req.seriesName?.replace(/Issue #0*(\d+)/i, '#$1'),
@@ -361,7 +401,7 @@ export function AdminRequestManagement() {
             <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
               <tr>
                 <th style={{ width: colWidths.checkbox }} className="px-4 py-3 text-center relative group/th">
-                  <Checkbox checked={selectedIds.size === paginatedRequests.length && paginatedRequests.length > 0} onCheckedChange={toggleAll} />
+                  <Checkbox checked={pageSelected} onCheckedChange={toggleAll} />
                   <ResizeHandle colKey="checkbox" />
                 </th>
                 <th style={{ width: colWidths.seriesName }} className="relative group/th px-4 py-3 cursor-pointer hover:bg-muted" onClick={() => handleSort('seriesName')}>
@@ -380,6 +420,10 @@ export function AdminRequestManagement() {
                   <div className="flex items-center">Requested <SortIcon columnKey="createdAt" /></div>
                   <ResizeHandle colKey="createdAt" />
                 </th>
+                <th style={{ width: colWidths.releaseDate }} className="relative group/th px-4 py-3 cursor-pointer hover:bg-muted" onClick={() => handleSort('releaseDate')}>
+                  <div className="flex items-center">Release Date <SortIcon columnKey="releaseDate" /></div>
+                  <ResizeHandle colKey="releaseDate" />
+                </th>
                 <th style={{ width: colWidths.updatedAt }} className="relative group/th px-4 py-3 cursor-pointer hover:bg-muted" onClick={() => handleSort('updatedAt')}>
                   <div className="flex items-center">Completed <SortIcon columnKey="updatedAt" /></div>
                   <ResizeHandle colKey="updatedAt" />
@@ -391,9 +435,9 @@ export function AdminRequestManagement() {
             </thead>
             <tbody className="divide-y divide-border">
               {loading ? (
-                <tr><td colSpan={7} className="text-center py-10"><Loader2 className="w-6 h-6 animate-spin mx-auto text-muted-foreground" /></td></tr>
+                <tr><td colSpan={8} className="text-center py-10"><Loader2 className="w-6 h-6 animate-spin mx-auto text-muted-foreground" /></td></tr>
               ) : paginatedRequests.length === 0 ? (
-                <tr><td colSpan={7} className="text-center py-10 text-muted-foreground italic">No requests found matching criteria.</td></tr>
+                <tr><td colSpan={8} className="text-center py-10 text-muted-foreground italic">No requests found matching criteria.</td></tr>
               ) : (
                 paginatedRequests.map((req) => {
                   const isExhausted = ['STALLED', 'FAILED', 'ERROR'].includes(req.status) && (req.retryCount >= 3);
@@ -403,7 +447,7 @@ export function AdminRequestManagement() {
                     <td className="px-4 py-3 text-center">
                       <Checkbox checked={selectedIds.has(req.id)} onCheckedChange={(c) => {
                         const newSet = new Set(selectedIds);
-                        c ? newSet.add(req.id) : newSet.delete(req.id);
+                        if (c) newSet.add(req.id); else newSet.delete(req.id);
                         setSelectedIds(newSet);
                       }} />
                     </td>
@@ -431,6 +475,9 @@ export function AdminRequestManagement() {
                     </td>
                     <td className="px-4 py-3 text-muted-foreground text-xs truncate">
                       {new Date(req.createdAt).toLocaleDateString()}
+                    </td>
+                    <td className="px-4 py-3 text-muted-foreground text-xs truncate">
+                      {req.releaseDate ? releaseDay(req.releaseDate) : '-'}
                     </td>
                     <td className="px-4 py-3 text-muted-foreground text-xs truncate">
                       {['IMPORTED', 'COMPLETED'].includes(req.status) && req.updatedAt ? new Date(req.updatedAt).toLocaleDateString() : '-'}
@@ -467,6 +514,34 @@ export function AdminRequestManagement() {
 
         {/* --- MOBILE STACKED CARDS VIEW (Hidden on Desktop) --- */}
         <div className="md:hidden divide-y divide-border">
+          {/* #265: the table's header row holds Select all and sorting; the cards get them here. */}
+          {!loading && paginatedRequests.length > 0 && (
+            <div className="flex items-center justify-between gap-3 p-3 bg-muted/50">
+              <div className="flex items-center gap-2.5">
+                <Checkbox id="select-page-cards" className="w-5 h-5 rounded-sm" checked={pageSelected} onCheckedChange={toggleAll} />
+                <label htmlFor="select-page-cards" className="text-sm font-medium text-foreground cursor-pointer">Select all</label>
+              </div>
+              <div className="flex items-center gap-2">
+                <Select value={sortConfig.key} onValueChange={handleSort}>
+                  <SelectTrigger aria-label="Sort by" className="h-10 w-[140px] bg-background border-border shadow-sm font-medium">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent className="bg-popover border-border">
+                    {SORT_COLUMNS.map(c => (
+                      <SelectItem key={c.key} value={c.key} className="focus:bg-primary/10 focus:text-primary">{c.label}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                <Button
+                  variant="outline" size="icon" className="h-10 w-10 bg-background border-border shrink-0"
+                  aria-label={sortConfig.direction === 'asc' ? 'Sorted ascending' : 'Sorted descending'} title="Reverse the order"
+                  onClick={() => setSortConfig(prev => ({ ...prev, direction: prev.direction === 'asc' ? 'desc' : 'asc' }))}
+                >
+                  {sortConfig.direction === 'asc' ? <ArrowUpNarrowWide className="w-5 h-5" /> : <ArrowDownWideNarrow className="w-5 h-5" />}
+                </Button>
+              </div>
+            </div>
+          )}
           {loading ? (
             <div className="text-center py-10"><Loader2 className="w-6 h-6 animate-spin mx-auto text-muted-foreground" /></div>
           ) : paginatedRequests.length === 0 ? (
@@ -486,7 +561,7 @@ export function AdminRequestManagement() {
                         checked={isSelected} 
                         onCheckedChange={(c) => {
                           const newSet = new Set(selectedIds);
-                          c ? newSet.add(req.id) : newSet.delete(req.id);
+                          if (c) newSet.add(req.id); else newSet.delete(req.id);
                           setSelectedIds(newSet);
                         }} 
                       />
@@ -522,6 +597,12 @@ export function AdminRequestManagement() {
                       <span className="font-bold uppercase tracking-wider text-[9px] opacity-70">Requested</span>
                       <span className="flex items-center gap-1"><Calendar className="w-3 h-3"/> {new Date(req.createdAt).toLocaleDateString()}</span>
                     </div>
+                    {req.releaseDate && (
+                      <div className="flex flex-col gap-0.5 items-end">
+                        <span className="font-bold uppercase tracking-wider text-[9px] opacity-70">Release Date</span>
+                        <span className="flex items-center gap-1"><Calendar className="w-3 h-3"/> {releaseDay(req.releaseDate)}</span>
+                      </div>
+                    )}
                     {['IMPORTED', 'COMPLETED'].includes(req.status) && req.updatedAt && (
                       <div className="flex flex-col gap-0.5 items-end">
                         <span className="font-bold uppercase tracking-wider text-[9px] opacity-70">Completed</span>
@@ -591,7 +672,7 @@ export function AdminRequestManagement() {
           ) : selectedComicDetails && (
             <div className="grid grid-cols-1 sm:grid-cols-[180px_1fr] gap-6 p-2 sm:p-0">
                <div className="aspect-[2/3] w-3/4 sm:w-full mx-auto rounded-lg overflow-hidden border border-border shadow-md bg-muted sm:self-start">
-                  <img src={selectedComicDetails.image} alt="Cover" className="w-full h-full object-cover" />
+                  <img src={selectedComicDetails.image ?? undefined} alt="Cover" className="w-full h-full object-cover" />
                </div>
                <div className="space-y-4">
                   <div className="text-center sm:text-left">

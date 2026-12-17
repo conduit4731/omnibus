@@ -11,7 +11,7 @@ import { Badge } from "@/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Input } from "@/components/ui/input"
 import { 
-  Loader2, Search, RefreshCw, Clock, CheckCircle2, Calendar, FileText, 
+  Loader2, Search, RefreshCw, CheckCircle2, Calendar, FileText, 
   ChevronLeft, ChevronRight, Info, List, ImageIcon, Server, XCircle, Library,
   CheckSquare, Square, ExternalLink, ChevronDown
 } from "lucide-react"
@@ -27,6 +27,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import type { RequestListItem } from "@/types/api/request"
+import type { SeriesIssuesReply } from "@/types/api/series-issues"
 
 // Fork: one table for tabs, filter and the status ring (label, statuses, ring colour)
 const STATUS_GROUPS: { tab: string, label: string, statuses: string[], color: string, hint: string }[] = [
@@ -268,8 +270,8 @@ function RequestCard({
                     fetch(`/api/series-issues?volumeId=${req.volumeId}&provider=${req.metadataSource || 'COMICVINE'}`)
                 ]);
                 const volData = await volRes.json();
-                const issuesData = await issuesRes.json();
-                const specificIssue = issuesData.results?.find((i: any) => parseFloat(i.issueNumber) === targetIssueNum);
+                const issuesData: SeriesIssuesReply = await issuesRes.json();
+                const specificIssue = issuesData.results?.find((i) => parseFloat(i.issueNumber) === targetIssueNum);
                 const finalDesc = specificIssue?.description || volData.description;
                 setDesc(finalDesc ? finalDesc.trim() : "No synopsis available.");
             } else {
@@ -401,7 +403,7 @@ function RequestCard({
 
 export default function RequestsPage() {
   const { data: session } = useSession()
-  const [requests, setRequests] = useState<any[]>([])
+  const [requests, setRequests] = useState<RequestListItem[]>([])
   const [loading, setLoading] = useState(true)
   
   const [activeTab, setActiveTab] = useState("ALL")
@@ -436,8 +438,11 @@ export default function RequestsPage() {
 
   useEffect(() => {
     fetchRequests()
-    const interval = setInterval(fetchRequests, 15000) 
+    const interval = setInterval(fetchRequests, 15000)
     return () => clearInterval(interval)
+    // Restarts the poll whenever the session does. fetchRequests reads only the session (listed) plus
+    // state setters and toast (both never change), so the polled copy is never out of date.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session])
 
   const handleCancelRequest = async (id: string) => {

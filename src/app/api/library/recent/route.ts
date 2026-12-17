@@ -7,12 +7,13 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { getAccessibleLibraryIds, nestedSeriesAccessWhere } from '@/lib/library-access';
+import type { RecentSeriesPayload } from '@/types/api/shelves';
 
 export async function GET() {
     try {
         const authOptions = await getAuthOptions();
         const session = await getServerSession(authOptions);
-        const accessibleLibs = await getAccessibleLibraryIds((session?.user as any)?.id, (session?.user as any)?.role);
+        const accessibleLibs = await getAccessibleLibraryIds(session?.user?.id, session?.user?.role);
         // "Recently added" = newest ISSUE import per series, so new files landing in an existing
         // series bump it to the front (series-row order only moved on brand-new series). By arrival
         // (Issue.fileAddedAt, #206 follow-up): a download filling a monitored placeholder keeps the
@@ -62,7 +63,7 @@ export async function GET() {
             };
         });
 
-        return NextResponse.json({ items: formatted });
+        return NextResponse.json({ items: formatted } satisfies RecentSeriesPayload);
     } catch (error: unknown) {
         Logger.log(`Recent Library API Error: ${getErrorMessage(error)}`, 'error');
         return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });

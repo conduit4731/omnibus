@@ -808,6 +808,81 @@ describe('API Route: Smart Matcher (/api/library/match-series)', () => {
         expect(vi.mocked(fs.promises.rename)).not.toHaveBeenCalled();
     });
 
+    // #293 (Tobechukwu-Njoku): the issue a file is matched to already has its own file, under another
+    // name (here the year token). The only check was whether the NEW name existed, so the row was
+    // repointed at the incoming copy, the old file lost its row, and the match reported 0 conflicts.
+    describe('#293: the matched issue already has a file', () => {
+        const EXISTING = '/comics/Series A (2016)/Series A #001 (2016).cbz';
+        const setup = (existingOnDisk: boolean) => {
+            vi.mocked(fs.promises.stat).mockResolvedValueOnce({ isFile: () => true } as any);
+            vi.mocked(fs.existsSync).mockImplementation((p: any) => {
+                const s = String(p).replace(/\\/g, '/'); // path.join answers with "\" on Windows
+                if (s === EXISTING) return existingOnDisk;
+                if (s === '/unmatched/Series A 001.cbz') return true;
+                // The loose file's spot in the series folder, and its new name there, are both free.
+                return !s.endsWith('/Series A 001.cbz') && !s.endsWith('/Series A #001.cbz');
+            });
+            vi.mocked(fs.promises.readdir).mockResolvedValueOnce(['Series A 001.cbz'] as any);
+            mocks.findFirstSeries.mockResolvedValue({ id: 's1' });
+            mocks.updateSeries.mockResolvedValue({ id: 's1', year: 2016 });
+            mocks.findManyIssues.mockImplementation(async (args: any) =>
+                args?.where?.seriesId === 's1' && args?.where?.isAnnual === false
+                    ? [{ id: 'i1', number: '1', name: null, releaseDate: null, filePath: EXISTING }]
+                    : []
+            );
+        };
+        const accept = () => POST(createReq({ oldFolderPath: '/unmatched/Series A 001.cbz', metadataId: '777', name: 'Series A', year: 2016 }));
+
+        it('is a conflict that names the existing file: the row keeps it and the new copy goes back to unmatched', async () => {
+            setup(true);
+            const logSpy = vi.spyOn(Logger, 'log').mockImplementation(() => undefined as any);
+
+            const res = await accept();
+            expect(res.status).toBe(200);
+            const data = await res.json();
+
+            expect(data.conflicts).toBe(1);
+            expect(data.duplicateOf).toEqual({ issueNumber: '1', filePath: EXISTING });
+            // The row is neither repointed nor twinned.
+            expect(mocks.updateIssue.mock.calls.find(c => c[0]?.where?.id === 'i1')).toBeUndefined();
+            expect(mocks.createIssue).not.toHaveBeenCalled();
+            // The incoming copy went into the folder, then back where it came from.
+            expect(mocks.moveFileSafe.mock.calls.at(-1)).toEqual([expect.stringMatching(/[\\/]Series A 001\.cbz$/), '/unmatched/Series A 001.cbz']);
+            expect(mocks.moveFileSafe.mock.calls.map(c => String(c[1]))).not.toContainEqual(expect.stringMatching(/Series A #001\.cbz$/));
+            expect(logSpy.mock.calls.map(c => String(c[0]))).toContainEqual(expect.stringContaining(EXISTING));
+            logSpy.mockRestore();
+        });
+
+        it('the file the issue already holds is matched again, not refused as a copy of itself', async () => {
+            setup(true);
+            mocks.findManyIssues.mockImplementation(async (args: any) =>
+                args?.where?.seriesId === 's1' && args?.where?.isAnnual === false
+                    ? [{ id: 'i1', number: '1', name: null, releaseDate: null, filePath: '/unmatched/Series A 001.cbz' }]
+                    : []
+            );
+
+            const data = await (await accept()).json();
+
+            expect(data.conflicts).toBe(0);
+            expect(data.duplicateOf).toBeUndefined();
+            const adopt = mocks.updateIssue.mock.calls.map(c => c[0]).find(c => c?.where?.id === 'i1');
+            expect(adopt?.data).toEqual(expect.objectContaining({ filePath: expect.stringMatching(/Series A #001\.cbz$/) }));
+        });
+
+        it('a matched issue whose file is gone from disk takes the new one, as before', async () => {
+            setup(false);
+
+            const res = await accept();
+            expect(res.status).toBe(200);
+            const data = await res.json();
+
+            expect(data.conflicts).toBe(0);
+            expect(data.duplicateOf).toBeUndefined();
+            const adopt = mocks.updateIssue.mock.calls.map(c => c[0]).find(c => c?.where?.id === 'i1');
+            expect(adopt?.data).toEqual(expect.objectContaining({ filePath: expect.stringMatching(/Series A #001\.cbz$/), status: 'DOWNLOADED' }));
+        });
+    });
+
     it('should store the raw provider name in the DB while paths use the sanitized form (#194 e)', async () => {
         mocks.findUniqueSetting.mockResolvedValueOnce({ value: 'cv_api_key' });
         vi.mocked(axios.get).mockResolvedValueOnce({
@@ -889,6 +964,106 @@ describe('API Route: Smart Matcher (/api/library/match-series)', () => {
             const res = await POST(matchReq());
 
             expect((await res.json()).requestsClosed).toBe(2);
+        });
+    });
+
+    // #275 (CaptainEpix): the series row used to be repointed at the new folder BEFORE anything moved,
+    // so a move that failed (EACCES on a bind mount) left the series pointing at a folder that isn't
+    // there. The move now comes first; when it fails, nothing is written and the answer says why.
+    describe('a move that fails (#275)', () => {
+        const NEW_FOLDER = '/comics/DC Comics/Batman (2016)';
+        const eacces = (what: string) => Object.assign(new Error(`EACCES: permission denied, ${what}`), { code: 'EACCES' });
+        const expectNothingWritten = () => {
+            expect(mocks.updateSeries).not.toHaveBeenCalled();
+            expect(mocks.createSeries).not.toHaveBeenCalled();
+            expect(mocks.deleteSeries).not.toHaveBeenCalled();
+            expect(mocks.updateManyIssues).not.toHaveBeenCalled();
+            expect(vi.mocked(omnibusQueue.add).mock.calls.filter(c => c[0] === 'METADATA_SYNC')).toHaveLength(0);
+        };
+
+        it('a Fix Match whose folder move fails leaves the series where it was and says why', async () => {
+            // The series being re-matched owns the old folder (the #275 report: a fresh install's
+            // first match, fixed to the right volume).
+            mocks.findFirstSeries.mockResolvedValue({ id: 'series_9', folderPath: '/unmatched/Batman', libraryId: 'lib_1' });
+            // The error names neither folder (a mkdir of the publisher folder), so the answer has to.
+            mocks.safeRelocateFolder.mockRejectedValueOnce(eacces(`mkdir '/comics/DC Comics'`));
+
+            const res = await POST(createReq({
+                oldFolderPath: '/unmatched/Batman', metadataId: '4050-1234', name: 'Batman', year: 2016, publisher: 'DC Comics',
+            }));
+
+            expectNothingWritten();
+            expect(res.status).toBe(500);
+            const { error } = await res.json();
+            expect(error).toContain('/unmatched/Batman');
+            expect(error).toContain(NEW_FOLDER);
+            expect(error).toContain('EACCES');
+            expect(error).toMatch(/match wasn't saved/i);
+        });
+
+        it('a merge into the series that already has the volume moves nothing over in the database either', async () => {
+            mocks.findUniqueSeries.mockResolvedValue({ id: 'series_123', year: 2016, isManga: false });
+            mocks.findFirstSeries.mockResolvedValue({ id: 'series_9', folderPath: '/unmatched/Batman', libraryId: 'lib_1' });
+            mocks.safeRelocateFolder.mockRejectedValueOnce(eacces(`mkdir '${NEW_FOLDER}'`));
+
+            const res = await POST(createReq({
+                oldFolderPath: '/unmatched/Batman', metadataId: '4050-1234', name: 'Batman', year: 2016, publisher: 'DC Comics',
+            }));
+
+            expectNothingWritten();
+            expect(res.status).toBe(500);
+            expect((await res.json()).error).toMatch(/match wasn't saved/i);
+        });
+
+        it('a loose file that cannot be moved leaves the database untouched too', async () => {
+            vi.mocked(fs.promises.stat).mockResolvedValueOnce({ isFile: () => true } as any);
+            vi.mocked(fs.existsSync).mockImplementation((p: any) => String(p) === '/unmatched/Batman 001.cbz');
+            mocks.moveFileSafe.mockRejectedValueOnce(eacces('copyfile'));
+
+            const res = await POST(createReq({
+                oldFolderPath: '/unmatched/Batman 001.cbz', metadataId: '4050-1234', name: 'Batman', year: 2016, publisher: 'DC Comics',
+            }));
+
+            expectNothingWritten();
+            expect(res.status).toBe(500);
+            const { error } = await res.json();
+            expect(error).toContain('/unmatched/Batman 001.cbz');
+            expect(error).toMatch(/match wasn't saved/i);
+        });
+
+        it('a move that works still saves the series at the new folder', async () => {
+            mocks.findFirstSeries.mockResolvedValue({ id: 'series_9', folderPath: '/unmatched/Batman', libraryId: 'lib_1' });
+
+            const res = await POST(createReq({
+                oldFolderPath: '/unmatched/Batman', metadataId: '4050-1234', name: 'Batman', year: 2016, publisher: 'DC Comics',
+            }));
+
+            expect(res.status).toBe(200);
+            expect(mocks.safeRelocateFolder).toHaveBeenCalledWith('/unmatched/Batman', NEW_FOLDER, expect.any(String));
+            expect(mocks.updateSeries).toHaveBeenCalledWith(expect.objectContaining({
+                where: { id: 'series_9' }, data: expect.objectContaining({ folderPath: NEW_FOLDER }),
+            }));
+        });
+
+        it('a re-match that keeps its folder leaves the issue paths alone (nothing moved, nothing to follow)', async () => {
+            const logSpy = vi.spyOn(Logger, 'log').mockImplementation(() => undefined as any);
+            try {
+                mocks.findFirstSeries.mockResolvedValue({ id: 'series_9', folderPath: NEW_FOLDER, libraryId: 'lib_1' });
+                mocks.findManyIssues.mockResolvedValue([{ id: 'i1', filePath: `${NEW_FOLDER}/Batman 001.cbz` }]);
+
+                const res = await POST(createReq({
+                    oldFolderPath: NEW_FOLDER, metadataId: '4050-1234', name: 'Batman', year: 2016, publisher: 'DC Comics',
+                }));
+
+                expect(res.status).toBe(200);
+                expect(mocks.safeRelocateFolder).not.toHaveBeenCalled();
+                expect(mocks.findManyIssues).not.toHaveBeenCalledWith(expect.objectContaining({
+                    where: expect.objectContaining({ filePath: { startsWith: expect.any(String) } }),
+                }));
+                expect(logSpy.mock.calls.map(c => String(c[0]))).not.toContainEqual(expect.stringContaining('filePath'));
+            } finally {
+                logSpy.mockRestore();
+            }
         });
     });
 });

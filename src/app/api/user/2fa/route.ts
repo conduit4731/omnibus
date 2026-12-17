@@ -15,14 +15,14 @@ const authenticator = otplib.authenticator || otplib.default?.authenticator || o
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const QRCode = require('qrcode');
 
-export async function GET(req: Request) {
+export async function GET(_req: Request) {
     try {
         const authOptions = await getAuthOptions();
         const session = await getServerSession(authOptions);
         if (!session?.user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
 
         const user = await prisma.user.findUnique({
-            where: { id: (session.user as any).id },
+            where: { id: session.user.id },
             select: { twoFactorEnabled: true }
         });
 
@@ -40,7 +40,7 @@ export async function POST(req: Request) {
         const session = await getServerSession(authOptions);
         if (!session?.user) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
         
-        const userId = (session.user as any).id;
+        const userId = session.user.id;
         
         // Prevent brute forcing the TOTP endpoint
         rateLimit = checkRateLimit(`2fa_${userId}`, 5, 15 * 60 * 1000);

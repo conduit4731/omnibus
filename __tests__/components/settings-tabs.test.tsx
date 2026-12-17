@@ -10,7 +10,7 @@
 import '@testing-library/jest-dom';
 import React from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 
 import { MetadataTab } from '@/app/admin/settings/tabs/metadata-tab';
 import { LibraryFilesTab } from '@/app/admin/settings/tabs/library-files-tab';
@@ -154,11 +154,30 @@ describe('Settings tabs (Phase 1 reorganization)', () => {
     it('DownloadsTab merges clients, hosters, and the relocated network/lifecycle sections', () => {
         render(<DownloadsTab s={mkBag()} />);
         expect(screen.getByText(/Add Download Client/i)).toBeInTheDocument();
+        expect(screen.getByText('Transmission')).toBeInTheDocument();
         expect(screen.getByText(/Enable Direct Downloads/i)).toBeInTheDocument();
         expect(screen.getAllByText(/Hoster Priority/i).length).toBeGreaterThan(0);
         expect(screen.getByText(/Cloudflare Bypass \(FlareSolverr \/ Byparr\)/i)).toBeInTheDocument();
         expect(screen.getByText(/Automated Download Retry Delay/i)).toBeInTheDocument();
         expect(screen.getByText(/Flag stalled requests/i)).toBeInTheDocument();
+    });
+
+    // #277: the key test now asks Anna's Archive for a real download link, which counts as one of the
+    // account's fast downloads - and the same test runs when Anna's Archive automation is turned on.
+    it('DownloadsTab says that testing the Anna\'s Archive key, or turning automation on, uses a fast download', () => {
+        render(<DownloadsTab s={mkBag()} />);
+        expect(screen.getByText(/Testing the key asks Anna.s Archive for a real download link/)).toHaveTextContent(/uses one of your fast downloads/);
+        expect(screen.getByText(/requires a premium API key and a passing connection test/)).toHaveTextContent(/uses one of your fast downloads/);
+    });
+
+    // #290: PDF isn't a library format yet, so Anna's Archive's default formats leave it out, and the
+    // help says a format Omnibus can't import is left out even when it's listed.
+    it('DownloadsTab says Anna\'s Archive leaves PDF out until Omnibus can import it', () => {
+        render(<DownloadsTab s={mkBag()} />);
+        expect(screen.getByLabelText(/Comic File Formats/i)).toHaveAttribute('placeholder', 'cbz,cbr,epub');
+        const help = screen.getByText(/Comma-separated file extensions to include in Anna.s Archive searches/);
+        expect(help).toHaveTextContent(/default \(cbz, cbr, epub\)/);
+        expect(help).toHaveTextContent(/can.t import yet, such as PDF, are left out even if listed/);
     });
 
     it('DiscoveryTab unifies the manga story: visibility, request gate, and detection lists', () => {

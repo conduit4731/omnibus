@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge"
 import { PageTabs } from "@/components/page-tabs"
 import { useToast } from "@/components/ui/use-toast"
 import { copyText } from "@/lib/utils/clipboard"
+import { groupCollectedShelves } from "@/lib/utils/collected-edition"
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -41,7 +42,44 @@ import { CollectedReadButton, CollectedProgressBadge } from "@/components/collec
 import { CoveredIssuesSection } from "@/components/covered-issues-section"
 import { requestNameFor } from "@/lib/utils/request-name"
 import { hasMetronCredentials } from "@/lib/metron/credentials"
+import { dialogBookTypePayload, dialogChoice } from "@/lib/book-type"
 import { RefreshMetadataButton } from "@/components/refresh-metadata-button"
+import type { AdminConfigResponse } from '@/types/api/config';
+import type { SeriesReply, SeriesIssue, OwnedSeriesIssue, CoveredIssue, DuplicateGroup } from '@/types/api/series';
+import type { LibraryIssueDetail, LibraryIssueDetailReply } from '@/types/api/library-issue';
+import type { SearchReply, SearchResult } from '@/types/api/search';
+import type { ReviewsReply, SeriesReview } from '@/types/api/reviews';
+import type { LibrarySearchReply, RenamePreviewReply, RenamePreviewRow } from '@/types/api/library';
+
+// The issue the detail panel shows: a shelf row (any shelf, or a covered issue), topped up from
+// GET /api/library/issue with the credits and the description the shelf rows don't carry, and by the
+// issue-cover actions.
+type ActiveIssue = SeriesIssue
+    & Partial<Pick<LibraryIssueDetail, 'coverArtists' | 'colorists' | 'letterers' | 'teams' | 'locations' | 'description'>>
+    & { hasCustomCover?: boolean };
+
+// The Edit Info dialog's fields; bookType is the dialog's choice - 'AUTO' or a type (src/lib/book-type.ts).
+interface SeriesEditForm {
+  name: string;
+  publisher: string;
+  year: string;
+  cvId: string;
+  monitored: boolean;
+  isManga: boolean;
+  status: string;
+  bookType: string;
+}
+
+// One row of the Bulk Issue Editor, as text fields.
+interface BulkEditRow {
+  id: string;
+  number: string;
+  name: string;
+  releaseDate: string;
+}
+
+// A Match Series result's cover: the cover URL /api/search sends, or a provider image object (sizes).
+type MatchResultImage = string | { medium_url?: string; screen_url?: string; icon_url?: string } | null;
 
 // Loop-safe fallback for cover <img>s: on a broken cover, swap to the series cover; if that also fails,
 // hide the element rather than show the browser's broken-image glyph. (The issue grid had no onError, so
@@ -52,6 +90,9 @@ const coverImgError = (fallback: string | null) => (e: SyntheticEvent<HTMLImageE
     img.dataset.fb = '1';
     if (fallback) img.src = fallback; else img.style.visibility = 'hidden';
 };
+
+// The Edit Info dialog's "Automatic" choice names what was detected (src/lib/book-type.ts).
+const BOOK_TYPE_LABELS: Record<string, string> = { Print: 'Print', OneShot: 'One-Shot', TPB: 'Trade Paperback', GN: 'Graphic Novel' };
 
 function SeriesDetailSkeleton() {
   return (
@@ -86,22 +127,22 @@ function SeriesContent() {
   // date (annuals fall in between). One remembered choice for every series page, like the view.
   const [sortMode, setSortMode] = useState<IssueSortMode>(DEFAULT_ISSUE_SORT);
 
-  const [downloadedIssues, setDownloadedIssues] = useState<any[]>([]);
-  const [missingIssues, setMissingIssues] = useState<any[]>([]);
-  const [activeIssue, setActiveIssue] = useState<any>(null);
-  const [duplicates, setDuplicates] = useState<any[]>([]);
+  const [downloadedIssues, setDownloadedIssues] = useState<OwnedSeriesIssue[]>([]);
+  const [missingIssues, setMissingIssues] = useState<SeriesIssue[]>([]);
+  const [activeIssue, setActiveIssue] = useState<ActiveIssue | null>(null);
+  const [duplicates, setDuplicates] = useState<DuplicateGroup[]>([]);
   // #203 COLLECTED: trades/omnibuses attached to this series — their own shelf, out of the run.
-  const [collectedEditions, setCollectedEditions] = useState<any[]>([]);
-  const [missingCollectedEditions, setMissingCollectedEditions] = useState<any[]>([]);
+  const [collectedEditions, setCollectedEditions] = useState<OwnedSeriesIssue[]>([]);
+  const [missingCollectedEditions, setMissingCollectedEditions] = useState<SeriesIssue[]>([]);
   // #255: Specials — one-shots attached to the series — are their own section, never the run.
-  const [specials, setSpecials] = useState<any[]>([]);
-  const [missingSpecials, setMissingSpecials] = useState<any[]>([]);
+  const [specials, setSpecials] = useState<OwnedSeriesIssue[]>([]);
+  const [missingSpecials, setMissingSpecials] = useState<SeriesIssue[]>([]);
   // #203 COLLECTED coverage: main-run issues an OWNED collected edition reprints — not missing,
   // not on disk; each carries `coveredBy` naming the book.
-  const [coveredIssues, setCoveredIssues] = useState<any[]>([]);
+  const [coveredIssues, setCoveredIssues] = useState<CoveredIssue[]>([]);
 
   const [seriesLists, setSeriesLists] = useState<{ lists: SeriesListRef[], byIssue: Record<string, IssueChip[]> }>({ lists: [], byIssue: {} })
-  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
+  const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
     name: "", cover: null, cvId: null, metadataId: null, metadataSource: 'COMICVINE', path: null, id: null, isFavorite: false, isFollowing: false, publisher: null, year: null, description: null, status: null, bookType: null, monitored: false, isManga: false, matchState: 'MATCHED', hasCustomCover: false, genres: []
   });
 
@@ -122,22 +163,22 @@ function SeriesContent() {
 
   const [matchModalOpen, setMatchModalOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [searchResults, setSearchResults] = useState<any[]>([]);
+  const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
   const [isSearching, setIsSearching] = useState(false);
   const [isMatching, setIsMatching] = useState(false);
   // A re-match whose folder another series already owns (409 from match-series): attach or rename.
-  const [collisionPrompt, setCollisionPrompt] = useState<{ item: any; collision: FolderCollision } | null>(null);
+  const [collisionPrompt, setCollisionPrompt] = useState<{ item: SearchResult; collision: FolderCollision } | null>(null);
   
   const [searchPage, setSearchPage] = useState(1);
   const [hasMoreSearch, setHasMoreSearch] = useState(false);
   const [isSearchingMore, setIsSearchingMore] = useState(false);
 
   const [editModalOpen, setEditModalOpen] = useState(false);
-  const [editForm, setEditForm] = useState<any>({ name: "", publisher: "", year: "", cvId: "", monitored: false, isManga: false, status: "Ongoing", bookType: "Print" });
+  const [editForm, setEditForm] = useState<SeriesEditForm>({ name: "", publisher: "", year: "", cvId: "", monitored: false, isManga: false, status: "Ongoing", bookType: "AUTO" });
   const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [metaModalOpen, setMetaModalOpen] = useState(false);
   const [metaMode, setMetaMode] = useState<'series' | 'issue'>('series');
-  const [metaIssue, setMetaIssue] = useState<any>(null);
+  const [metaIssue, setMetaIssue] = useState<ActiveIssue | null>(null);
 
   const [reportModalOpen, setReportModalOpen] = useState(false);
   const [reportDescription, setReportDescription] = useState("");
@@ -158,7 +199,7 @@ function SeriesContent() {
   const [deleteIssueModalOpen, setDeleteIssueModalOpen] = useState(false);
   // Page Manager (issue #189): exploded page view for the selected issue, admin-only.
   const [pageManagerOpen, setPageManagerOpen] = useState(false);
-  const [issueToDelete, setIssueToDelete] = useState<any>(null);
+  const [issueToDelete, setIssueToDelete] = useState<OwnedSeriesIssue | null>(null);
   // Same opt-in rule as the series delete above (#200 follow-up) — one control, one default.
   const [deleteIssueFile, setDeleteIssueFile] = useState(false);
   const [isDeletingIssue, setIsDeletingIssue] = useState(false);
@@ -170,34 +211,35 @@ function SeriesContent() {
   // "Move issues to another series" — re-file mis-matched issues without delete/re-import.
   const [moveDialogOpen, setMoveDialogOpen] = useState(false);
   const [moveSearch, setMoveSearch] = useState("");
-  const [moveResults, setMoveResults] = useState<{ id: string; name: string; year?: string | number }[]>([]);
+  const [moveResults, setMoveResults] = useState<{ id: string; name: string; year?: string | number | null }[]>([]);
   const [moveTargetId, setMoveTargetId] = useState<string | null>(null);
   const [moveNewName, setMoveNewName] = useState("");
   const [isMoving, setIsMoving] = useState(false);
 
   const [bulkEditModalOpen, setBulkEditModalOpen] = useState(false);
-  const [bulkEditData, setBulkEditData] = useState<any[]>([]);
+  const [bulkEditData, setBulkEditData] = useState<BulkEditRow[]>([]);
 
   const [linkingState, setLinkingState] = useState<Record<string, string>>({});
   const [isLinking, setIsLinking] = useState<string | null>(null);
   
   // Calculate unmatched issues
-  const unmatchedIssues = downloadedIssues.filter(i => i.matchState === 'UNMATCHED' || i.metadataId?.startsWith('unmatched'));
-  const matchedDownloadedIssues = downloadedIssues.filter(i => i.matchState !== 'UNMATCHED' && !i.metadataId?.startsWith('unmatched'));
+  // Files the scan or an import couldn't match to a provider issue (the series reply marks them) - the
+  // admin's "Unrecognized Files Detected" panel offers to link each one to a missing issue.
+  const unmatchedIssues = downloadedIssues.filter(i => i.isUnmatched);
 
-  const [communityRating, setCommunityRating] = useState<{avg: number, total: number}>({ avg: 0, total: 0 });
+  const [communityRating, setCommunityRating] = useState<{avg: number | string, total: number}>({ avg: 0, total: 0 });
   const [myRating, setMyRating] = useState(0);
 
   const { toast } = useToast();
 
   const isAdmin = session?.user?.role === 'ADMIN';
-  const canDownload = isAdmin || (session?.user as any)?.canDownload;
-  const canRequest = isAdmin || (session?.user as any)?.canRequest;
+  const canDownload = isAdmin || session?.user?.canDownload;
+  const canRequest = isAdmin || session?.user?.canRequest;
 
   const [renameModalOpen, setRenameModalOpen] = useState(false);
   const [folderPattern, setFolderPattern] = useState("{Publisher}/{Series} ({Year})");
   const [filePattern, setFilePattern] = useState("{Series} #{Issue}");
-  const [renamePreviews, setRenamePreviews] = useState<any[]>([]);
+  const [renamePreviews, setRenamePreviews] = useState<RenamePreviewRow[]>([]);
   const [isLoadingPreview, setIsLoadingPreview] = useState(false);
 
   const [matchSort, setMatchSort] = useState("relevance");
@@ -213,13 +255,13 @@ function SeriesContent() {
               body: JSON.stringify({ seriesIds: [seriesInfo.id], folderPattern, filePattern, mangaFilePattern: seriesInfo.isManga ? filePattern : undefined })
           })
           .then(res => res.json())
-          .then(data => { if (data.previews) setRenamePreviews(data.previews); })
+          .then((data: RenamePreviewReply) => { if (data.previews) setRenamePreviews(data.previews); })
           .catch(() => {})
           .finally(() => setIsLoadingPreview(false));
       } else {
           setRenamePreviews([]);
       }
-  }, [renameModalOpen, folderPattern, filePattern, seriesInfo.id]);
+  }, [renameModalOpen, folderPattern, filePattern, seriesInfo.id, seriesInfo.isManga]);
 
   // Admin-only, like the Rename dialog these patterns pre-fill: the admin settings refuse a regular
   // user, and that refusal used to read as an expired session and sign them out.
@@ -227,11 +269,11 @@ function SeriesContent() {
       if (!isAdmin) return;
       fetch('/api/admin/config')
           .then(res => res.ok ? res.json() : null)
-          .then(data => {
+          .then((data: AdminConfigResponse | null) => {
               if (data?.settings) {
-                  const savedFolder = data.settings.find((s: any) => s.key === 'folder_naming_pattern')?.value;
-                  const savedFile = data.settings.find((s: any) => s.key === 'file_naming_pattern')?.value;
-                  const savedMangaFile = data.settings.find((s: any) => s.key === 'manga_file_naming_pattern')?.value;
+                  const savedFolder = data.settings.find((s) => s.key === 'folder_naming_pattern')?.value;
+                  const savedFile = data.settings.find((s) => s.key === 'file_naming_pattern')?.value;
+                  const savedMangaFile = data.settings.find((s) => s.key === 'manga_file_naming_pattern')?.value;
                   
                   if (savedFolder) setFolderPattern(savedFolder);
                   
@@ -309,7 +351,7 @@ function SeriesContent() {
   useEffect(() => {
     if (!seriesInfo.id) return
     fetch(`/api/reading-lists/for-series?seriesId=${encodeURIComponent(seriesInfo.id)}`)
-      .then(r => r.ok ? r.json() : null).then(d => d && setSeriesLists(d)).catch(() => {})
+      .then(r => r.ok ? r.json() : null).then(d => d && setSeriesLists({ lists: d.lists || [], byIssue: d.byIssue || {} })).catch(() => {})
   }, [seriesInfo.id])
 
   // Fork: filter both issue lists to one era / event chip ("era:New 52", "event:Zero Year")
@@ -331,7 +373,7 @@ function SeriesContent() {
     
     fetch(`/api/library/series?path=${encodeURIComponent(folderPath)}&t=${Date.now()}`)
         .then(res => res.json())
-        .then(data => {
+        .then((data: SeriesReply) => {
             if (data.error) throw new Error(data.error);
             setDownloadedIssues(data.downloadedIssues || []);
             setMissingIssues(data.missingIssues || []);
@@ -343,7 +385,7 @@ function SeriesContent() {
           setCoveredIssues(data.coveredIssues || []);
             
             setSeriesInfo({
-                name: data.seriesName || data.name || "Unknown Series",
+                name: data.seriesName || "Unknown Series",
                 cover: data.coverUrl,
                 hasCustomCover: data.hasCustomCover || false,
                 cvId: data.cvId,
@@ -358,6 +400,7 @@ function SeriesContent() {
                 description: data.description || null,
                 status: data.status || null,
                 bookType: data.bookType || null,
+                bookTypeSource: data.bookTypeSource || null,
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 universe: data.universe || null,
@@ -367,18 +410,18 @@ function SeriesContent() {
             });
 
             setEditForm({
-                name: data.seriesName || data.name || "",
+                name: data.seriesName || "",
                 publisher: data.publisher || "",
                 year: data.year ? data.year.toString() : "",
                 cvId: data.metadataId ? data.metadataId.toString() : (data.cvId ? data.cvId.toString() : ""),
                 monitored: data.monitored || false,
                 isManga: data.isManga || false,
                 status: data.status || 'Ongoing',
-                bookType: data.bookType || 'Print'
+                bookType: dialogChoice({ bookType: data.bookType || null, bookTypeSource: data.bookTypeSource || null })
             });
 
             // --- FIX: Intelligently fallback to the first missing issue if nothing is downloaded yet ---
-            const current = data.downloadedIssues.find((i: any) => !i.isRead && i.readProgress < 100) 
+            const current = data.downloadedIssues.find((i) => !i.isRead && i.readProgress < 100)
                 || data.downloadedIssues[0] 
                 || (data.missingIssues && data.missingIssues.length > 0 ? data.missingIssues[0] : null);
             
@@ -392,7 +435,7 @@ function SeriesContent() {
       if (!seriesInfo.id) return;
       fetch(`/api/reviews?seriesId=${seriesInfo.id}`)
           .then(res => res.json())
-          .then(data => {
+          .then((data: ReviewsReply) => {
               if (data.reviews) {
                   setCommunityRating({ avg: data.avgRating, total: data.total });
                   setMyRating(data.reviews.find((r: any) => r.userId === (session?.user as any)?.id)?.rating || 0);
@@ -407,9 +450,11 @@ function SeriesContent() {
     
     fetch(`/api/library/issue?id=${activeIssue.id}`)
         .then(res => res.json())
-        .then(data => {
+        .then((data: LibraryIssueDetailReply) => {
             if (isMounted && !data.error) {
-                setActiveIssue((prev: any) => ({
+                // A reply for the issue still shown (isMounted); if it was cleared in the same moment
+                // (a series-cover upload), it stays cleared.
+                setActiveIssue((prev) => prev ? ({
                     ...prev,
                     writers: data.writers?.length > 0 ? data.writers : prev.writers,
                     artists: data.artists?.length > 0 ? data.artists : prev.artists,
@@ -422,7 +467,7 @@ function SeriesContent() {
                     teams: data.teams?.length > 0 ? data.teams : prev.teams,
                     locations: data.locations?.length > 0 ? data.locations : prev.locations,
                     description: data.description || prev.description
-                }));
+                }) : prev);
             }
         })
         .catch(() => {});
@@ -451,7 +496,7 @@ function SeriesContent() {
       if (!folderPath) return;
       try {
           const res = await fetch(`/api/library/series?path=${encodeURIComponent(folderPath)}&t=${Date.now()}`, { cache: 'no-store' });
-          const data = await res.json();
+          const data: SeriesReply = await res.json();
           if (data.error) return;
           setDownloadedIssues(data.downloadedIssues || []);
           setMissingIssues(data.missingIssues || []);
@@ -470,7 +515,7 @@ function SeriesContent() {
   // The book keeps it locally at once; an owned book's coverage moves issues between missing and
   // covered, so the lists are re-read quietly.
   const handleCoverageSaved = (bookId: string, next: string | null) => {
-      const patch = (list: any[]) => list.map(b => b.id === bookId ? { ...b, coversIssues: next } : b);
+      const patch = <T extends SeriesIssue>(list: T[]) => list.map(b => b.id === bookId ? { ...b, coversIssues: next } : b);
       setCollectedEditions(prev => patch(prev));
       setMissingCollectedEditions(prev => patch(prev));
       void reloadIssues();
@@ -483,7 +528,7 @@ function SeriesContent() {
       
       try {
           const res = await fetch(`/api/library/series?path=${encodeURIComponent(folderPath)}&t=${Date.now()}`);
-          const data = await res.json();
+          const data: SeriesReply = await res.json();
           
           if (data.error) throw new Error(data.error);
           
@@ -493,7 +538,7 @@ function SeriesContent() {
           setCoveredIssues(data.coveredIssues || []);
           setSeriesInfo(prev => ({
               ...prev,
-              name: data.seriesName || data.name || prev.name,
+              name: data.seriesName || prev.name,
               cover: data.coverUrl !== undefined ? data.coverUrl : prev.cover,
               hasCustomCover: data.hasCustomCover !== undefined ? data.hasCustomCover : prev.hasCustomCover,
               cvId: data.cvId !== undefined ? data.cvId : prev.cvId,
@@ -512,8 +557,8 @@ function SeriesContent() {
           }));
           
           toast({ title: "Scan Complete", description: "Directory contents updated." });
-      } catch (e: any) {
-          toast({ title: "Scan Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Scan Failed", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsScanningDirectory(false);
       }
@@ -526,10 +571,10 @@ function SeriesContent() {
     const t = setTimeout(async () => {
       try {
         const res = await fetch(`/api/library?q=${encodeURIComponent(q)}&type=TITLE&limit=15`, { cache: 'no-store' });
-        const data = await res.json();
+        const data: LibrarySearchReply = await res.json();
         const rows = (data.series || [])
-          .filter((s: any) => s.id !== seriesInfo.id) // don't offer the series we're already on
-          .map((s: any) => ({ id: s.id, name: s.name, year: s.year }));
+          .filter((s) => s.id !== seriesInfo.id) // don't offer the series we're already on
+          .map((s) => ({ id: s.id, name: s.name, year: s.year }));
         setMoveResults(rows);
       } catch { setMoveResults([]); }
     }, 350);
@@ -557,7 +602,7 @@ function SeriesContent() {
       // Refresh this series' issue lists — moved issues now live elsewhere.
       try {
         const ref = await fetch(`/api/library/series?path=${encodeURIComponent(folderPath || '')}&t=${Date.now()}`, { cache: 'no-store' });
-        const refData = await ref.json();
+        const refData: SeriesReply = await ref.json();
         if (!refData.error) {
           setDownloadedIssues(refData.downloadedIssues || []);
           setMissingIssues(refData.missingIssues || []);
@@ -772,7 +817,7 @@ function SeriesContent() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Reset failed');
       const restored = !!data.coverUrl;
-      setActiveIssue((prev: any) => prev ? { ...prev, coverUrl: data.coverUrl ?? null, hasCustomCover: false } : prev);
+      setActiveIssue((prev) => prev ? { ...prev, coverUrl: data.coverUrl ?? null, hasCustomCover: false } : prev);
       toast({
         title: restored ? "Cover reset" : "Custom cover cleared",
         description: restored
@@ -825,7 +870,7 @@ function SeriesContent() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || 'Upload failed');
-      setActiveIssue((prev: any) => prev ? {
+      setActiveIssue((prev) => prev ? {
         ...prev,
         coverUrl: data.coverUrl,
         hasCustomCover: true,
@@ -872,7 +917,7 @@ function SeriesContent() {
 
       try {
           const res = await fetch(`/api/search?q=${encodeURIComponent(searchQuery)}&page=${nextPage}&provider=${searchProvider}`);
-          const data = await res.json();
+          const data: SearchReply = await res.json();
           
           if (isLoadMore) setSearchResults(prev => [...prev, ...(data.results || [])]);
           else setSearchResults(data.results || []);
@@ -887,7 +932,7 @@ function SeriesContent() {
       }
   }
 
-  const handleMatch = async (item: any, resolution?: CollisionResolution) => {
+  const handleMatch = async (item: SearchResult, resolution?: CollisionResolution) => {
       setIsMatching(true);
       try {
           const safeYear = item.year ? item.year.toString() : new Date().getFullYear().toString();
@@ -898,7 +943,8 @@ function SeriesContent() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                   oldFolderPath: folderPath,
-                  metadataId: item.id || item.sourceId,
+                  // /api/search already names the provider's id `id` (Metron's own field is sourceId).
+                  metadataId: item.id,
                   metadataSource: searchProvider,
                   name: item.name || "Unknown",
                   year: safeYear,
@@ -925,8 +971,8 @@ function SeriesContent() {
               // issue rows was the corruption vector of issue #194.
               window.location.href = `/library/series?path=${encodeURIComponent(data.newPath)}`;
           } else throw new Error(data.error);
-      } catch (e: any) {
-          toast({ title: "Match Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Match Failed", description: getErrorMessage(e), variant: "destructive" });
           setIsMatching(false);
       }
   }
@@ -946,15 +992,15 @@ function SeriesContent() {
                   monitored: editForm.monitored,
                   isManga: editForm.isManga,
                   status: editForm.status,
-                  bookType: editForm.bookType
+                  ...dialogBookTypePayload(editForm.bookType, seriesInfo)
               })
           });
           if (!res.ok) throw new Error("Failed to save info.");
           const data = await res.json();
           toast({ title: "Info Updated!" });
           window.location.href = `/library/series?path=${encodeURIComponent(data.newPath)}`;
-      } catch (e: any) {
-          toast({ title: "Update Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Update Failed", description: getErrorMessage(e), variant: "destructive" });
           setIsSavingEdit(false);
       }
   }
@@ -979,8 +1025,8 @@ function SeriesContent() {
           setIsDeleting(false);
           setDeleteModalOpen(false);
           router.push('/library?refetch=true');
-      } catch (e: any) {
-          toast({ title: "Delete Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Delete Failed", description: getErrorMessage(e), variant: "destructive" });
           setIsDeleting(false);
           setDeleteModalOpen(false);
       }
@@ -1007,8 +1053,8 @@ function SeriesContent() {
           // Force a reload to seamlessly transition the issue back to the Missing grid
           window.location.reload();
 
-      } catch (e: any) {
-          toast({ title: "Delete Failed", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Delete Failed", description: getErrorMessage(e), variant: "destructive" });
           setIsDeletingIssue(false);
       }
   }
@@ -1030,14 +1076,14 @@ function SeriesContent() {
           toast({ title: "Report Submitted", description: "An admin will review this shortly." });
           setReportModalOpen(false);
           setReportDescription("");
-      } catch (e: any) {
-          toast({ title: "Error", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Error", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsSubmittingReport(false);
       }
   }
 
-  const handleToggleRead = async (issue: any, markAsRead: boolean) => {
+  const handleToggleRead = async (issue: OwnedSeriesIssue, markAsRead: boolean) => {
     try {
         await fetch('/api/progress', {
             method: 'POST',
@@ -1057,7 +1103,7 @@ function SeriesContent() {
         }));
         
         if (activeIssue?.id === issue.id) {
-            setActiveIssue((prev: any) => ({ ...prev, isRead: markAsRead, readProgress: markAsRead ? 100 : 0 }));
+            setActiveIssue((prev) => prev ? { ...prev, isRead: markAsRead, readProgress: markAsRead ? 100 : 0 } : prev);
         }
 
         toast({ title: "Success", description: `Issue marked as ${markAsRead ? 'read' : 'unread'}.` });
@@ -1174,8 +1220,8 @@ function SeriesContent() {
           } else {
               throw new Error("Failed to link issue.");
           }
-      } catch (e: any) {
-          toast({ title: "Error", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Error", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setIsLinking(null);
       }
@@ -1211,13 +1257,13 @@ function SeriesContent() {
       finally { setIsBulkProcessing(false); }
   };
 
-  const getImageUrl = (imageObj: any) => {
+  const getImageUrl = (imageObj: MatchResultImage) => {
       if (!imageObj) return null;
       if (typeof imageObj === 'string') return imageObj;
       return imageObj.medium_url || imageObj.screen_url || imageObj.icon_url || null;
   };
 
-  const getReadButtonLabel = (issue: any) => {
+  const getReadButtonLabel = (issue: Pick<SeriesIssue, 'isRead' | 'readProgress'> | null) => {
     if (!issue) return "Read";
     const isActuallyRead = issue.isRead || (issue.readProgress || 0) >= 100;
     if (issue.readProgress > 0 && !isActuallyRead) return "Resume";
@@ -1226,8 +1272,9 @@ function SeriesContent() {
 
   const sortedMatchResults = useMemo(() => {
     const sorted = [...searchResults];
-    if (matchSort === 'year_desc') sorted.sort((a, b) => parseInt(b.year || '0') - parseInt(a.year || '0'));
-    if (matchSort === 'year_asc') sorted.sort((a, b) => parseInt(a.year || '0') - parseInt(b.year || '0'));
+    // Metron's years are numbers, ComicVine's text; parseInt reads both as text.
+    if (matchSort === 'year_desc') sorted.sort((a, b) => parseInt(String(b.year || '0')) - parseInt(String(a.year || '0')));
+    if (matchSort === 'year_asc') sorted.sort((a, b) => parseInt(String(a.year || '0')) - parseInt(String(b.year || '0')));
     if (matchSort === 'name_asc') sorted.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     if (matchSort === 'name_desc') sorted.sort((a, b) => (b.name || '').localeCompare(a.name || ''));
     if (matchSort === 'issues_desc') sorted.sort((a, b) => (b.count || 0) - (a.count || 0));
@@ -1260,7 +1307,7 @@ function SeriesContent() {
 
                   <div className="aspect-[2/3] w-full bg-muted rounded-2xl border border-border shadow-xl flex items-center justify-center overflow-hidden relative">
                       {displayCover || seriesInfo.cover ? (
-                          <img src={displayCover || seriesInfo.cover} onError={coverImgError(seriesInfo.cover)} alt="Cover" className="object-cover w-full h-full transition-opacity duration-300" />
+                          <img src={displayCover || seriesInfo.cover || undefined} onError={coverImgError(seriesInfo.cover)} alt="Cover" className="object-cover w-full h-full transition-opacity duration-300" />
                       ) : (
                           <ImageIcon className="w-16 h-16 text-muted-foreground/30" />
                       )}
@@ -1347,7 +1394,7 @@ function SeriesContent() {
                       </div>
                   ) : (
                       <Button 
-                        className={cn("w-full font-black shadow-md", activeIssue?.readProgress > 0 && !(activeIssue?.isRead || activeIssue?.readProgress >= 100) && "bg-primary hover:bg-primary/90 text-primary-foreground border-0")} 
+                        className={cn("w-full font-black shadow-md", (activeIssue?.readProgress ?? 0) > 0 && !(activeIssue?.isRead || (activeIssue?.readProgress ?? 0) >= 100) && "bg-primary hover:bg-primary/90 text-primary-foreground border-0")}
                         size="lg" 
                         disabled={!activeIssue || !activeIssue.fullPath} 
                         onClick={() => router.push(`/reader?path=${encodeURIComponent(activeIssue?.fullPath || '')}&series=${encodeURIComponent(folderPath || '')}`)}>
@@ -1510,7 +1557,7 @@ function SeriesContent() {
     </h4>
     <div className="flex flex-wrap gap-2">
         {characters.length > 0 ? (
-            characters.slice(0,10).map((char: any, i: number) => (
+            characters.slice(0,10).map((char, i) => (
                 <Link key={i} href={`/library?q=${encodeURIComponent(`character:"${char}"`)}`}>
                     <Badge variant="secondary" className="bg-muted text-foreground font-bold px-3 py-1 border border-border hover:bg-primary/20 hover:text-primary transition-colors cursor-pointer">
                         <Sparkles className="w-3 h-3 mr-1.5 text-primary" /> {char}
@@ -1770,9 +1817,9 @@ function SeriesContent() {
                                   >
                                       <div className="w-12 h-[68px] shrink-0 rounded overflow-hidden bg-muted border border-border relative">
                                           {book.coverUrl
-                                              ? <img src={book.coverUrl} alt="" className="w-full h-full object-cover" onError={coverImgError(seriesInfo.cover)} />
+                                              ? <img loading="lazy" decoding="async" src={book.coverUrl} alt="" className="w-full h-full object-cover" onError={coverImgError(seriesInfo.cover)} />
                                               : null}
-                                          {owned && <CollectedProgressBadge book={book} />}
+                                          {owned && <CollectedProgressBadge book={book as OwnedSeriesIssue} />}
                                       </div>
                                       <div className="min-w-0 flex-1">
                                           <p className="text-sm font-bold text-foreground truncate" title={book.name}>{book.name}</p>
@@ -1788,7 +1835,7 @@ function SeriesContent() {
                                               </Link>
                                           )}
                                       </div>
-                                      {owned && <CollectedReadButton book={book} seriesFolder={book.retainedSeries?.folderPath || folderPath || ''} />}
+                                      {owned && <CollectedReadButton book={book as OwnedSeriesIssue} seriesFolder={book.retainedSeries?.folderPath || folderPath || ''} />}
                                       {!owned && canRequest && (
                                           <Button
                                               size="sm"
@@ -1807,17 +1854,23 @@ function SeriesContent() {
                   </div>
               )}
 
-              {/* Collected editions read as their own shelf — never mixed into the run, and never
-                  counted among it (a trade reprints issues you may already own). */}
-              {(collectedEditions.length > 0 || missingCollectedEditions.length > 0) && (
-                  <div className="space-y-4 mb-8">
+              {/* Collected editions read as their own shelves — never mixed into the run, and never
+                  counted among it (a trade reprints issues you may already own). #257: one shelf per
+                  edition (TPB, HC, Omnibus, GN), so two editions' "Vol. 1" never look alike. */}
+              {groupCollectedShelves([...collectedEditions, ...missingCollectedEditions], seriesInfo.name || '').map(shelf => {
+                  const ownedCount = shelf.books.filter(b => !!b.fullPath).length;
+                  return (
+                  <div key={shelf.key} className="space-y-4 mb-8" data-testid="collected-shelf">
                       <div className="flex items-center justify-between border-b-2 border-border pb-4">
                           <h4 className="font-black flex items-center gap-2 text-xl text-foreground tracking-tight">
-                              <BookMarked className="w-6 h-6 text-primary" /> Collected Editions ({collectedEditions.length}{missingCollectedEditions.length > 0 ? ` of ${collectedEditions.length + missingCollectedEditions.length}` : ''})
+                              <BookMarked className="w-6 h-6 text-primary" /> {shelf.title} ({ownedCount}{ownedCount < shelf.books.length ? ` of ${shelf.books.length}` : ''})
+                              {shelf.name && shelf.title.toLowerCase() !== shelf.format.toLowerCase() && (
+                                  <span className="text-[10px] font-black uppercase tracking-wider px-2 py-0.5 rounded-full border border-primary/30 text-primary">{shelf.format}</span>
+                              )}
                           </h4>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4 gap-4">
-                          {[...collectedEditions, ...missingCollectedEditions].map(book => {
+                          {shelf.books.map(book => {
                               const owned = !!book.fullPath;
                               const isRequesting = requestingIds.has(book.id);
                               const isRequested = requestedIds.has(book.id);
@@ -1833,9 +1886,9 @@ function SeriesContent() {
                                   >
                                       <div className="w-12 h-[68px] shrink-0 rounded overflow-hidden bg-muted border border-border relative">
                                           {book.coverUrl
-                                              ? <img src={book.coverUrl} alt="" className="w-full h-full object-cover" onError={coverImgError(seriesInfo.cover)} />
+                                              ? <img loading="lazy" decoding="async" src={book.coverUrl} alt="" className="w-full h-full object-cover" onError={coverImgError(seriesInfo.cover)} />
                                               : null}
-                                          {owned && <CollectedProgressBadge book={book} />}
+                                          {owned && <CollectedProgressBadge book={book as OwnedSeriesIssue} />}
                                       </div>
                                       <div className="min-w-0 flex-1">
                                           <p className="text-sm font-bold text-foreground truncate" title={book.name}>{book.name}</p>
@@ -1861,7 +1914,7 @@ function SeriesContent() {
                                           />
                                       </div>
                                       {/* #215: an owned collection reads like any issue — straight into the reader. */}
-                                      {owned && <CollectedReadButton book={book} seriesFolder={book.retainedSeries?.folderPath || folderPath || ''} />}
+                                      {owned && <CollectedReadButton book={book as OwnedSeriesIssue} seriesFolder={book.retainedSeries?.folderPath || folderPath || ''} />}
                                       {/* Collections sit outside the run's missing-issue math, so they
                                           need their own way to be asked for — searched by the book's
                                           own title, never as "{Series} #N". */}
@@ -1872,7 +1925,8 @@ function SeriesContent() {
                           })}
                       </div>
                   </div>
-              )}
+                  );
+              })}
 
               {/* --- DOWNLOADED ISSUES SECTION --- */}
               <div className="space-y-6">
@@ -1955,7 +2009,7 @@ function SeriesContent() {
                                        </div>
                                     )}
                                     <div className="w-20 h-28 shrink-0 rounded-md overflow-hidden bg-muted border border-border relative">
-                                      {issue.coverUrl || seriesInfo.cover ? <img src={issue.coverUrl || seriesInfo.cover} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}
+                                      {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}
                                       <div className="absolute top-1 right-1 z-10">{isRead ? <Badge className="bg-green-600 border-0 text-[9px] px-1 h-4"><Check className="w-3 h-3"/></Badge> : issue.readProgress > 0 ? <Badge className="bg-primary border-0 text-primary-foreground text-[9px] px-1 h-4">{Math.round(issue.readProgress)}%</Badge> : null}</div>
                                       {issue.readProgress > 0 && !isRead && <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-black/50"><div className="h-full bg-primary" style={{ width: `${issue.readProgress}%` }} /></div>}
                                     </div>
@@ -2034,7 +2088,7 @@ function SeriesContent() {
                                                   )}
                                                   <td className="px-4 py-2">
                                                       <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border relative">
-                                                          {issue.coverUrl || seriesInfo.cover ? <img src={issue.coverUrl || seriesInfo.cover} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
+                                                          {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           {isRead && <div className="absolute inset-0 flex items-center justify-center bg-green-500/20 z-20"><Check className="w-4 h-4 text-green-500 font-bold"/></div>}
                                                       </div>
                                                   </td>
@@ -2149,7 +2203,7 @@ function SeriesContent() {
                                   const isAlreadyRequested = requestedIds.has(issue.id);
                                   return (
                                       <div key={issue.id} onClick={() => setActiveIssue(issue)} className="flex gap-4 p-4 bg-muted/30 border border-border/50 rounded-xl shadow-sm opacity-80 hover:opacity-100 transition-all cursor-pointer">
-                                        <div className="w-20 h-28 shrink-0 rounded-md overflow-hidden bg-muted border border-border grayscale">{issue.coverUrl || seriesInfo.cover ? <img src={issue.coverUrl || seriesInfo.cover} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}</div>
+                                        <div className="w-20 h-28 shrink-0 rounded-md overflow-hidden bg-muted border border-border grayscale">{issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}</div>
                                         <div className="flex flex-col justify-between flex-1 py-1 min-w-0">
                                             <div><h5 className="font-bold text-base line-clamp-2 text-foreground leading-tight">{issue.name}</h5><span className="text-[10px] mt-1 font-black text-muted-foreground uppercase tracking-widest">{laneLabel(issue)} #{issue.parsedNum}</span><ReleaseInfo date={issue.releaseDate} /><ListChips lists={seriesLists.byIssue[issue.id]} /></div>
                                             <div className="flex flex-wrap items-center gap-2 mt-3"><RequestIconButton label={`Request ${seriesInfo.name} #${issue.number}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(issue)} /><GetComicsButton onClick={() => handleRequestMissing(issue, 'getcomics')} disabled={isRequesting || isAlreadyRequested} /><BatcaveButton body={{ seriesId: seriesInfo.id, issues: [{ number: issue.number, isAnnual: issue.isAnnual }] }} /></div>
@@ -2179,7 +2233,7 @@ function SeriesContent() {
                                                   <tr key={issue.id} onClick={() => setActiveIssue(issue)} className={cn("cursor-pointer transition-colors", requestingIds.has(issue.id) ? 'opacity-50' : 'hover:bg-muted/50')}>
                                                       <td className="px-4 py-2">
                                                           <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border grayscale relative">
-                                                              {issue.coverUrl || seriesInfo.cover ? <img src={issue.coverUrl || seriesInfo.cover} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
+                                                              {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           </div>
                                                       </td>
                                                       <td className="px-4 py-3 font-bold">
@@ -2477,10 +2531,15 @@ function SeriesContent() {
                       <div className="grid gap-2">
                           <Label>Book Type</Label>
                           <Select value={editForm.bookType} onValueChange={(v) => setEditForm({...editForm, bookType: v})}>
-                              <SelectTrigger className="bg-background border-border h-12 sm:h-10">
-                                  <SelectValue placeholder="Print" />
+                              <SelectTrigger aria-label="Book Type" className="bg-background border-border h-12 sm:h-10">
+                                  <SelectValue placeholder="Automatic" />
                               </SelectTrigger>
                               <SelectContent className="bg-popover border-border">
+                                  <SelectItem value="AUTO">
+                                      {seriesInfo.bookTypeSource === 'ADMIN'
+                                          ? 'Automatic (let the files and Metron decide)'
+                                          : `Automatic (${seriesInfo.bookType ? BOOK_TYPE_LABELS[seriesInfo.bookType] ?? seriesInfo.bookType : 'not detected'})`}
+                                  </SelectItem>
                                   <SelectItem value="Print">Print (Standard Series)</SelectItem>
                                   <SelectItem value="OneShot">One-Shot</SelectItem>
                                   <SelectItem value="TPB">Trade Paperback</SelectItem>

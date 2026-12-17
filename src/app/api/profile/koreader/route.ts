@@ -4,13 +4,15 @@ import { prisma } from '@/lib/db';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { Logger } from '@/lib/logger';
+import { getErrorMessage } from '@/lib/utils/error';
+import type { KoreaderDevice } from '@/types/api/profile';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET(request: Request) {
+export async function GET(_request: Request) {
     const authOptions = await getAuthOptions();
     const session = await getServerSession(authOptions);
-    const userId = (session?.user as any)?.id;
+    const userId = session?.user?.id;
 
     if (!userId) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
 
@@ -22,7 +24,7 @@ export async function GET(request: Request) {
         });
 
         // Group by unique Device ID to just get the latest activity per device
-        const devicesMap = new Map();
+        const devicesMap = new Map<string, KoreaderDevice>();
         for (const sync of syncs) {
             if (!devicesMap.has(sync.deviceId)) {
                 // Clean up the document name to make it look nicer (remove path/extensions)
@@ -39,8 +41,8 @@ export async function GET(request: Request) {
         }
 
         return NextResponse.json(Array.from(devicesMap.values()));
-    } catch (error: any) {
-        Logger.log(`Failed to fetch KOReader devices: ${error.message}`, 'error');
+    } catch (error) {
+        Logger.log(`Failed to fetch KOReader devices: ${getErrorMessage(error)}`, 'error');
         return NextResponse.json({ error: 'Internal Server Error' }, { status: 500 });
     }
 }

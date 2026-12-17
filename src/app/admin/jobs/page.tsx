@@ -19,6 +19,7 @@ import {
 import { getErrorMessage } from "@/lib/utils/error"
 import { SCHEDULE_DEFAULTS } from "@/lib/schedule-defaults"
 import { restoreCompleteToast, rememberRestoreWarnings, takeRestoreWarnings } from "@/lib/restore-warnings"
+import type { AdminConfigResponse } from '@/types/api/config';
 
 const INTERVALS = [
     { label: "Disabled (Manual Only)", value: "0" },
@@ -72,6 +73,20 @@ export default function ScheduledJobsPage() {
   const { toast } = useToast()
 
   const [isDataLoaded, setIsDataLoaded] = useState(false)
+  // The unsaved-changes baseline is taken half a second after the settings load (fetchConfig). That
+  // timer is cancelled when the page goes away, and never started once it has: the load can settle
+  // after an unmount. Until beta.043 it was neither - under vitest it fired after a test file's jsdom
+  // was torn down and failed a whole run ("window is not defined"). The mount flag is set again on
+  // every mount, so StrictMode's development double mount doesn't leave it false.
+  const mountedRef = useRef(true)
+  const dataLoadedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => {
+      mountedRef.current = true
+      return () => {
+          mountedRef.current = false
+          if (dataLoadedTimerRef.current) clearTimeout(dataLoadedTimerRef.current)
+      }
+  }, [])
   const [initialStateHash, setInitialStateHash] = useState("")
   const [unsavedModalOpen, setUnsavedModalOpen] = useState(false)
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null)
@@ -131,31 +146,33 @@ export default function ScheduledJobsPage() {
   useEffect(() => {
     document.title = "Omnibus - Scheduled Jobs"
     fetchConfig()
+    // Once, on mount. fetchConfig only calls state setters and toast (both never change).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const fetchConfig = async () => {
     try {
       const res = await fetch('/api/admin/config');
       if (res.ok) {
-        const data = await res.json();
-        const metaItem = data.settings.find((c: any) => c.key === 'metadata_sync_schedule');
-        const embedItem = data.settings.find((c: any) => c.key === 'embed_metadata_schedule');
-        const seriesJsonItem = data.settings.find((c: any) => c.key === 'series_json_schedule');
-        const seriesJsonEnabledItem = data.settings.find((c: any) => c.key === 'export_series_json');
-        const libItem = data.settings.find((c: any) => c.key === 'library_sync_schedule');
-        const monitorItem = data.settings.find((c: any) => c.key === 'monitor_sync_schedule'); 
-        const diagItem = data.settings.find((c: any) => c.key === 'diagnostics_sync_schedule'); 
-        const backupItem = data.settings.find((c: any) => c.key === 'backup_sync_schedule');
-        const backupDayItem = data.settings.find((c: any) => c.key === 'backup_sync_day');
-        const cacheItem = data.settings.find((c: any) => c.key === 'cache_cleanup_schedule'); 
-        const popularItem = data.settings.find((c: any) => c.key === 'popular_sync_schedule'); 
-        const converterItem = data.settings.find((c: any) => c.key === 'cbr_conversion_schedule');
-        const digestItem = data.settings.find((c: any) => c.key === 'weekly_digest_schedule');
-        const digestDayItem = data.settings.find((c: any) => c.key === 'weekly_digest_day'); 
+        const data: AdminConfigResponse = await res.json();
+        const metaItem = data.settings.find((c) => c.key === 'metadata_sync_schedule');
+        const embedItem = data.settings.find((c) => c.key === 'embed_metadata_schedule');
+        const seriesJsonItem = data.settings.find((c) => c.key === 'series_json_schedule');
+        const seriesJsonEnabledItem = data.settings.find((c) => c.key === 'export_series_json');
+        const libItem = data.settings.find((c) => c.key === 'library_sync_schedule');
+        const monitorItem = data.settings.find((c) => c.key === 'monitor_sync_schedule'); 
+        const diagItem = data.settings.find((c) => c.key === 'diagnostics_sync_schedule'); 
+        const backupItem = data.settings.find((c) => c.key === 'backup_sync_schedule');
+        const backupDayItem = data.settings.find((c) => c.key === 'backup_sync_day');
+        const cacheItem = data.settings.find((c) => c.key === 'cache_cleanup_schedule'); 
+        const popularItem = data.settings.find((c) => c.key === 'popular_sync_schedule'); 
+        const converterItem = data.settings.find((c) => c.key === 'cbr_conversion_schedule');
+        const digestItem = data.settings.find((c) => c.key === 'weekly_digest_schedule');
+        const digestDayItem = data.settings.find((c) => c.key === 'weekly_digest_day'); 
         
         // --- ADDED: Load saved values ---
-        const watchedItem = data.settings.find((c: any) => c.key === 'watched_sync_schedule'); 
-        const healthItem = data.settings.find((c: any) => c.key === 'health_check_schedule'); 
+        const watchedItem = data.settings.find((c) => c.key === 'watched_sync_schedule'); 
+        const healthItem = data.settings.find((c) => c.key === 'health_check_schedule'); 
         
         if (metaItem) setMetadataSyncSchedule(metaItem.value);
         if (embedItem) setEmbedMetadataSchedule(embedItem.value);
@@ -163,7 +180,7 @@ export default function ScheduledJobsPage() {
         // Default ON since discussion #182 — an absent row means enabled (parity with the
         // engine's write_series_json gate); only an explicit "false" reads as off.
         setSeriesJsonEnabled(seriesJsonEnabledItem?.value !== 'false');
-        const cbrEnabledItem = data.settings.find((c: any) => c.key === 'cbr_conversion_enabled');
+        const cbrEnabledItem = data.settings.find((c) => c.key === 'cbr_conversion_enabled');
         setCbrConversionEnabled(cbrEnabledItem?.value !== 'false');
         const comicInfoItem = data.settings.find((c: { key: string }) => c.key === 'metadata_write_comicinfo');
         setComicInfoWritesEnabled(comicInfoItem?.value !== 'false');
@@ -183,8 +200,10 @@ export default function ScheduledJobsPage() {
     } catch (e) {
       toast({ title: "Error", description: "Failed to load schedules.", variant: "destructive" });
     } finally {
-      setLoading(false)
-      setTimeout(() => setIsDataLoaded(true), 500);
+      if (mountedRef.current) {
+        setLoading(false)
+        dataLoadedTimerRef.current = setTimeout(() => setIsDataLoaded(true), 500);
+      }
     }
   };
 
@@ -204,8 +223,8 @@ export default function ScheduledJobsPage() {
           } else {
               throw new Error(data.error || "Job failed to start.");
           }
-      } catch (e: any) {
-          toast({ title: "Error", description: e.message, variant: "destructive" });
+      } catch (e) {
+          toast({ title: "Error", description: getErrorMessage(e), variant: "destructive" });
       } finally {
           setRunningJob(null);
       }
@@ -641,7 +660,7 @@ export default function ScheduledJobsPage() {
                                 {INTERVALS.map(i => <SelectItem key={i.value} value={i.value} className="focus:bg-primary/10 focus:text-primary">{i.label}</SelectItem>)}
                             </SelectContent>
                         </Select>
-                        <Button className="w-full font-bold border-border hover:bg-muted" variant="outline" onClick={() => handleRunJob('cache_cleanup' as any)} disabled={runningJob === 'cache_cleanup'}>
+                        <Button className="w-full font-bold border-border hover:bg-muted" variant="outline" onClick={() => handleRunJob('cache_cleanup')} disabled={runningJob === 'cache_cleanup'}>
                             {runningJob === 'cache_cleanup' ? <Loader2 className="w-4 h-4 mr-2 animate-spin"/> : <Play className="w-4 h-4 mr-2"/>} Run Now
                         </Button>
                     </CardContent>

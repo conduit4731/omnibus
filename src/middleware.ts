@@ -3,14 +3,15 @@ import type { NextRequest } from 'next/server'
 import { getToken } from 'next-auth/jwt'
 import { Logger } from '@/lib/logger'
 import { isInactivityExpired, windowRole } from '@/lib/session-timeout'
+import { buildCsp, cspHeaderName, cspMode, makeNonce } from '@/lib/csp'
 export async function middleware(req: NextRequest) {
   const token = await getToken({ req })
   // A token flagged { error: "SessionExpired" } by the jwt callback is still a truthy object, and
   // an idle-beyond-window token may exist in a cookie that was never rewritten (no client refetch
   // ran). Both must be treated as logged out server-side, not just by the client-side signOut.
   const isAuth = !!token
-    && !(token as any).error
-    && !isInactivityExpired(windowRole(token as any), (token as any).lastActive)
+    && !token.error
+    && !isInactivityExpired(windowRole(token), token.lastActive)
 
   const pathname = req.nextUrl.pathname
   const isAuthPage = pathname.startsWith('/login')
@@ -19,7 +20,8 @@ export async function middleware(req: NextRequest) {
   // #206: the Komga-compatible facade lives at /komga/api/v1 (Paperback's built-in source appends
   // /api/v1 to a Server URL of <origin>/komga). It is an API surface, not a page — without this a
   // Basic-only client was redirected to /login and parsed the HTML as JSON.
-  const isApiRoute = pathname.startsWith('/api') || pathname.startsWith('/komga/api')
+  // #262: so is the Komga-shaped OPDS catalog at /komga/opds/v1.2, read by Panels with Basic auth.
+  const isApiRoute = pathname.startsWith('/api') || pathname.startsWith('/komga/api') || pathname.startsWith('/komga/opds')
 
   // --- 1. API ROUTE PROTECTION (Returns 401 JSON) ---
   if (isApiRoute) {
@@ -39,6 +41,7 @@ export async function middleware(req: NextRequest) {
         '/api/opds',          // Serves uploaded files but checks for valid keys in the route handler
         '/api/koreader',      // KOReader devices auth via x-auth-user/x-auth-key (no NextAuth cookie); each handler self-validates
         '/komga/api',         // Komga-compatible facade for Paperback (#206): Basic auth = API key, each handler self-validates
+        '/komga/opds',        // The Komga-shaped OPDS catalog for Panels (#262): checks keys in the /api/opds handlers it reuses
         '/api/internal'       // Rust engine callbacks (notify/log) auth via X-Internal-Secret (no NextAuth cookie); each handler self-validates (issue #178)
     ];
     
@@ -84,11 +87,28 @@ export async function middleware(req: NextRequest) {
   const requestHeaders = new Headers(req.headers);
   requestHeaders.set('x-pathname', pathname);
 
-  return NextResponse.next({
+  // --- 3. CONTENT-SECURITY-POLICY (pages only; src/lib/csp.ts) ---
+  // A nonce or policy the browser sent is never passed on. The render reads ours: x-nonce for the root
+  // layout's inline scripts, and the policy header itself, which Next reads to nonce its own scripts.
+  requestHeaders.delete('x-nonce');
+  requestHeaders.delete('content-security-policy');
+  requestHeaders.delete('content-security-policy-report-only');
+  const cspHeader = isApiRoute ? null : cspHeaderName(cspMode(process.env.OMNIBUS_CSP));
+  let policy: string | null = null;
+  if (cspHeader) {
+    const nonce = makeNonce();
+    policy = buildCsp(nonce, { dev: process.env.NODE_ENV === 'development' });
+    requestHeaders.set('x-nonce', nonce);
+    requestHeaders.set(cspHeader, policy);
+  }
+
+  const res = NextResponse.next({
     request: {
       headers: requestHeaders,
     }
   })
+  if (cspHeader && policy) res.headers.set(cspHeader, policy);
+  return res
 }
 
 // The middleware now guards everything except static assets

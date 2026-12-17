@@ -4,8 +4,6 @@ import { prisma } from '@/lib/db';
 import path from 'path';
 import { getToken } from 'next-auth/jwt';
 import { Logger } from '@/lib/logger';
-import axios from 'axios';
-import fs from 'fs';
 import { SystemNotifier } from '@/lib/notifications';
 import { evaluateTrophies } from '@/lib/trophy-evaluator'; 
 import { detectManga } from '@/lib/manga-detector'; 
@@ -20,10 +18,10 @@ import { getMetronCover } from '@/lib/metadata/providers/metron-cover';
 import { lazyMetronAuth } from '@/lib/metron/client';
 import { normalizeFractionNumbers, extractIssueNumber, isSameIssue } from '@/lib/utils/issue-parser';
 import { ownedCoverageBySeries } from '@/lib/coverage-ownership';
-import { omnibusQueue } from '@/lib/queue';
 import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import { followSeries, followSeriesByCatalogId } from '@/lib/follows';
 import { seriesFolderSegments } from '@/lib/utils/naming';
+import type { RequestRow } from '@/types/api/request';
 
 const OPEN_REQUEST_STATUSES = ['PENDING', 'PENDING_APPROVAL', 'DOWNLOADING', 'MANUAL_DDL', 'STALLED', 'NOT_FOUND', 'AWAITING_RELEASE', 'UNRELEASED'];
 
@@ -48,7 +46,7 @@ export async function GET(request: NextRequest) {
 
     const metronAuth = lazyMetronAuth();
 
-    const formattedRequests = await Promise.all(requests.map(async req => {
+    const formattedRequests = await Promise.all(requests.map(async (req): Promise<RequestRow> => {
       const series = seriesList.find(s => 
         s.metadataId === req.volumeId && 
         s.metadataSource === (req.metadataSource || 'COMICVINE')
@@ -92,16 +90,16 @@ export async function GET(request: NextRequest) {
         status: req.status,
         progress: req.progress, 
         downloadLink: req.downloadLink,
-        indexer: (req as any).indexer,
+        indexer: req.indexer,
         imageUrl: finalImageUrl && finalImageUrl.startsWith('http') ? `/api/library/cover?path=${encodeURIComponent(finalImageUrl)}` : finalImageUrl,
         retryCount: req.retryCount || 0 
       };
     }));
 
     return NextResponse.json(formattedRequests);
-  } catch (error: any) {
-    Logger.log(`[User Requests API] Fetch Error: ${error.message}`, 'error');
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    Logger.log(`[User Requests API] Fetch Error: ${getErrorMessage(error)}`, 'error');
+    return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
   }
 }
 
@@ -267,11 +265,16 @@ export async function POST(request: NextRequest) {
       }
       const folderPath = path.join(basePath, ...folderParts).replace(/\\/g, '/');
 
+      // The "Monitor Series?" answer. Only an explicit no (monitored: false - "No, Just Request Current
+      // Issues") leaves the series unmonitored; callers that don't answer (monitor-only ones included)
+      // monitor it as they always have. A no never switches off a series that is already monitored.
+      const monitorSeries = monitored !== false;
+
       const series = await prisma.series.upsert({
           where: { metadataSource_metadataId: { metadataSource: metadataSource, metadataId: resolvedCvId.toString() } },
-          update: { 
-              monitored: true, 
-              coverUrl: image, 
+          update: {
+              ...(monitorSeries ? { monitored: true } : {}),
+              coverUrl: image,
               name, 
               cvId: metadataSource === 'COMICVINE' ? parseInt(resolvedCvId.toString()) : null, 
               matchState: 'MATCHED',
@@ -285,8 +288,8 @@ export async function POST(request: NextRequest) {
               name, 
               year: parseInt(year) || new Date().getFullYear(), 
               publisher: safePublisher, 
-              folderPath, 
-              monitored: true,
+              folderPath,
+              monitored: monitorSeries,
               isManga: isManga,
               libraryId: targetLib?.id,
               coverUrl: image,
@@ -294,7 +297,7 @@ export async function POST(request: NextRequest) {
           }
       });
 
-      syncSeriesMetadata(resolvedCvId.toString(), series.folderPath, metadataSource).catch(err => {});
+      syncSeriesMetadata(resolvedCvId.toString(), series.folderPath, metadataSource).catch(() => {});
 
       // Requesting is the strongest interest signal: auto-follow the series for the requester so it
       // feeds their Updates feed. Best-effort (never fails the request), idempotent, and covers the
@@ -522,9 +525,9 @@ export async function POST(request: NextRequest) {
       });
     }
 
-  } catch (error: any) {
-    Logger.log(`[Request Error] ${error.message}`, 'error');
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    Logger.log(`[Request Error] ${getErrorMessage(error)}`, 'error');
+    return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
   }
 }
 
@@ -676,9 +679,9 @@ export async function PATCH(request: NextRequest) {
     });
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    Logger.log(`[Request API] Approval Error: ${error.message}`, 'error');
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    Logger.log(`[Request API] Approval Error: ${getErrorMessage(error)}`, 'error');
+    return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
   }
 }
 
@@ -780,8 +783,8 @@ export async function DELETE(request: NextRequest) {
     }
 
     return NextResponse.json({ success: true });
-  } catch (error: any) {
-    Logger.log(`[Request API] Cancel Error: ${error.message}`, 'error');
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    Logger.log(`[Request API] Cancel Error: ${getErrorMessage(error)}`, 'error');
+    return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
   }
 }

@@ -1,5 +1,4 @@
 use crate::db::{Db, Dialect};
-use jwalk::WalkDir;
 use sqlx::Row;
 use std::collections::{HashSet, HashMap};
 use std::fs::File;
@@ -165,7 +164,7 @@ fn parse_comic_info(path: &Path) -> Option<ScanComicInfo> {
 
     for i in 0..archive.len() {
         if let Ok(mut entry) = archive.by_index(i) {
-            if entry.name().eq_ignore_ascii_case("comicinfo.xml") {
+            if entry.name().is_ok_and(|n| n.eq_ignore_ascii_case("comicinfo.xml")) {
                 let mut xml = String::new();
                 if entry.read_to_string(&mut xml).is_ok() {
                     // Sanitize bare ampersands without breaking real entities (parity with metadata-extractor.ts:34).
@@ -529,6 +528,35 @@ pub(crate) fn annual_flag_for_signals(format: Option<&str>, number: Option<&str>
     issue_descriptor_from_filename(file_name, None).1
 }
 
+/// #271: the annual flag rests on the file's `<Format>` ALONE — no "Annual…" `<Number>`, no filename
+/// token. That is the one signal a mislabelled row feeds back to itself: the writer stamps an annual
+/// row's file `<Format>Annual</Format>`, and a rescan of the renamed file reads it back as an annual.
+/// Parity: annualByFormatOnly in src/lib/utils/issue-parser.ts.
+pub(crate) fn annual_by_format_only(format: Option<&str>, number: Option<&str>, file_name: &str) -> bool {
+    format.is_some_and(|f| find_annual_token(f).is_some())
+        && number.is_none_or(|n| find_annual_token(n).is_none())
+        && !issue_descriptor_from_filename(file_name, None).1
+}
+
+/// #271: whether one of the run's own rows holds this provider issue id for the same number. A real
+/// annual carries its ANNUAL volume's issue ids, so a file with a run issue's id and number IS that
+/// run issue, whatever its `<Format>` says. Rows are (metadataSource, metadataId, number, main_run),
+/// main_run = neither an annual nor on a lane. Parity: mainRunHoldsIssueId.
+pub(crate) fn main_run_holds_issue_id(embedded: Option<(&str, &str)>, number: &str, rows: &[(String, String, String, bool)]) -> bool {
+    let Some((source, id)) = embedded.filter(|(_, id)| !id.is_empty()) else { return false };
+    rows.iter().any(|(src, mid, num, main_run)| *main_run && src == source && mid == id && crate::metadata::is_same_issue(num, number))
+}
+
+/// #271 repair: whether read `a` (page, finished) is further along than read `b` — a finished read
+/// beats any page, else the later page wins. A tie keeps `b`, the run row's own.
+fn further_progress(a: (i64, bool), b: (i64, bool)) -> bool {
+    match (a.1, b.1) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => a.0 > b.0,
+    }
+}
+
 /// Per-issue narrative/credit columns from a file's own ComicInfo (discussion #177). Comma-separated
 /// list tags become JSON array strings; absent/empty fields stay None — never a literal '[]' — so
 /// the provider syncs' fill/never-clobber policies treat them as blanks to fill.
@@ -582,15 +610,19 @@ fn scanned_issue_match_state(fm: &IssueFileMeta) -> &'static str {
 /// Fill-only UPDATE re-flowing series.json fields into an EXISTING Series row (scan 5F): each
 /// column takes the file's value only when the column is blank (publisher's scan-default 'Other'
 /// counts as blank); the trailing self-reference keeps a column untouched when the file has
-/// nothing either. $1..$5 = description, status, booktype, publisher, year; $6 = series id.
-fn series_json_fill_blanks_sql() -> &'static str {
-    r#"UPDATE "Series" SET
+/// nothing either. $1..$6 = description, status, booktype, its source (SERIES_JSON when there is
+/// a booktype - book_type.rs), publisher, year; $7 = series id.
+fn series_json_fill_blanks_sql() -> String {
+    format!(
+        r#"UPDATE "Series" SET
            description = COALESCE(NULLIF(description, ''), $1, description),
            status      = COALESCE(NULLIF(status, ''), $2, status),
-           "bookType"  = COALESCE(NULLIF("bookType", ''), $3, "bookType"),
-           publisher   = COALESCE(NULLIF(NULLIF(publisher, ''), 'Other'), $4, publisher),
-           year        = COALESCE(NULLIF(year, 0), $5, year)
-       WHERE id = $6"#
+           {book_type},
+           publisher   = COALESCE(NULLIF(NULLIF(publisher, ''), 'Other'), $5, publisher),
+           year        = COALESCE(NULLIF(year, 0), $6, year)
+       WHERE id = $7"#,
+        book_type = crate::book_type::set_clauses(crate::book_type::BLANK, 3, 4)
+    )
 }
 
 /// #199 read-side (5H): the series-default values a single file's ComicInfo carries, converted to
@@ -676,7 +708,9 @@ fn comicinfo_series_defaults(info: &ScanComicInfo) -> ComicInfoSeriesDefaults {
     ComicInfoSeriesDefaults {
         imprint: text(&info.imprint),
         tags_json: list(&info.tags),
-        format: text(&info.format),
+        // #271: never an annual Format as the SERIES' format — the writer would stamp it on every
+        // run file and each rescan would read the whole run back as annuals. Anything else stays raw.
+        format: text(&info.format).filter(|f| find_annual_token(f).is_none()),
         book_type: text(&info.format).as_deref().and_then(book_type_from_comicinfo_format),
         language_iso: text(&info.language_iso),
         age_rating: text(&info.age_rating),
@@ -708,8 +742,10 @@ fn comicinfo_series_defaults(info: &ScanComicInfo) -> ComicInfoSeriesDefaults {
 /// #199 read-side (5H): series with at least one file-backed issue and ANY blank ComicInfo-default
 /// column — candidates for the fill. $1 = libraryId. Most libraries match broadly (few files carry
 /// every tag), so the fill reads ONE small archive entry per candidate series, bounded-parallel.
-fn comicinfo_defaults_candidates_sql() -> &'static str {
-    r#"SELECT s.id AS sid,
+/// A Print nobody chose counts as blank for bookType (book_type.rs): a file's <Format> may replace it,
+/// which is how a library classified before sources were recorded corrects itself on the next scan.
+fn comicinfo_defaults_candidates_sql() -> String {
+    format!(r#"SELECT s.id AS sid,
               (SELECT i."filePath" FROM "Issue" i
                 WHERE i."seriesId" = s.id AND i."filePath" IS NOT NULL AND i."filePath" <> ''
                   AND i."attachedVolumeId" IS NULL AND i."isAnnual" = false
@@ -719,7 +755,7 @@ fn comicinfo_defaults_candidates_sql() -> &'static str {
              s.imprint IS NULL OR s.imprint = ''
           OR s.tags IS NULL OR s.tags = '' OR s.tags = '[]'
           OR s.format IS NULL OR s.format = ''
-          OR s."bookType" IS NULL OR s."bookType" = ''
+          OR {book_type}
           OR s."languageISO" IS NULL OR s."languageISO" = ''
           OR s."ageRating" IS NULL OR s."ageRating" = ''
           OR s."communityRating" IS NULL
@@ -735,11 +771,14 @@ fn comicinfo_defaults_candidates_sql() -> &'static str {
           OR s."storyArcNumber" IS NULL OR s."storyArcNumber" = ''
           OR s.inker IS NULL OR s.inker = '' OR s.inker = '[]'
           OR s.editor IS NULL OR s.editor = '' OR s.editor = '[]'
-          OR s.translator IS NULL OR s.translator = '' OR s.translator = '[]')"#
+          OR s.translator IS NULL OR s.translator = '' OR s.translator = '[]')"#,
+        book_type = crate::book_type::EVIDENCE_MAY_REPLACE)
 }
 
 /// Fill-only UPDATE for the 5H defaults: each column takes the file's value only when blank, the
 /// trailing self-reference keeps it untouched when the file offers nothing either (the 5F pattern).
+/// bookType is the exception: the file's <Format> is evidence, which also replaces a Print nobody
+/// chose ($19 value, $20 its source FILE - book_type.rs).
 /// blackAndWhite is interpolated as a literal (true/false/NULL, engine-derived — never user text):
 /// Postgres types the column boolean and the Any driver has no portable bool bind (see db.rs).
 fn comicinfo_defaults_fill_sql(bw_literal: &str) -> String {
@@ -763,9 +802,10 @@ fn comicinfo_defaults_fill_sql(bw_literal: &str) -> String {
            inker = COALESCE(NULLIF(NULLIF(inker, ''), '[]'), $16, inker),
            editor = COALESCE(NULLIF(NULLIF(editor, ''), '[]'), $17, editor),
            translator = COALESCE(NULLIF(NULLIF(translator, ''), '[]'), $18, translator),
-           "bookType" = COALESCE(NULLIF("bookType", ''), $19, "bookType"),
+           {book_type},
            "blackAndWhite" = COALESCE("blackAndWhite", {bw})
-       WHERE id = $20"#,
+       WHERE id = $21"#,
+        book_type = crate::book_type::set_clauses(crate::book_type::EVIDENCE_MAY_REPLACE, 19, 20),
         bw = bw_literal
     )
 }
@@ -794,6 +834,139 @@ fn attached_twin_heal_sql() -> &'static str {
                      WHERE o."seriesId" = "Issue"."seriesId"
                        AND o."attachedVolumeId" IS NOT NULL
                        AND o."filePath" = "Issue"."filePath")"#
+}
+
+/// 5L (#271, anacronismo 2026-11-06): the split pairs of a library. An unattached ANNUAL row with a
+/// file and a real provider id beside the run's own row (unattached, not annual) that holds the SAME
+/// provider id but no file: the file is that run issue's — a real annual carries its annual volume's
+/// ids, never one of the run's. The numbers are compared in Rust (is_same_issue). $1 = libraryId.
+fn main_run_split_pairs_sql() -> &'static str {
+    r#"SELECT a.id AS annual_id, m.id AS run_id, a.number AS annual_number, m.number AS run_number
+       FROM "Issue" a
+       JOIN "Issue" m ON m."seriesId" = a."seriesId" AND m."metadataSource" = a."metadataSource"
+                     AND m."metadataId" = a."metadataId" AND m.id <> a.id
+       WHERE a."isAnnual" = true AND a."attachedVolumeId" IS NULL
+         AND a."filePath" IS NOT NULL AND a."filePath" <> ''
+         AND a."metadataId" IS NOT NULL AND a."metadataId" <> '' AND a."metadataId" NOT LIKE 'unmatched%'
+         AND m."isAnnual" = false AND m."attachedVolumeId" IS NULL
+         AND (m."filePath" IS NULL OR m."filePath" = '')
+         AND a."seriesId" IN (SELECT id FROM "Series" WHERE "libraryId" = $1)
+       ORDER BY a."seriesId", a.id"#
+}
+
+/// 5L (#271): gives each split pair's file back to the run's row and drops the annual twin, one
+/// transaction per pair. The RUN row survives: it existed before the split, so it holds the reading
+/// history, reading-list entries and request ties of the issue (the twin was created new around the
+/// file). What the twin gathered since moves over where it doesn't clash. Returns the pairs repaired.
+pub(crate) async fn repair_main_run_splits(db: &Db, library_id: &str) -> usize {
+    let pairs = match sqlx::query(main_run_split_pairs_sql()).bind(library_id).fetch_all(&db.pool).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("[Scan] #271 split check failed: {:?}", e);
+            return 0;
+        }
+    };
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut repaired = 0;
+    for r in pairs {
+        let (annual_id, run_id) = (r.get::<String, _>("annual_id"), r.get::<String, _>("run_id"));
+        if !crate::metadata::is_same_issue(&r.get::<String, _>("annual_number"), &r.get::<String, _>("run_number")) {
+            continue; // same id, different number: the #194 mistag, which proves nothing about which row is right
+        }
+        if used.contains(&annual_id) || used.contains(&run_id) {
+            continue;
+        }
+        let Some(mut tx) = begin_write_tx(db, "#271 split repair").await else { continue };
+        if let Err(e) = hand_split_file_back(db, &mut tx, &annual_id, &run_id).await {
+            log::warn!("[Scan] #271: could not give the file of annual row {} back to run row {}: {:?}", annual_id, run_id, e);
+            continue; // the dropped transaction rolls back
+        }
+        match tx.commit().await {
+            Ok(_) => {
+                log::info!("[Scan] #271: run row {} took back its file from annual row {}, which carried the run issue's own id.", run_id, annual_id);
+                used.insert(annual_id);
+                used.insert(run_id);
+                repaired += 1;
+            }
+            Err(e) => log::warn!("[Scan] #271 split repair: commit failed for run row {}: {:?}", run_id, e),
+        }
+    }
+    repaired
+}
+
+/// One 5L pair inside its transaction: $1 = the annual twin, $2 = the run's row.
+async fn hand_split_file_back(db: &Db, tx: &mut sqlx::Transaction<'static, sqlx::Any>, annual: &str, run: &str) -> Result<(), sqlx::Error> {
+    let now = db.now_expr();
+    // The run's row takes the file. Its own arrival stamp stands: the run had the file first.
+    sqlx::query(&format!(
+        r#"UPDATE "Issue" SET
+               "filePath" = (SELECT a."filePath" FROM "Issue" a WHERE a.id = $1),
+               status = 'DOWNLOADED',
+               "pageCount" = CASE WHEN (SELECT a."pageCount" FROM "Issue" a WHERE a.id = $1) > 0
+                                  THEN (SELECT a."pageCount" FROM "Issue" a WHERE a.id = $1) ELSE "pageCount" END,
+               "fileAddedAt" = COALESCE("fileAddedAt", (SELECT a."fileAddedAt" FROM "Issue" a WHERE a.id = $1)),
+               "updatedAt" = {now}
+           WHERE id = $2"#
+    ))
+    .bind(annual).bind(run).execute(&mut **tx).await?;
+
+    // Reading progress: per user, the further read stays on the run's row (unique per user + issue).
+    let progress = |issue: &str| {
+        sqlx::query(r#"SELECT id, "userId", "currentPage", CAST("isCompleted" AS INTEGER) AS done FROM "ReadProgress" WHERE "issueId" = $1"#)
+            .bind(issue.to_string())
+    };
+    let run_reads: std::collections::HashMap<String, (String, i64, bool)> = progress(run).fetch_all(&mut **tx).await?
+        .iter()
+        .map(|r| (r.get::<String, _>("userId"), (r.get::<String, _>("id"), r.get::<i64, _>("currentPage"), r.get::<i64, _>("done") != 0)))
+        .collect();
+    for r in progress(annual).fetch_all(&mut **tx).await? {
+        let (id, user) = (r.get::<String, _>("id"), r.get::<String, _>("userId"));
+        let read = (r.get::<i64, _>("currentPage"), r.get::<i64, _>("done") != 0);
+        match run_reads.get(&user) {
+            None => {
+                sqlx::query(r#"UPDATE "ReadProgress" SET "issueId" = $1 WHERE id = $2"#).bind(run).bind(&id).execute(&mut **tx).await?;
+            }
+            Some((run_read_id, page, done)) => {
+                if further_progress(read, (*page, *done)) {
+                    sqlx::query(&format!(
+                        r#"UPDATE "ReadProgress" SET
+                               "currentPage" = (SELECT a."currentPage" FROM "ReadProgress" a WHERE a.id = $1),
+                               "totalPages" = (SELECT a."totalPages" FROM "ReadProgress" a WHERE a.id = $1),
+                               "isCompleted" = {done}, "updatedAt" = {now}
+                           WHERE id = $2"#,
+                        done = if read.1 { "true" } else { "false" }
+                    ))
+                    .bind(&id).bind(run_read_id).execute(&mut **tx).await?;
+                }
+                sqlx::query(r#"DELETE FROM "ReadProgress" WHERE id = $1"#).bind(&id).execute(&mut **tx).await?;
+            }
+        }
+    }
+
+    // A day's pages read add up; the rest moves where the run's row has no entry of its own.
+    sqlx::query(
+        r#"UPDATE "DailyIssueRead" SET "pagesRead" = "pagesRead" + COALESCE((SELECT a."pagesRead" FROM "DailyIssueRead" a
+               WHERE a."issueId" = $1 AND a."userId" = "DailyIssueRead"."userId" AND a.date = "DailyIssueRead".date), 0)
+           WHERE "issueId" = $2"#,
+    )
+    .bind(annual).bind(run).execute(&mut **tx).await?;
+    // Bookmarks, daily reads, the file's KOReader ids (they name the FILE) and reading-list entries
+    // move unless the run's row already has the same one; what's left on the twin goes with it.
+    for (table, same) in [
+        ("Bookmark", r#"o."userId" = "Bookmark"."userId" AND o."pageIndex" = "Bookmark"."pageIndex""#),
+        ("DailyIssueRead", r#"o."userId" = "DailyIssueRead"."userId" AND o.date = "DailyIssueRead".date"#),
+        ("KoreaderDocument", r#"o.digest = "KoreaderDocument".digest"#),
+        ("ReadingListItem", r#"o."listId" = "ReadingListItem"."listId""#),
+    ] {
+        sqlx::query(&format!(
+            r#"UPDATE "{table}" SET "issueId" = $2 WHERE "issueId" = $1
+                 AND NOT EXISTS (SELECT 1 FROM "{table}" o WHERE o."issueId" = $2 AND {same})"#
+        ))
+        .bind(annual).bind(run).execute(&mut **tx).await?;
+        sqlx::query(&format!(r#"DELETE FROM "{table}" WHERE "issueId" = $1"#)).bind(annual).execute(&mut **tx).await?;
+    }
+    sqlx::query(r#"DELETE FROM "Issue" WHERE id = $1"#).bind(annual).execute(&mut **tx).await?;
+    Ok(())
 }
 
 fn issue_file_meta(info: Option<&ScanComicInfo>) -> IssueFileMeta {
@@ -1288,6 +1461,23 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str) -> (String, bool) {
     }
     // 2. Strip bracketed/parenthesized 4-digit years (or year ranges) so they're not mistaken for issues.
     let clean = re_bracket.replace_all(&clean, "").to_string();
+    // 2b (#292): Drop bracketed cover counts before cross-reference handling. Parity: issue-parser.ts.
+    static RE_COVER_BRACKET: OnceLock<Regex> = OnceLock::new();
+    static RE_COVER_WORD: OnceLock<Regex> = OnceLock::new();
+    let re_cover_bracket = RE_COVER_BRACKET
+        .get_or_init(|| Regex::new(r"[\[(][^\[\]()]*[\])]").unwrap());
+    let re_cover_word = RE_COVER_WORD
+        .get_or_init(|| Regex::new(r"(?:^|[^a-zA-Z0-9])(?i-u:covers?)(?:[^a-zA-Z0-9]|$)").unwrap());
+    let clean = re_cover_bracket
+        .replace_all(&clean, |caps: &regex::Captures| {
+            let block = &clean[caps.get(0).unwrap().range()];
+            if block.bytes().any(|b| b.is_ascii_digit()) && re_cover_word.is_match(block) {
+                ""
+            } else {
+                block
+            }
+        })
+        .to_string();
     // 3. Smartly strip cross-references, keeping blocks that carry an explicit issue/vol marker.
     let clean = re_crossref
         .replace_all(&clean, |caps: &regex::Captures| {
@@ -1331,6 +1521,20 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str) -> (String, bool) {
         return (strip_leading_zeros(&caps[1]), is_annual);
     }
 
+    // #292: Strip only the bare count and word after checking explicit issue and annual numbers.
+    static RE_COVER_BARE: OnceLock<Regex> = OnceLock::new();
+    let re_cover_bare = RE_COVER_BARE.get_or_init(|| {
+        Regex::new(r"(^|[^a-zA-Z0-9.])[0-9]+[ \t]+(?i-u:(?:variant[ \t]+)?covers?)").unwrap()
+    });
+    let clean = re_cover_bare.replace_all(&clean, |caps: &regex::Captures| {
+        let matched = caps.get(0).unwrap();
+        if clean.as_bytes().get(matched.end()).is_some_and(u8::is_ascii_alphanumeric) {
+            &clean[matched.range()]
+        } else {
+            &clean[caps.get(1).unwrap().range()]
+        }
+    });
+
     // 6. Temporarily hide Volume tokens (recording the first volume number as a tertiary fallback).
     // Emulates Node's `(?<=^|[^a-zA-Z])(?:vol...|v...)\s*0*(\d{1,3}...)(?!\d)`.
     let mut volume_num: Option<String> = None;
@@ -1355,6 +1559,23 @@ fn issue_descriptor_from_filename_unhinted(file_name: &str) -> (String, bool) {
         last_end = m0.end();
     }
     no_vol.push_str(&clean[last_end..]);
+
+    // 6b (#292): a bare "NN of MM" is issue NN, ranked after an explicit "#"/"Issue" (and after the
+    //     volume tokens are hidden, so "Vol 2 of 3" keeps its old reading). Parity: issue-parser.ts.
+    static RE_OF: OnceLock<Regex> = OnceLock::new();
+    let re_of = RE_OF.get_or_init(|| {
+        Regex::new(r"(?:^|[^a-zA-Z0-9.])([0-9]+(?:\.[0-9]+)?)[ \t]+(?i-u:of)[ \t]+[0-9]+").unwrap()
+    });
+    for caps in re_of.captures_iter(&no_vol) {
+        let end = caps.get(0).unwrap().end();
+        if no_vol.as_bytes().get(end).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'.') {
+            continue;
+        }
+        if caps[1].parse::<f64>().is_ok_and(|value| (1900.0..=2099.0).contains(&value)) {
+            continue;
+        }
+        return (strip_leading_zeros(&caps[1]), is_annual);
+    }
 
     // 7. SECONDARY PRIORITY: bare numbers — scan in REVERSE and skip 4-digit years. Negative signs
     // are intentionally NOT captured here so "Title - 001" parses as positive.
@@ -1675,6 +1896,21 @@ async fn begin_write_tx(db: &Db, phase: &str) -> Option<sqlx::Transaction<'stati
 // Main scan
 // ============================================================================
 
+/// Every comic archive under `scan_root` whose extension is one of `valid_extensions` (lowercase),
+/// hidden entries skipped. The disk step of a scan: new files are the ones no Issue row has yet.
+fn comic_files_on_disk(scan_root: &str, valid_extensions: &[&str]) -> Vec<std::path::PathBuf> {
+    crate::walk::parallel(Path::new(scan_root))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| valid_extensions.contains(&ext.to_lowercase().as_str()))
+        })
+        .collect()
+}
+
 pub async fn scan_library(db: Db, library_path: String, library_id: String, specific_path: Option<String>) -> anyhow::Result<()> {
     log::info!("Starting fast parallel scan of: {}", library_path);
     let start_time = std::time::Instant::now();
@@ -1918,26 +2154,19 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     let mut new_folders: HashMap<String, Vec<String>> = HashMap::new();
     let mut new_issues_existing_series: Vec<(String, String)> = Vec::new();
 
-    for dir_entry in WalkDir::new(&scan_root).skip_hidden(true).into_iter().flatten() {
-        let path = dir_entry.path();
-        if path.is_file() {
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if valid_extensions.contains(&ext.to_lowercase().as_str()) {
-                    let file_str = path.to_string_lossy().replace('\\', "/");
-                    let file_lower = file_str.to_lowercase();
+    for path in comic_files_on_disk(&scan_root, &valid_extensions) {
+        let file_str = path.to_string_lossy().replace('\\', "/");
+        let file_lower = file_str.to_lowercase();
 
-                    if !existing_files.contains(&file_lower) {
-                        if let Some(parent) = path.parent() {
-                            let parent_str = parent.to_string_lossy().replace('\\', "/");
-                            let parent_lower = parent_str.to_lowercase();
+        if !existing_files.contains(&file_lower) {
+            if let Some(parent) = path.parent() {
+                let parent_str = parent.to_string_lossy().replace('\\', "/");
+                let parent_lower = parent_str.to_lowercase();
 
-                            if let Some(series_id) = existing_series.get(&parent_lower) {
-                                new_issues_existing_series.push((series_id.clone(), file_str));
-                            } else {
-                                new_folders.entry(parent_str).or_default().push(file_str);
-                            }
-                        }
-                    }
+                if let Some(series_id) = existing_series.get(&parent_lower) {
+                    new_issues_existing_series.push((series_id.clone(), file_str));
+                } else {
+                    new_folders.entry(parent_str).or_default().push(file_str);
                 }
             }
         }
@@ -2163,14 +2392,38 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             .iter()
             .map(|(id, seed)| ((seed.source.clone(), seed.volume_id.clone()), (id.clone(), seed.kind.clone())))
             .collect();
+        // #257: a restored COLLECTED edition claims its books by NAME — a LOCAL edition's files carry
+        // no provider id, only the edition's name (attached_volumes::attachment_for_filename). Each
+        // is restored onto its lane, numbered under that name, never as a run issue of the same
+        // number: the first provider sync would pair "Vol. 1" with the run's #1 before the lane sync
+        // could re-bind it, and the books would feed the series' Format/bookType fill below.
+        let collected_refs: Vec<crate::attached_volumes::AttachmentNameRef> = attachment_seeds
+            .iter()
+            .filter(|(_, seed)| seed.kind == "COLLECTED")
+            .filter_map(|(id, seed)| seed.name.as_ref().filter(|n| !n.trim().is_empty())
+                .map(|n| crate::attached_volumes::AttachmentNameRef { id: id.clone(), name: n.clone(), kind: "COLLECTED".to_string() }))
+            .collect();
+        let local_collected: std::collections::HashSet<&String> = attachment_seeds
+            .iter()
+            .filter(|(_, seed)| seed.kind == "COLLECTED" && seed.source == "LOCAL")
+            .map(|(id, _)| id)
+            .collect();
 
         let mut issue_rows: Vec<NewIssueRow> = Vec::with_capacity(files.len());
         for (idx, file) in files.iter().enumerate() {
             let file_name = Path::new(file).file_name().unwrap_or_default().to_string_lossy().to_string();
             let file_info = infos.get(idx).and_then(|o| o.as_ref());
-            let (issue_num, is_annual) = issue_descriptor_for_file(file_info, &file_name, Some(&clean_name));
+            let lane = if collected_refs.is_empty() {
+                None
+            } else {
+                crate::attached_volumes::attachment_for_filename(&file_name, &clean_name, &collected_refs)
+            };
+            let (issue_num, is_annual) = match &lane {
+                Some(m) => (m.number.clone(), false),
+                None => issue_descriptor_for_file(file_info, &file_name, Some(&clean_name)),
+            };
             let file_derived = file_info.map(derive_meta);
-            let fm = issue_file_meta(file_info);
+            let mut fm = issue_file_meta(file_info);
             let (issue_meta_id, issue_source, issue_match_state) = match &file_derived {
                 Some(d) if d.metadata_issue_id.as_deref().is_some_and(|id| conflicted_ids.contains(id)) => {
                     log::warn!("[Scanner] Embedded issue id {} appears under multiple issue numbers in this folder — ignoring it for \"{}\" (issue #194 guard); the next sync links by number.", d.metadata_issue_id.as_deref().unwrap_or(""), file_name);
@@ -2187,11 +2440,25 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             // pageCount feeds OPDS-PSE (pse:count) — without it every scanned issue reads "0 pages".
             let page_count = count_pages_blocking(file).await;
 
-            // Only an ANNUAL file can restore an attachment link — or a SPECIAL's (#255), whose file
-            // carries the Special's own volume id (metadata_writer embeds the attached volume's) —
-            // and only to a volume series.json actually lists: a stale embedded id from a detached
-            // volume simply finds no match. A trade's file is still bound by the lane's own sync.
-            let attached_volume_id = if attachment_by_volume.is_empty() {
+            // #257: a LOCAL edition's book gets the identity its lane gives every book (lane and
+            // number) and a "Vol. N" title unless its ComicInfo has one — what the lane sync sets.
+            let local_lane = lane.as_ref().map(|m| &m.id).filter(|id| local_collected.contains(id));
+            let (issue_meta_id, issue_source, issue_match_state) = match local_lane {
+                Some(l) => (format!("local_{}_{}", l, issue_num), "LOCAL".to_string(), "MATCHED"),
+                None => (issue_meta_id, issue_source, issue_match_state),
+            };
+            if local_lane.is_some() && fm.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                fm.name = Some(format!("Vol. {}", issue_num));
+            }
+
+            // A collected edition's book (#257) restores onto its lane by NAME (above). Otherwise only
+            // an ANNUAL file can restore an attachment link — or a SPECIAL's (#255), whose file carries
+            // the Special's own volume id (metadata_writer embeds the attached volume's) — and only to
+            // a volume series.json actually lists: a stale embedded id from a detached volume simply
+            // finds no match.
+            let attached_volume_id = if let Some(m) = &lane {
+                Some(m.id.clone())
+            } else if attachment_by_volume.is_empty() {
                 None
             } else {
                 file_derived.as_ref().and_then(|d| {
@@ -2233,8 +2500,8 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
 
         let insert_res = sqlx::query(&format!(
             r#"INSERT INTO "Series"
-               (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "cvId", "metronId", "isManga", "seriesGroup", "libraryId", description, status, "bookType", "createdAt", "updatedAt")
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, {now}, {now})
+               (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "cvId", "metronId", "isManga", "seriesGroup", "libraryId", description, status, "bookType", "bookTypeSource", "createdAt", "updatedAt")
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, {now}, {now})
                ON CONFLICT DO NOTHING"#,
             now = db.now_expr()
         ))
@@ -2254,6 +2521,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         .bind(&sj_description)
         .bind(&sj_status)
         .bind(&sj_booktype)
+        .bind(crate::book_type::source_for(sj_booktype.as_deref(), "SERIES_JSON"))
         .execute(&mut *tx)
         .await;
 
@@ -2353,16 +2621,18 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // #203: tuples carry isAnnual — the annual domain is part of numbering identity, so "Annual #1"
     // neither repoints onto nor conflicts with plain "#1". Read via CAST(... AS INTEGER) per the
     // Any-driver bool rule.
-    // #255: and the row's attachment, so a Special's file dedupes within its lane and a run file never
-    // repoints a Special's row.
+    // #255 / #257: and the row's attachment, so a lane's file (a Special's, a collected edition's)
+    // dedupes within its lane, and a run file never repoints a lane's row.
     // (row id, number, isAnnual, attachedVolumeId)
     type KnownIssue = (String, String, bool, Option<String>);
     let mut series_issue_nums: std::collections::HashMap<String, Vec<KnownIssue>> = std::collections::HashMap::new();
     let mut series_meta_nums: std::collections::HashMap<String, Vec<(String, String, bool)>> = std::collections::HashMap::new();
+    // #271: (metadataSource, metadataId, number, main_run) per series, for the main-run guard below.
+    let mut series_provider_rows: std::collections::HashMap<String, Vec<(String, String, String, bool)>> = std::collections::HashMap::new();
     if !involved_series.is_empty() {
         // Portable IN (...) list — see the ghost-purge note above on `= ANY($1)`.
         let ph = Db::in_placeholders(1, involved_series.len());
-        let sql = format!(r#"SELECT "seriesId", id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "metadataId", "attachedVolumeId" FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
+        let sql = format!(r#"SELECT "seriesId", id, number, CAST("isAnnual" AS INTEGER) AS is_annual, "metadataId", "metadataSource", "attachedVolumeId" FROM "Issue" WHERE "seriesId" IN ({})"#, ph);
         let mut q = sqlx::query(&sql);
         for sid in &involved_series {
             q = q.bind(sid);
@@ -2371,11 +2641,15 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         for r in rows {
             let sid = r.get::<String, _>("seriesId");
             let row_annual = r.try_get::<i64, _>("is_annual").map(|v| v != 0).unwrap_or(false);
+            let row_lane = r.try_get::<Option<String>, _>("attachedVolumeId").unwrap_or(None);
+            let main_run = !row_annual && row_lane.is_none();
             series_issue_nums.entry(sid.clone()).or_default()
-                .push((r.get::<String, _>("id"), r.get::<String, _>("number"), row_annual, r.try_get::<Option<String>, _>("attachedVolumeId").unwrap_or(None)));
+                .push((r.get::<String, _>("id"), r.get::<String, _>("number"), row_annual, row_lane));
             // (metadataId, number, isAnnual) per series for the embedded-id conflict check below (#194 (c2)).
             if let Ok(Some(mid)) = r.try_get::<Option<String>, _>("metadataId") {
                 if !mid.is_empty() && !mid.starts_with("unmatched") {
+                    let source = r.try_get::<Option<String>, _>("metadataSource").unwrap_or(None).unwrap_or_default();
+                    series_provider_rows.entry(sid.clone()).or_default().push((source, mid.clone(), r.get::<String, _>("number"), main_run));
                     series_meta_nums.entry(sid).or_default().push((mid, r.get::<String, _>("number"), row_annual));
                 }
             }
@@ -2389,10 +2663,12 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // #203 Phase 1: attachments already on these series, keyed by (series, source, provider volume
     // id). A new annual FILE landing in an attached series binds itself here — same zero-API rule as
     // the fresh-folder restore: the file's own ComicInfo names its volume.
-    // #255: each attachment's kind rides along, and each series' SPECIAL lanes are kept by name too
-    // (with the series name) for the lane name rule — a Special's file carries no Annual token, so
-    // its name, or its embedded volume id, is what tells it apart from the run's same number.
-    let mut special_refs: std::collections::HashMap<String, Vec<crate::attached_volumes::AttachmentNameRef>> = std::collections::HashMap::new();
+    // #255 / #257: each attachment's kind rides along, and each series' SPECIAL and COLLECTED lanes
+    // are kept by name too (with the series name) for the lane name rule — a Special's file carries
+    // no Annual token and a collected edition's "Vol. 1" no run marker, so the name (or a Special's
+    // embedded volume id) is what tells it apart from the run's same number.
+    let mut lane_refs: std::collections::HashMap<String, Vec<crate::attached_volumes::AttachmentNameRef>> = std::collections::HashMap::new();
+    let mut local_collected_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut series_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     let attachments_by_series: std::collections::HashMap<(String, String, String), (String, String)> = {
         let series_ids: Vec<String> = parsed_files.iter().map(|(sid, _, _)| sid.clone())
@@ -2407,21 +2683,18 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             for sid in &series_ids { q = q.bind(sid); }
             for r in q.fetch_all(&db.pool).await.unwrap_or_default() {
                 let (id, sid, kind) = (r.get::<String, _>("id"), r.get::<String, _>("seriesId"), r.try_get::<String, _>("kind").unwrap_or_else(|_| "ANNUAL".to_string()));
-                if kind == "SPECIAL" {
+                let source = r.try_get::<String, _>("metadataSource").unwrap_or_else(|_| "COMICVINE".to_string());
+                if kind == "SPECIAL" || kind == "COLLECTED" {
                     let name = r.try_get::<Option<String>, _>("name").unwrap_or(None).unwrap_or_default();
-                    special_refs.entry(sid.clone()).or_default().push(crate::attached_volumes::AttachmentNameRef { id: id.clone(), name, kind: kind.clone() });
+                    lane_refs.entry(sid.clone()).or_default().push(crate::attached_volumes::AttachmentNameRef { id: id.clone(), name, kind: kind.clone() });
                 }
-                map.insert(
-                    (
-                        sid,
-                        r.try_get::<String, _>("metadataSource").unwrap_or_else(|_| "COMICVINE".to_string()),
-                        r.get::<String, _>("volumeId"),
-                    ),
-                    (id, kind),
-                );
+                if kind == "COLLECTED" && source == "LOCAL" {
+                    local_collected_ids.insert(id.clone());
+                }
+                map.insert((sid, source, r.get::<String, _>("volumeId")), (id, kind));
             }
-            if !special_refs.is_empty() {
-                let names: Vec<&String> = special_refs.keys().collect();
+            if !lane_refs.is_empty() {
+                let names: Vec<&String> = lane_refs.keys().collect();
                 let sql = format!(r#"SELECT id, name FROM "Series" WHERE id IN ({})"#, Db::in_placeholders(1, names.len()));
                 let mut q = sqlx::query(&sql);
                 for sid in names { q = q.bind(sid); }
@@ -2440,45 +2713,64 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         // series); the file's own embedded ComicInfo series tag is the next-best title hint.
         let series_hint = info.as_ref().and_then(|i| i.series.as_deref().map(|s| s.to_string()));
         let (issue_num, is_annual) = issue_descriptor_for_file(info.as_ref(), &file_name, series_hint.as_deref());
+        // #271: a file whose only Annual sign is its <Format> (what an annual row's embed stamps)
+        // while its ComicInfo carries a run issue's own id for the same number IS that run issue —
+        // a renamed run file must refill its row, not come back as an annual twin beside it.
+        let is_annual = is_annual && !(
+            annual_by_format_only(info.as_ref().and_then(|i| i.format.as_deref()), info.as_ref().and_then(|i| i.number.as_deref()), &file_name)
+                && main_run_holds_issue_id(
+                    info.as_ref().map(derive_meta).as_ref()
+                        .and_then(|d| d.metadata_issue_id.as_deref().map(|id| (d.metadata_source.as_str(), id))),
+                    &issue_num,
+                    series_provider_rows.get(&series_id).map(Vec::as_slice).unwrap_or(&[]),
+                )
+        );
         let embedded_volume = info.as_ref().map(derive_meta).and_then(|d| match (d.metron_id, d.cv_id) {
             (Some(m), _) => Some(("METRON".to_string(), m.to_string())),
             (None, Some(c)) => Some(("COMICVINE".to_string(), c.to_string())),
             _ => None,
         });
 
-        // #255: a Special's file — by the volume id its ComicInfo carries, else by its NAME (the lane
-        // name rule): "Absolute Batman Ark-M #001 (2026)" is that Special's #1, never the run's #1.
-        // Its number is the file's own when the ComicInfo gives one, else the name rule's. Only the
-        // embedded id BINDS a new row (as for annuals: the file's own ids come with it); a file known
-        // by its name alone fills the lane's own row for its number, else lands unbound for the
-        // lane's name claim — a bound row with no provider id would sit beside the skeleton the
-        // lane's sync then creates for it.
-        let special_lane: Option<(String, String, bool)> = if is_annual {
-            None
-        } else {
-            embedded_volume.as_ref()
-                .and_then(|(source, vol)| attachments_by_series.get(&(series_id.clone(), source.clone(), vol.clone())))
-                .filter(|(_, kind)| kind == "SPECIAL")
-                .map(|(id, _)| (id.clone(), issue_num.clone(), true))
-                .or_else(|| {
-                    let refs = special_refs.get(&series_id)?;
-                    let m = crate::attached_volumes::attachment_for_filename(&file_name, series_names.get(&series_id)?, refs)?;
-                    let has_number = info.as_ref().and_then(|i| i.number.as_deref()).is_some_and(|n| !n.trim().is_empty());
-                    Some((m.id, if has_number { issue_num.clone() } else { m.number }, false))
-                })
-        };
-        let is_special_row = |att: &Option<String>| att.as_ref().is_some_and(|a| special_refs.get(&series_id).is_some_and(|refs| refs.iter().any(|r| &r.id == a)));
+        // #255 / #257: one lane rule for every lane kind. A file is a lane's book by the volume id its
+        // ComicInfo carries (a Special's), else by its NAME (the lane name rule): "Absolute Batman
+        // Ark-M #001 (2026)" is that Special's #1 and "Power Rangers Prime TPB Vol. 001" that
+        // collected edition's Vol. 1 — never the run's #1. A Special's number is the file's own when
+        // the ComicInfo gives one, else the name rule's; an edition's is the name rule's. The embedded
+        // id BINDS a Special's new row (as for annuals: the file's own ids come with it); a Special's
+        // file known by its name alone fills the lane's own row for its number, else lands unbound for
+        // the lane's name claim — a bound row with no provider id would sit beside the skeleton the
+        // lane's sync then creates for it. An edition's book joins its lane at once: the edition's
+        // books are its files. An Annual token never hides an edition's name ("X-Men Annuals Vol. 1"),
+        // but an annual file is never a Special's.
+        // (lane id, number, binds the new row)
+        let lane: Option<(String, String, bool)> = embedded_volume.as_ref()
+            .filter(|_| !is_annual)
+            .and_then(|(source, vol)| attachments_by_series.get(&(series_id.clone(), source.clone(), vol.clone())))
+            .filter(|(_, kind)| kind == "SPECIAL")
+            .map(|(id, _)| (id.clone(), issue_num.clone(), true))
+            .or_else(|| {
+                let refs: Vec<crate::attached_volumes::AttachmentNameRef> = lane_refs.get(&series_id)?
+                    .iter().filter(|r| !is_annual || r.kind == "COLLECTED").cloned().collect();
+                let m = crate::attached_volumes::attachment_for_filename(&file_name, series_names.get(&series_id)?, &refs)?;
+                if m.kind == "COLLECTED" {
+                    return Some((m.id, m.number, true));
+                }
+                let has_number = info.as_ref().and_then(|i| i.number.as_deref()).is_some_and(|n| !n.trim().is_empty());
+                Some((m.id, if has_number { issue_num.clone() } else { m.number }, false))
+            });
+        let is_annual = is_annual && lane.is_none();
+        let is_lane_row = |att: &Option<String>| att.as_ref().is_some_and(|a| lane_refs.get(&series_id).is_some_and(|refs| refs.iter().any(|r| &r.id == a)));
 
         // Dedupe against the series' existing issues by number AND annual domain (#203) — a renamed
         // "Batman Annual 001" repoints its annual row, never the plain #1. On a match the file was
         // renamed/moved — repoint the existing row's filePath rather than inserting a second row.
-        // A Special's file dedupes within its own lane; any other file never repoints a Special's row.
-        let dup_id: Option<String> = series_issue_nums.get(&series_id).and_then(|v| match &special_lane {
+        // A lane's file dedupes within its own lane; any other file never repoints a lane's row.
+        let dup_id: Option<String> = series_issue_nums.get(&series_id).and_then(|v| match &lane {
             Some((lane, lane_num, _)) => v.iter()
                 .find(|(_, n, _, att)| att.as_deref() == Some(lane.as_str()) && crate::metadata::is_same_issue(n, lane_num))
                 .map(|(id, _, _, _)| id.clone()),
             None => v.iter()
-                .find(|(_, n, ann, att)| *ann == is_annual && crate::metadata::is_same_issue(n, &issue_num) && !is_special_row(att))
+                .find(|(_, n, ann, att)| *ann == is_annual && crate::metadata::is_same_issue(n, &issue_num) && !is_lane_row(att))
                 .map(|(id, _, _, _)| id.clone()),
         });
         if let Some(eid) = dup_id {
@@ -2489,7 +2781,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         }
 
         // Narrative metadata from the file's own ComicInfo (discussion #177) — same as 5A.
-        let fm = issue_file_meta(info.as_ref());
+        let mut fm = issue_file_meta(info.as_ref());
         let derived = info.as_ref().map(derive_meta);
         let (issue_meta_id, issue_source, issue_match_state) = match &derived {
             Some(d) => match &d.metadata_issue_id {
@@ -2512,7 +2804,8 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         let issue_id = Uuid::new_v4().to_string();
         let page_count = count_pages_blocking(&file).await;
         // An annual file whose embedded volume id names one of this series' attachments joins that
-        // lane immediately (see the map above); everything else stays an unattached annual row.
+        // lane immediately (see the map above); a lane's file joins its lane when the rule above
+        // binds it; everything else stays unattached.
         let attached_volume_id = if is_annual {
             derived.as_ref().and_then(|d| {
                 let (source, vol) = if let Some(m) = d.metron_id {
@@ -2523,9 +2816,20 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 attachments_by_series.get(&(series_id.clone(), source, vol)).map(|(id, _)| id.clone())
             })
         } else {
-            special_lane.as_ref().filter(|(_, _, by_id)| *by_id).map(|(lane, _, _)| lane.clone())
+            lane.as_ref().filter(|(_, _, binds)| *binds).map(|(lane, _, _)| lane.clone())
         };
-        let issue_num = special_lane.as_ref().map(|(_, n, _)| n.clone()).unwrap_or(issue_num);
+        let issue_num = lane.as_ref().map(|(_, n, _)| n.clone()).unwrap_or(issue_num);
+
+        // #257: a LOCAL edition's book takes the identity its lane gives every book — lane and
+        // number, stable across a wipe — and a "Vol. N" title unless its ComicInfo has one.
+        let local_lane = attached_volume_id.as_ref().filter(|l| local_collected_ids.contains(*l));
+        let (issue_meta_id, issue_source, issue_match_state) = match local_lane {
+            Some(l) => (format!("local_{}_{}", l, issue_num), "LOCAL".to_string(), "MATCHED"),
+            None => (issue_meta_id, issue_source, issue_match_state),
+        };
+        if local_lane.is_some() && fm.name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            fm.name = Some(format!("Vol. {}", issue_num));
+        }
         // Track the number so another file with the same number later in this batch dedupes
         // against it instead of inserting a second row.
         series_issue_nums.entry(series_id.clone()).or_default().push((issue_id.clone(), issue_num.clone(), is_annual, attached_volume_id.clone()));
@@ -2824,10 +3128,11 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                 // Per-column blank guards live in the UPDATE itself (same reasoning as 5E), so a
                 // concurrent provider sync writing a real value between our SELECT and now can't be
                 // clobbered.
-                match sqlx::query(series_json_fill_blanks_sql())
+                match sqlx::query(&series_json_fill_blanks_sql())
                 .bind(&sj.description)
                 .bind(&sj.status)
                 .bind(&sj.booktype)
+                .bind(crate::book_type::source_for(sj.booktype.as_deref(), "SERIES_JSON"))
                 .bind(&sj.publisher)
                 .bind(sj.year)
                 .bind(sid)
@@ -2958,6 +3263,17 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     }
 
     // ---------------------------------------------------------
+    // 5L. GIVE SPLIT FILES BACK TO THE RUN (#271, anacronismo 2026-11-06)
+    // ---------------------------------------------------------
+    // A run file that came back from a rename as an unattached ANNUAL row — carrying the run issue's
+    // own provider id — left the run's row WANTED beside it. Each such pair is merged back onto the
+    // run's row (see repair_main_run_splits); the 5B guard keeps new ones from forming.
+    let repaired = repair_main_run_splits(&db, &library_id).await;
+    if repaired > 0 {
+        log::info!("[Scan] Gave {} file(s) back to the run's own issues from annual twins that carried the run's ids (#271).", repaired);
+    }
+
+    // ---------------------------------------------------------
     // 5G. RE-STAMP CREDIT-COMPLETE ISSUES (discussion #182 — local-first ingest)
     // ---------------------------------------------------------
     // Libraries scanned by pre-beta.090 builds carry issues whose ComicInfo credits already sit in
@@ -2985,7 +3301,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
     // fields are series-wide by definition, so ONE file speaks for the series: read one file-backed
     // issue's ComicInfo per candidate series (bounded-parallel, one small archive entry each) and
     // fill BLANK columns only — a provider, manual, or earlier value always wins.
-    let ci_candidates = sqlx::query(comicinfo_defaults_candidates_sql())
+    let ci_candidates = sqlx::query(&comicinfo_defaults_candidates_sql())
         .bind(&library_id)
         .fetch_all(&db.pool)
         .await
@@ -3042,6 +3358,7 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
                     .bind(&d.editor_json)
                     .bind(&d.translator_json)
                     .bind(d.book_type)
+                    .bind(crate::book_type::source_for(d.book_type, "FILE"))
                     .bind(sid)
                     .execute(&mut *tx)
                     .await
@@ -3109,6 +3426,18 @@ async fn delete_issue(db: &Db, issue_id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // #282: while rayon's shared pool was busy, the disk walk came back empty and a scan found no new
+    // files ("Disk scan found 0 new folder(s)...").
+    #[test]
+    fn the_disk_step_finds_every_archive_while_the_pool_is_busy() {
+        use crate::walk::test_support::{busy_pool, file_names, walk_tree};
+        let root = walk_tree();
+        let path = root.to_string_lossy().to_string();
+        let found = busy_pool(|| comic_files_on_disk(&path, &["cbz", "cbr", "zip"]));
+        assert_eq!(file_names(found), ["a.cbz", "b.cbr", "c.zip"], "notes.txt and the hidden folder left out");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     // ==== #203 Phase 1: attached volumes — the zero-API restore reads its own namespaced block. ====
 
@@ -3193,10 +3522,10 @@ mod tests {
         let f = File::create(path).expect("create fixture cbz");
         let mut zw = zip::ZipWriter::new(f);
         if let Some(xml) = comic_info {
-            zw.start_file("ComicInfo.xml", zip::write::FileOptions::default()).unwrap();
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(xml.as_bytes()).unwrap();
         }
-        zw.start_file("01.jpg", zip::write::FileOptions::default()).unwrap();
+        zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
         zw.write_all(page).unwrap();
         zw.finish().unwrap();
     }
@@ -3432,16 +3761,16 @@ mod tests {
         let pool = sqlx::any::AnyPoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:").await.unwrap();
-        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, description TEXT, status TEXT, "bookType" TEXT, publisher TEXT, year INTEGER)"#)
+        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, description TEXT, status TEXT, "bookType" TEXT, publisher TEXT, year INTEGER, "bookTypeSource" TEXT)"#)
             .execute(&pool).await.unwrap();
         // s1: everything blank (publisher at the scan default 'Other', year 0) → all fill.
         // s2: everything already set → NOTHING moves, even though the file offers values.
-        sqlx::query(r#"INSERT INTO "Series" VALUES ('s1', NULL, '', NULL, 'Other', 0), ('s2', 'kept', 'Ongoing', 'TPB', 'Marvel', 1999)"#)
+        sqlx::query(r#"INSERT INTO "Series" VALUES ('s1', NULL, '', NULL, 'Other', 0, NULL), ('s2', 'kept', 'Ongoing', 'TPB', 'Marvel', 1999, NULL)"#)
             .execute(&pool).await.unwrap();
 
         for sid in ["s1", "s2"] {
-            sqlx::query(series_json_fill_blanks_sql())
-                .bind(Some("The Dark Knight.")).bind(Some("Ended")).bind(Some("Print"))
+            sqlx::query(&series_json_fill_blanks_sql())
+                .bind(Some("The Dark Knight.")).bind(Some("Ended")).bind(Some("Print")).bind(Some("SERIES_JSON"))
                 .bind(Some("DC Comics")).bind(Some(2011))
                 .bind(sid)
                 .execute(&pool).await.unwrap();
@@ -3451,21 +3780,24 @@ mod tests {
         assert_eq!(s1.get::<String, _>("description"), "The Dark Knight.");
         assert_eq!(s1.get::<String, _>("status"), "Ended");
         assert_eq!(s1.get::<String, _>("bookType"), "Print");
+        // Recorded as a series.json read-back, so a file's <Format> or Metron may still replace it.
+        assert_eq!(s1.get::<String, _>("bookTypeSource"), "SERIES_JSON");
         assert_eq!(s1.get::<String, _>("publisher"), "DC Comics");
         assert_eq!(s1.get::<i64, _>("year"), 2011);
         let s2 = &rows[1];
         assert_eq!(s2.get::<String, _>("description"), "kept");
         assert_eq!(s2.get::<String, _>("status"), "Ongoing");
         assert_eq!(s2.get::<String, _>("bookType"), "TPB");
+        assert_eq!(s2.get::<Option<String>, _>("bookTypeSource"), None);
         assert_eq!(s2.get::<String, _>("publisher"), "Marvel");
         assert_eq!(s2.get::<i64, _>("year"), 1999);
 
         // A series.json missing every field (all-None binds) leaves a blank row blank — the
         // trailing self-reference in each COALESCE keeps NULL instead of erroring or fabricating.
-        sqlx::query(r#"INSERT INTO "Series" VALUES ('s3', NULL, NULL, NULL, '', NULL)"#)
+        sqlx::query(r#"INSERT INTO "Series" VALUES ('s3', NULL, NULL, NULL, '', NULL, NULL)"#)
             .execute(&pool).await.unwrap();
-        sqlx::query(series_json_fill_blanks_sql())
-            .bind(None::<String>).bind(None::<String>).bind(None::<String>)
+        sqlx::query(&series_json_fill_blanks_sql())
+            .bind(None::<String>).bind(None::<String>).bind(None::<String>).bind(None::<String>)
             .bind(None::<String>).bind(None::<i32>)
             .bind("s3")
             .execute(&pool).await.unwrap();
@@ -3474,6 +3806,20 @@ mod tests {
         assert_eq!(s3.get::<Option<String>, _>("description"), None);
         // The self-reference preserves the ORIGINAL blank ('' stays '', not NULL).
         assert_eq!(s3.get::<Option<String>, _>("publisher"), Some(String::new()));
+
+        // A series.json value only fills a blank (book_type.rs): even a Print nobody chose stays,
+        // for a file's <Format> or Metron to replace.
+        sqlx::query(r#"INSERT INTO "Series" VALUES ('s4', 'kept', 'Ongoing', 'Print', 'DC', 2011, NULL)"#)
+            .execute(&pool).await.unwrap();
+        sqlx::query(&series_json_fill_blanks_sql())
+            .bind(None::<String>).bind(None::<String>).bind(Some("TPB")).bind(Some("SERIES_JSON"))
+            .bind(None::<String>).bind(None::<i32>)
+            .bind("s4")
+            .execute(&pool).await.unwrap();
+        let s4 = sqlx::query(r#"SELECT "bookType", "bookTypeSource" FROM "Series" WHERE id = 's4'"#)
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(s4.get::<Option<String>, _>("bookType").as_deref(), Some("Print"));
+        assert_eq!(s4.get::<Option<String>, _>("bookTypeSource"), None);
     }
 
     /// Review of #233: through the REAL 5H SQL (candidates query + fill UPDATE), not just the pure
@@ -3483,7 +3829,7 @@ mod tests {
     #[tokio::test]
     async fn comicinfo_defaults_fill_classifies_book_type_from_a_real_files_format_tag() {
         use std::io::Write as _;
-        use zip::{write::FileOptions, ZipWriter};
+        use zip::{write::SimpleFileOptions, ZipWriter};
 
         let dir = std::env::temp_dir().join(format!("omnibus_5h_booktype_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3492,7 +3838,7 @@ mod tests {
         {
             let f = std::fs::File::create(&cbz).unwrap();
             let mut zw = ZipWriter::new(f);
-            let opts: FileOptions = FileOptions::default();
+            let opts: SimpleFileOptions = SimpleFileOptions::default();
             zw.start_file("ComicInfo.xml", opts).unwrap();
             zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Series>Winter Soldier</Series><Format>One-Shot</Format></ComicInfo>"#).unwrap();
             zw.finish().unwrap();
@@ -3506,7 +3852,8 @@ mod tests {
                format TEXT, "bookType" TEXT, "languageISO" TEXT, "ageRating" TEXT, "communityRating" REAL,
                "blackAndWhite" INTEGER, gtin TEXT, notes TEXT, "scanInformation" TEXT, review TEXT,
                "mainCharacterOrTeam" TEXT, "alternateSeries" TEXT, "alternateNumber" TEXT,
-               "alternateCount" INTEGER, "storyArcNumber" TEXT, inker TEXT, editor TEXT, translator TEXT)"#,
+               "alternateCount" INTEGER, "storyArcNumber" TEXT, inker TEXT, editor TEXT, translator TEXT,
+               "bookTypeSource" TEXT)"#,
         ).execute(&pool).await.unwrap();
         sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "filePath" TEXT, number TEXT,
                "attachedVolumeId" TEXT, "isAnnual" INTEGER NOT NULL DEFAULT 0)"#)
@@ -3524,7 +3871,7 @@ mod tests {
             .execute(&pool).await.unwrap();
 
         // The real candidate query: a blank bookType (among other blanks) makes this series a hit.
-        let candidates = sqlx::query(comicinfo_defaults_candidates_sql()).bind("lib1").fetch_all(&pool).await.unwrap();
+        let candidates = sqlx::query(&comicinfo_defaults_candidates_sql()).bind("lib1").fetch_all(&pool).await.unwrap();
         assert_eq!(candidates.len(), 1);
         let fp: String = candidates[0].get("fp");
         assert_eq!(fp, cbz_str);
@@ -3539,14 +3886,77 @@ mod tests {
             .bind(d.community_rating).bind(&d.gtin).bind(&d.notes).bind(&d.scan_information).bind(&d.review)
             .bind(&d.main_character_or_team).bind(&d.alternate_series).bind(&d.alternate_number)
             .bind(d.alternate_count).bind(&d.story_arc_number).bind(&d.inker_json).bind(&d.editor_json)
-            .bind(&d.translator_json).bind(d.book_type).bind("s233")
+            .bind(&d.translator_json).bind(d.book_type).bind(crate::book_type::source_for(d.book_type, "FILE")).bind("s233")
             .execute(&pool).await.unwrap();
 
-        let row = sqlx::query(r#"SELECT "bookType", format FROM "Series" WHERE id = 's233'"#).fetch_one(&pool).await.unwrap();
+        let row = sqlx::query(r#"SELECT "bookType", "bookTypeSource", format FROM "Series" WHERE id = 's233'"#).fetch_one(&pool).await.unwrap();
         assert_eq!(row.get::<Option<String>, _>("bookType"), Some("OneShot".to_string()));
+        assert_eq!(row.get::<Option<String>, _>("bookTypeSource"), Some("FILE".to_string()));
         assert_eq!(row.get::<Option<String>, _>("format"), Some("One-Shot".to_string()));
 
+        // Print follow-up (book_type.rs): the same file evidence replaces a Print nobody chose, and
+        // leaves the admin's Print alone.
+        sqlx::query(r#"INSERT INTO "Series" (id, "libraryId", "bookType", "bookTypeSource") VALUES ('s_legacy', 'lib1', 'Print', NULL), ('s_admin', 'lib1', 'Print', 'ADMIN')"#)
+            .execute(&pool).await.unwrap();
+        for sid in ["s_legacy", "s_admin"] {
+            sqlx::query(&comicinfo_defaults_fill_sql(bw))
+                .bind(&d.imprint).bind(&d.tags_json).bind(&d.format).bind(&d.language_iso).bind(&d.age_rating)
+                .bind(d.community_rating).bind(&d.gtin).bind(&d.notes).bind(&d.scan_information).bind(&d.review)
+                .bind(&d.main_character_or_team).bind(&d.alternate_series).bind(&d.alternate_number)
+                .bind(d.alternate_count).bind(&d.story_arc_number).bind(&d.inker_json).bind(&d.editor_json)
+                .bind(&d.translator_json).bind(d.book_type).bind(crate::book_type::source_for(d.book_type, "FILE")).bind(sid)
+                .execute(&pool).await.unwrap();
+        }
+        let types: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            r#"SELECT id, "bookType", "bookTypeSource" FROM "Series" WHERE id IN ('s_legacy', 's_admin') ORDER BY id"#,
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(types, vec![
+            ("s_admin".to_string(), Some("Print".to_string()), Some("ADMIN".to_string())),
+            ("s_legacy".to_string(), Some("OneShot".to_string()), Some("FILE".to_string())),
+        ]);
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Print follow-up (book_type.rs): a series stuck on a Print nobody chose is a 5H candidate even
+    /// with every other default filled, so its files' <Format> reclassifies it on the next scan. The
+    /// admin's own Print is not: nothing on disk may replace it.
+    #[tokio::test]
+    async fn comicinfo_candidates_include_a_print_nobody_chose_but_not_the_admins() {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(sqlx::any::install_default_drivers);
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "libraryId" TEXT, imprint TEXT, tags TEXT,
+               format TEXT, "bookType" TEXT, "bookTypeSource" TEXT, "languageISO" TEXT, "ageRating" TEXT,
+               "communityRating" REAL, "blackAndWhite" INTEGER, gtin TEXT, notes TEXT, "scanInformation" TEXT,
+               review TEXT, "mainCharacterOrTeam" TEXT, "alternateSeries" TEXT, "alternateNumber" TEXT,
+               "alternateCount" INTEGER, "storyArcNumber" TEXT, inker TEXT, editor TEXT, translator TEXT)"#,
+        ).execute(&pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "filePath" TEXT, number TEXT,
+               "attachedVolumeId" TEXT, "isAnnual" INTEGER NOT NULL DEFAULT 0)"#)
+            .execute(&pool).await.unwrap();
+        // Every other default filled, so only bookType can make a series a candidate.
+        for (id, book_type, source) in [
+            ("s_legacy", Some("Print"), None), ("s_guess", Some("Print"), Some("GUESS")),
+            ("s_admin", Some("Print"), Some("ADMIN")), ("s_metron", Some("Print"), Some("METRON")), ("s_tpb", Some("TPB"), None),
+        ] {
+            sqlx::query(
+                r#"INSERT INTO "Series" (id, "libraryId", imprint, tags, format, "bookType", "bookTypeSource", "languageISO",
+                   "ageRating", "communityRating", "blackAndWhite", gtin, notes, "scanInformation", review,
+                   "mainCharacterOrTeam", "alternateSeries", "alternateNumber", "alternateCount", "storyArcNumber",
+                   inker, editor, translator)
+                   VALUES ($1, 'lib1', 'x', '["x"]', 'x', $2, $3, 'en', 'Teen', 4.0, 0, 'x', 'x', 'x', 'x', 'x', 'x', 'x', 1, 'x',
+                   '["x"]', '["x"]', '["x"]')"#,
+            ).bind(id).bind(book_type).bind(source).execute(&pool).await.unwrap();
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", "filePath", number) VALUES ($1, $2, $3, '1')"#)
+                .bind(format!("i_{id}")).bind(id).bind(format!("/lib/{id}.cbz")).execute(&pool).await.unwrap();
+        }
+
+        let mut ids: Vec<String> = sqlx::query(&comicinfo_defaults_candidates_sql()).bind("lib1").fetch_all(&pool).await.unwrap()
+            .iter().map(|r| r.get::<String, _>("sid")).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["s_guess", "s_legacy"]);
     }
 
     // ==== Discussion #177: trust embedded file metadata (Mylar-migrated libraries). ====
@@ -3900,6 +4310,36 @@ mod tests {
     }
 
     #[test]
+    fn issue_number_ignores_cover_counts_292() {
+        // Parity with the Node #292 extractor tests.
+        for (name, expected) in [
+            ("Series A 001 (2 Covers).cbz", "1"),
+            ("Series B 003 (4 covers).cbz", "3"),
+            ("Series C 01 of 02 covers.cbz", "1"),
+            ("Series A 001 (2016) (2 Covers) (Digital).cbz", "1"),
+            ("Batman 01 of 06.cbz", "1"),
+            ("Series C 05 of 06 covers.cbz", "5"),
+            ("Series B 003 [4 covers].cbz", "3"),
+            ("Series B 003 (2 Variant Covers).cbz", "3"),
+            ("Series B 003 (1 of 2 Covers).cbz", "3"),
+            ("Series #007 Covers (of 12).cbz", "7"),
+            ("Series Issue 007 Covers.cbz", "7"),
+            ("Series Issue #-007 Covers.cbz", "-7"),
+            ("Series Annual 007 Covers.cbz", "7"),
+            ("Series 003 2 Covers_Alt.cbz", "3"),
+            ("Series 003 2\tVariant\tCoversé.cbz", "3"),
+            ("Series 003 [1 Covers_Chapter Notes].cbz", "3"),
+            ("Series 003 [1 Covers2 Chapter Notes].cbz", "1"),
+            ("Series 02 of 3.5.cbz", "3.5"),
+            ("Series 2020 of 2021.cbz", "1"),
+            ("Series 02\tof\t03.cbz", "2"),
+            ("Series 02\u{00a0}of 03.cbz", "3"),
+        ] {
+            assert_eq!(issue_number_from_filename(name, None), expected, "{name}");
+        }
+    }
+
+    #[test]
     fn issue_number_markers() {
         assert_eq!(issue_number_from_filename("Spider-Man #15.cbz", None), "15");
         assert_eq!(issue_number_from_filename("Series #0.5.cbz", None), "0.5");
@@ -4160,7 +4600,7 @@ mod tests {
             let f = File::create(&cbz).expect("create fixture cbz");
             let mut zw = zip::ZipWriter::new(f);
             for name in ["01.jpg", "02.jpg", "03.jpg"] {
-                zw.start_file(name, zip::write::FileOptions::default()).unwrap();
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
                 zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             }
             zw.finish().unwrap();
@@ -4261,7 +4701,7 @@ mod tests {
         let f = File::open(&cbz).unwrap();
         let mut za = ZipArchive::new(f).unwrap();
         let has_comicinfo = (0..za.len()).any(|i| {
-            za.by_index(i).map(|e| e.name().eq_ignore_ascii_case("comicinfo.xml")).unwrap_or(false)
+            za.by_index(i).map(|e| e.name().is_ok_and(|n| n.eq_ignore_ascii_case("comicinfo.xml"))).unwrap_or(false)
         });
         assert!(has_comicinfo, "embed job wrote ComicInfo.xml into the fixture cbz");
     }
@@ -4285,9 +4725,9 @@ mod tests {
             use std::io::Write as _;
             let f = File::create(&annual_cbz).expect("create annual cbz");
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("ComicInfo.xml", zip::write::FileOptions::default()).unwrap();
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Title>First Annual</Title><Number>1</Number><Format>Annual</Format><Summary>The annual's own synopsis.</Summary><Writer>Scott Snyder</Writer><Year>2012</Year><Month>5</Month></ComicInfo>"#).unwrap();
-            zw.start_file("01.jpg", zip::write::FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             zw.finish().unwrap();
         }
@@ -4297,7 +4737,7 @@ mod tests {
             use std::io::Write as _;
             let f = File::create(&filled_cbz).expect("create filled cbz");
             let mut zw = zip::ZipWriter::new(f);
-            zw.start_file("ComicInfo.xml", zip::write::FileOptions::default()).unwrap();
+            zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(br#"<?xml version="1.0"?><ComicInfo><Title>WRONG</Title><Summary>WRONG</Summary><Writer>WRONG</Writer></ComicInfo>"#).unwrap();
             zw.finish().unwrap();
         }
@@ -4360,7 +4800,7 @@ mod tests {
         r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "folderPath" TEXT, name TEXT, year INTEGER, publisher TEXT,
             "metadataId" TEXT, "metadataSource" TEXT, "matchState" TEXT, "cvId" INTEGER, "metronId" INTEGER,
             "isManga" INTEGER DEFAULT 0, "seriesGroup" TEXT, "libraryId" TEXT, description TEXT, status TEXT,
-            "bookType" TEXT, genres TEXT, universe TEXT, monitored INTEGER DEFAULT 0, "coverUrl" TEXT,
+            "bookType" TEXT, "bookTypeSource" TEXT, genres TEXT, universe TEXT, monitored INTEGER DEFAULT 0, "coverUrl" TEXT,
             "remoteCoverUrl" TEXT, "hasCustomCover" INTEGER DEFAULT 0, "seriesJsonWritten" INTEGER DEFAULT 0,
             writers TEXT, artists TEXT, "coverArtists" TEXT, colorists TEXT, letterers TEXT, characters TEXT,
             teams TEXT, locations TEXT, "storyArcs" TEXT, inker TEXT, editor TEXT, translator TEXT,
@@ -4386,6 +4826,436 @@ mod tests {
     ] {
         sqlx::query(ddl).execute(&db.pool).await.expect("create schema");
     }
+    }
+
+    // #257: a series folder holding the run's issues AND a local collected edition's books. New
+    // files land in it: the run's "#001" and the edition's "Vol. 002". Each must take its OWN slot —
+    // the single never repoints the trade's "Vol. 1" row (it used to: same number, same series), and
+    // the trade's book never repoints the run's "#2"; the edition's new book joins its lane at once.
+    #[tokio::test]
+    async fn new_files_beside_a_collected_edition_never_repoint_each_others_rows() {
+        let base = std::env::temp_dir().join(format!("omnibus_lane257_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let series_dir = base.join("BOOM! Studios").join("Power Rangers Prime (2024)");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        let cbz = |name: &str| -> String {
+            use std::io::Write as _;
+            let p = series_dir.join(name);
+            let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let tpb1 = cbz("Power Rangers Prime TPB Vol. 001 (2025).cbz");
+        let run2 = cbz("Power Rangers Prime #002.cbz");
+        let run1_new = cbz("Power Rangers Prime #001.cbz");
+        let tpb2_new = cbz("Power Rangers Prime TPB Vol. 002 (2025).cbz");
+
+        let db_file = base.join("lane.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        let folder = series_dir.to_string_lossy().replace('\\', "/");
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path) VALUES ('lib', 'Comics', $1)"#)
+            .bind(base.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('prp', $1, 'Power Rangers Prime', 2024, 'BOOM! Studios', '161049', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(&folder).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name)
+                       VALUES ('att_tpb', 'prp', 'LOCAL', 'local_x', 'COLLECTED', 'Power Rangers Prime TPB')"#)
+            .execute(&db.pool).await.unwrap();
+        for (id, number, file, lane, meta) in [
+            ("book_1", "1", &tpb1, Some("att_tpb"), "local_att_tpb_1"),
+            ("issue_2", "2", &run2, None, "1083786"),
+        ] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "attachedVolumeId", "metadataId", "metadataSource", "matchState")
+                           VALUES ($1, 'prp', $2, 'DOWNLOADED', $3, $4, $5, 'COMICVINE', 'MATCHED')"#)
+                .bind(id).bind(number).bind(file).bind(lane).bind(meta).execute(&db.pool).await.unwrap();
+        }
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+
+        let rows = sqlx::query(r#"SELECT id, number, "filePath", "attachedVolumeId", "metadataId", "metadataSource", name FROM "Issue" ORDER BY "filePath""#)
+            .fetch_all(&db.pool).await.unwrap();
+        let by_file = |f: &str| rows.iter().find(|r| r.get::<Option<String>, _>("filePath").as_deref() == Some(f))
+            .unwrap_or_else(|| panic!("no row for {f}"));
+        assert_eq!(rows.len(), 4, "every file has its own row");
+        // The trade's book keeps its row; the new single gets a row of its own on the run.
+        assert_eq!(by_file(&tpb1).get::<String, _>("id"), "book_1");
+        let single = by_file(&run1_new);
+        assert_ne!(single.get::<String, _>("id"), "book_1");
+        assert_eq!(single.get::<String, _>("number"), "1");
+        assert!(single.get::<Option<String>, _>("attachedVolumeId").is_none(), "the single is the run's #1");
+        // The run's #2 keeps its file; the edition's new book is bound to its lane as Vol. 2.
+        assert_eq!(by_file(&run2).get::<String, _>("id"), "issue_2");
+        let book2 = by_file(&tpb2_new);
+        assert_eq!(book2.get::<String, _>("number"), "2");
+        assert_eq!(book2.get::<Option<String>, _>("attachedVolumeId").as_deref(), Some("att_tpb"));
+        assert_eq!(book2.get::<String, _>("metadataId"), "local_att_tpb_2");
+        assert_eq!(book2.get::<String, _>("metadataSource"), "LOCAL");
+        assert_eq!(book2.get::<Option<String>, _>("name").as_deref(), Some("Vol. 2"));
+
+        // Wipe and rebuild from the files alone: series.json lists the edition, the books restore
+        // onto it by NAME (5A) — none comes back as the run's #1 or #2.
+        assert!(crate::metadata_writer::write_series_json(&db, "prp").await, "series.json written");
+        for t in ["Issue", "Series", "AttachedVolume"] {
+            sqlx::query(&format!(r#"DELETE FROM "{t}""#)).execute(&db.pool).await.unwrap();
+        }
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("rescan");
+        let lane_id: String = sqlx::query_scalar(r#"SELECT id FROM "AttachedVolume" WHERE name = 'Power Rangers Prime TPB' AND "metadataSource" = 'LOCAL'"#)
+            .fetch_one(&db.pool).await.expect("the edition is restored from series.json");
+        let rows = sqlx::query(r#"SELECT number, "filePath", "attachedVolumeId", "metadataId", "metadataSource" FROM "Issue""#)
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(rows.len(), 4, "every file has its own row after the rebuild");
+        for (file, number, on_lane) in [(&tpb1, "1", true), (&tpb2_new, "2", true), (&run1_new, "1", false), (&run2, "2", false)] {
+            let r = rows.iter().find(|r| r.get::<Option<String>, _>("filePath").as_deref() == Some(file.as_str()))
+                .unwrap_or_else(|| panic!("no row for {file}"));
+            assert_eq!(r.get::<String, _>("number"), number, "{file}");
+            let lane = r.get::<Option<String>, _>("attachedVolumeId");
+            if on_lane {
+                assert_eq!(lane.as_deref(), Some(lane_id.as_str()), "{file} is back on its edition");
+                assert_eq!(r.get::<String, _>("metadataId"), format!("local_{}_{}", lane_id, number));
+                assert_eq!(r.get::<String, _>("metadataSource"), "LOCAL");
+            } else {
+                assert!(lane.is_none(), "{file} is back on the run");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #257: an Annual token never hides an edition's name. "X-Men Annual Collection Vol. 001"
+    // dropped into a series with an "X-Men Annual Collection" edition carries the Annual token, so it
+    // parses as an annual, yet its name says whose book it is: it joins the edition. A real annual
+    // ("X-Men Annual 001") is still an annual. ("Annuals" is no token: the s glues it to a word.)
+    #[tokio::test]
+    async fn an_editions_book_with_an_annual_token_joins_the_edition() {
+        let base = std::env::temp_dir().join(format!("omnibus_annlane257_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let series_dir = base.join("Marvel").join("X-Men (2019)");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        let cbz = |name: &str| -> String {
+            use std::io::Write as _;
+            let p = series_dir.join(name);
+            let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let run1 = cbz("X-Men #001.cbz");
+        let book1 = cbz("X-Men Annual Collection Vol. 001 (2020).cbz");
+        let annual1 = cbz("X-Men Annual 001 (2020).cbz");
+
+        let db_file = base.join("annlane.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        let folder = series_dir.to_string_lossy().replace('\\', "/");
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path) VALUES ('lib', 'Comics', $1)"#)
+            .bind(base.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('xm', $1, 'X-Men', 2019, 'Marvel', '120000', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(&folder).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name)
+                       VALUES ('att_ann', 'xm', 'LOCAL', 'local_y', 'COLLECTED', 'X-Men Annual Collection')"#)
+            .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState")
+                       VALUES ('issue_1', 'xm', '1', 'DOWNLOADED', $1, '700001', 'COMICVINE', 'MATCHED')"#)
+            .bind(&run1).execute(&db.pool).await.unwrap();
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+
+        let rows = sqlx::query(r#"SELECT id, number, "filePath", "attachedVolumeId", "metadataId", CAST("isAnnual" AS INTEGER) AS "isAnnual" FROM "Issue""#)
+            .fetch_all(&db.pool).await.unwrap();
+        let by_file = |f: &str| rows.iter().find(|r| r.get::<Option<String>, _>("filePath").as_deref() == Some(f))
+            .unwrap_or_else(|| panic!("no row for {f}"));
+        assert_eq!(rows.len(), 3, "every file has its own row");
+        let book = by_file(&book1);
+        assert_eq!(book.get::<Option<String>, _>("attachedVolumeId").as_deref(), Some("att_ann"), "the edition's book joins the edition");
+        assert_eq!(book.get::<i64, _>("isAnnual"), 0, "a book on a collected edition is not an annual");
+        assert_eq!(book.get::<String, _>("number"), "1");
+        assert_eq!(book.get::<String, _>("metadataId"), "local_att_ann_1");
+        let annual = by_file(&annual1);
+        assert!(annual.get::<Option<String>, _>("attachedVolumeId").is_none(), "a real annual is nobody's book");
+        assert_eq!(annual.get::<i64, _>("isAnnual"), 1);
+        assert_eq!(by_file(&run1).get::<String, _>("id"), "issue_1");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #271: the one Annual signal a mislabelled row feeds back to itself is <Format> — Omnibus' own
+    // writer stamps it. An "Annual…" <Number> or the filename token is the file speaking for itself.
+    #[test]
+    fn annual_by_format_only_is_the_format_signal_alone() {
+        assert!(annual_by_format_only(Some("Annual"), Some("2"), "Batman-Superman Worlds Finest #002 (2022).cbz"));
+        assert!(annual_by_format_only(Some("Annual"), None, "Worlds Finest 002.cbz"));
+        assert!(!annual_by_format_only(Some("Annual"), Some("Annual 2"), "x.cbz"), "the number says it too");
+        assert!(!annual_by_format_only(Some("Annual"), Some("2"), "Batman Annual 002 (2012).cbz"), "the name says it too");
+        assert!(!annual_by_format_only(None, Some("2"), "Worlds Finest 002.cbz"));
+        assert!(!annual_by_format_only(Some("Series"), Some("2"), "Worlds Finest 002.cbz"));
+        assert!(!annual_by_format_only(Some("Annualized"), Some("2"), "Worlds Finest 002.cbz"), "word-bounded, like every annual check");
+    }
+
+    // #271: a real annual carries its ANNUAL volume's issue ids; one of the run's ids on a file of the
+    // same number proves it is that run issue. Provider and number must both agree, and the row must
+    // be the run's own (an annual or lane row holding the id proves nothing about the run).
+    #[test]
+    fn main_run_holds_issue_id_needs_a_main_run_row_with_the_same_provider_id_and_number() {
+        let rows = vec![
+            ("COMICVINE".to_string(), "911244".to_string(), "2".to_string(), true),
+            ("COMICVINE".to_string(), "999001".to_string(), "1".to_string(), false),
+        ];
+        assert!(main_run_holds_issue_id(Some(("COMICVINE", "911244")), "2", &rows));
+        assert!(main_run_holds_issue_id(Some(("COMICVINE", "911244")), "002", &rows), "numbers compare as issues");
+        assert!(!main_run_holds_issue_id(Some(("COMICVINE", "911244")), "3", &rows), "a different number is the #194 mistag, not proof");
+        assert!(!main_run_holds_issue_id(Some(("METRON", "911244")), "2", &rows), "another provider's id");
+        assert!(!main_run_holds_issue_id(Some(("COMICVINE", "123")), "2", &rows));
+        assert!(!main_run_holds_issue_id(Some(("COMICVINE", "999001")), "1", &rows), "an annual row's id is no run issue");
+        assert!(!main_run_holds_issue_id(None, "2", &rows));
+    }
+
+    #[test]
+    fn further_progress_prefers_a_finished_read_then_the_later_page() {
+        assert!(further_progress((3, true), (10, false)), "finished beats any page");
+        assert!(!further_progress((10, false), (3, true)));
+        assert!(further_progress((12, false), (10, false)));
+        assert!(!further_progress((10, false), (10, false)), "a tie keeps the run row's own");
+        assert!(!further_progress((5, false), (10, false)));
+    }
+
+    /// The tables that point at an issue, as Prisma creates them on SQLite (#271 repair fixtures).
+    async fn issue_children_schema(db: &crate::db::Db) {
+        for ddl in [
+            r#"CREATE TABLE "ReadProgress" (id TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "issueId" TEXT NOT NULL,
+                "currentPage" INTEGER NOT NULL DEFAULT 0, "totalPages" INTEGER NOT NULL DEFAULT 0,
+                "isCompleted" BOOLEAN NOT NULL DEFAULT false, "updatedAt" DATETIME NOT NULL, UNIQUE("userId", "issueId"))"#,
+            r#"CREATE TABLE "Bookmark" (id TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "issueId" TEXT NOT NULL, "pageIndex" INTEGER NOT NULL,
+                note TEXT, "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE("userId", "issueId", "pageIndex"))"#,
+            r#"CREATE TABLE "DailyIssueRead" (id TEXT PRIMARY KEY, "userId" TEXT NOT NULL, "issueId" TEXT NOT NULL, date DATETIME NOT NULL,
+                "pagesRead" INTEGER NOT NULL DEFAULT 0, UNIQUE("userId", "issueId", date))"#,
+            r#"CREATE TABLE "KoreaderDocument" (id TEXT PRIMARY KEY, digest TEXT NOT NULL, method TEXT NOT NULL, "issueId" TEXT NOT NULL,
+                "createdAt" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(digest, "issueId"))"#,
+            r#"CREATE TABLE "ReadingListItem" (id TEXT PRIMARY KEY, "listId" TEXT NOT NULL, "issueId" TEXT, "cvIssueId" INTEGER,
+                "metadataSource" TEXT NOT NULL DEFAULT 'COMICVINE', title TEXT NOT NULL, "order" INTEGER NOT NULL)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.expect("create child table");
+        }
+    }
+
+    // #271 (anacronismo): World's Finest #2-#56 sat on unattached ANNUAL rows that carried the run's
+    // own ComicVine issue ids, while the run's rows went WANTED. The repair hands each file back to
+    // the run's row — the row that holds the reading history from before the split — moves what the
+    // annual twin gathered since, and drops the twin. Everything that isn't provably that shape is
+    // left alone.
+    #[tokio::test]
+    async fn the_repair_hands_a_split_file_back_to_the_runs_row_with_its_history() {
+        let base = std::env::temp_dir().join(format!("omnibus_split271_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("split.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, "libraryId" TEXT, name TEXT)"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataId" TEXT, "metadataSource" TEXT,
+            number TEXT, "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, status TEXT, "filePath" TEXT,
+            "pageCount" INTEGER NOT NULL DEFAULT 0, name TEXT, "fileAddedAt" DATETIME, "updatedAt" DATETIME)"#).execute(&db.pool).await.unwrap();
+        issue_children_schema(&db).await;
+        for (id, lib) in [("wf", "lib"), ("other", "lib2")] {
+            sqlx::query(r#"INSERT INTO "Series" (id, "libraryId", name) VALUES ($1, $2, 'Batman/Superman: World''s Finest')"#)
+                .bind(id).bind(lib).execute(&db.pool).await.unwrap();
+        }
+        // (id, series, metadataId, number, annual, lane, status, file, pages, name, fileAddedAt)
+        type Row<'a> = (&'a str, &'a str, &'a str, &'a str, bool, Option<&'a str>, &'a str, Option<&'a str>, i64, Option<&'a str>, Option<i64>);
+        let rows: Vec<Row> = vec![
+            // The split: the run's #2 lost its file to an annual twin with the same id.
+            ("run_2", "wf", "911244", "2", false, None, "WANTED", None, 0, Some("Strange Visitor"), Some(1_000)),
+            ("ann_2", "wf", "911244", "2", true, None, "DOWNLOADED", Some("/lib/WF/Worlds Finest #002 (2022).cbz"), 22, Some("Strange Visitor"), Some(2_000)),
+            // Both rows have a file: nothing proves which is wrong — left alone.
+            ("run_3", "wf", "911245", "3", false, None, "DOWNLOADED", Some("/lib/WF/Worlds Finest #003 (2022).cbz"), 20, None, None),
+            ("ann_3", "wf", "911245", "3", true, None, "DOWNLOADED", Some("/lib/WF/Worlds Finest Annual #003.cbz"), 20, None, None),
+            // Same id, different number: the #194 mistag, not this repair's — left alone.
+            ("run_4", "wf", "911246", "4", false, None, "WANTED", None, 0, None, None),
+            ("ann_9", "wf", "911246", "9", true, None, "DOWNLOADED", Some("/lib/WF/Worlds Finest Annual #009.cbz"), 20, None, None),
+            // An attached annual and a placeholder id never pair.
+            ("run_5", "wf", "911247", "5", false, None, "WANTED", None, 0, None, None),
+            ("lane_5", "wf", "911247", "5", true, Some("att_2024"), "DOWNLOADED", Some("/lib/WF/Worlds Finest 2024 Annual #005.cbz"), 20, None, None),
+            ("run_6", "wf", "unmatched_x", "6", false, None, "WANTED", None, 0, None, None),
+            ("ann_6", "wf", "unmatched_x", "6", true, None, "DOWNLOADED", Some("/lib/WF/Worlds Finest #006.cbz"), 20, None, None),
+            // Another library's series is another scan's.
+            ("o_run_2", "other", "911244", "2", false, None, "WANTED", None, 0, None, None),
+            ("o_ann_2", "other", "911244", "2", true, None, "DOWNLOADED", Some("/lib2/WF/Worlds Finest #002.cbz"), 20, None, None),
+        ];
+        for (id, sid, mid, num, annual, lane, status, file, pages, name, added) in &rows {
+            sqlx::query(&format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", "metadataSource", number, "isAnnual", "attachedVolumeId", status, "filePath", "pageCount", name, "fileAddedAt")
+                   VALUES ($1, $2, $3, 'COMICVINE', $4, {}, $5, $6, $7, $8, $9, $10)"#,
+                if *annual { "true" } else { "false" }
+            ))
+            .bind(id).bind(sid).bind(mid).bind(num).bind(lane).bind(status).bind(file).bind(pages).bind(name).bind(added)
+            .execute(&db.pool).await.unwrap();
+        }
+        // History: u1 read the run's #2 before the split (page 10) and the twin since (page 5) — the
+        // run's further read stays; u2 read only the twin — it moves; u3 finished the twin after
+        // reaching page 3 on the run — the finished read wins.
+        for (id, user, issue, page, done) in [
+            ("rp1", "u1", "run_2", 10, false), ("rp2", "u1", "ann_2", 5, false),
+            ("rp3", "u2", "ann_2", 7, false),
+            ("rp4", "u3", "run_2", 3, false), ("rp5", "u3", "ann_2", 22, true),
+        ] {
+            sqlx::query(&format!(
+                r#"INSERT INTO "ReadProgress" (id, "userId", "issueId", "currentPage", "totalPages", "isCompleted", "updatedAt") VALUES ($1, $2, $3, $4, 22, {}, 1000)"#,
+                if done { "true" } else { "false" }
+            )).bind(id).bind(user).bind(issue).bind(page).execute(&db.pool).await.unwrap();
+        }
+        for (id, user, issue, page) in [("b1", "u1", "ann_2", 4), ("b2", "u1", "ann_2", 6), ("b3", "u1", "run_2", 6)] {
+            sqlx::query(r#"INSERT INTO "Bookmark" (id, "userId", "issueId", "pageIndex", note) VALUES ($1, $2, $3, $4, $1)"#)
+                .bind(id).bind(user).bind(issue).bind(page).execute(&db.pool).await.unwrap();
+        }
+        for (id, user, issue, date, pages) in [("d1", "u1", "run_2", 86_400_000_i64, 3), ("d2", "u1", "ann_2", 86_400_000, 4), ("d3", "u2", "ann_2", 172_800_000, 7)] {
+            sqlx::query(r#"INSERT INTO "DailyIssueRead" (id, "userId", "issueId", date, "pagesRead") VALUES ($1, $2, $3, $4, $5)"#)
+                .bind(id).bind(user).bind(issue).bind(date).bind(pages).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"INSERT INTO "KoreaderDocument" (id, digest, method, "issueId") VALUES ('k1', 'abc123', 'binary', 'ann_2')"#)
+            .execute(&db.pool).await.unwrap();
+        for (id, list, issue) in [("li1", "L1", "ann_2"), ("li2", "L2", "ann_2"), ("li3", "L2", "run_2")] {
+            sqlx::query(r#"INSERT INTO "ReadingListItem" (id, "listId", "issueId", title, "order") VALUES ($1, $2, $3, 'WF #2', 1)"#)
+                .bind(id).bind(list).bind(issue).execute(&db.pool).await.unwrap();
+        }
+
+        assert_eq!(repair_main_run_splits(&db, "lib").await, 1, "exactly the one split pair is repaired");
+
+        let ids: Vec<String> = sqlx::query_scalar(r#"SELECT id FROM "Issue" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
+        assert!(!ids.contains(&"ann_2".to_string()), "the annual twin is gone");
+        for kept in ["run_3", "ann_3", "run_4", "ann_9", "run_5", "lane_5", "run_6", "ann_6", "o_run_2", "o_ann_2"] {
+            assert!(ids.contains(&kept.to_string()), "{kept} is left alone");
+        }
+        let run2 = sqlx::query(r#"SELECT "filePath", status, "pageCount", name, CAST("isAnnual" AS INTEGER) AS annual, CAST("fileAddedAt" AS INTEGER) AS added FROM "Issue" WHERE id = 'run_2'"#)
+            .fetch_one(&db.pool).await.unwrap();
+        assert_eq!(run2.get::<Option<String>, _>("filePath").as_deref(), Some("/lib/WF/Worlds Finest #002 (2022).cbz"));
+        assert_eq!(run2.get::<String, _>("status"), "DOWNLOADED");
+        assert_eq!(run2.get::<i64, _>("pageCount"), 22);
+        assert_eq!(run2.get::<i64, _>("annual"), 0);
+        assert_eq!(run2.get::<Option<String>, _>("name").as_deref(), Some("Strange Visitor"));
+        assert_eq!(run2.get::<Option<i64>, _>("added"), Some(1_000), "the file arrived when the run's row first had it");
+        let o_run2: Option<String> = sqlx::query_scalar(r#"SELECT "filePath" FROM "Issue" WHERE id = 'o_run_2'"#).fetch_one(&db.pool).await.unwrap();
+        assert!(o_run2.is_none(), "another library is untouched");
+
+        let progress: Vec<(String, String, i64, i64)> = sqlx::query_as(r#"SELECT "userId", "issueId", "currentPage", CAST("isCompleted" AS INTEGER) FROM "ReadProgress" ORDER BY "userId""#)
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(progress, vec![
+            ("u1".to_string(), "run_2".to_string(), 10, 0),
+            ("u2".to_string(), "run_2".to_string(), 7, 0),
+            ("u3".to_string(), "run_2".to_string(), 22, 1),
+        ]);
+        let marks: Vec<(String, String)> = sqlx::query_as(r#"SELECT id, "issueId" FROM "Bookmark" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(marks, vec![("b1".to_string(), "run_2".to_string()), ("b3".to_string(), "run_2".to_string())], "a clashing bookmark keeps the run's own");
+        let daily: Vec<(String, String, i64)> = sqlx::query_as(r#"SELECT "userId", "issueId", "pagesRead" FROM "DailyIssueRead" ORDER BY "userId""#)
+            .fetch_all(&db.pool).await.unwrap();
+        assert_eq!(daily, vec![("u1".to_string(), "run_2".to_string(), 7), ("u2".to_string(), "run_2".to_string(), 7)], "one day's pages add up");
+        let ko: Vec<String> = sqlx::query_scalar(r#"SELECT "issueId" FROM "KoreaderDocument""#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(ko, vec!["run_2".to_string()], "the file's KOReader ids follow the file");
+        let items: Vec<(String, Option<String>)> = sqlx::query_as(r#"SELECT id, "issueId" FROM "ReadingListItem" ORDER BY id"#).fetch_all(&db.pool).await.unwrap();
+        assert_eq!(items, vec![("li1".to_string(), Some("run_2".to_string())), ("li3".to_string(), Some("run_2".to_string()))], "a list holding both keeps one entry");
+
+        assert_eq!(repair_main_run_splits(&db, "lib").await, 0, "a second pass finds nothing");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #271 through a real scan: a renamed run file whose ComicInfo says <Format>Annual</Format> (the
+    // stamp an annual row's embed leaves) but carries the run's own issue id is the run's issue — it
+    // fills the run's row instead of becoming an annual. A real annual, and a Format-only annual with
+    // no run issue's id, stay annuals. And the scan repairs a split it finds (the step runs).
+    #[tokio::test]
+    async fn a_scan_gives_a_format_only_annual_with_a_run_issues_id_back_to_the_run() {
+        let base = std::env::temp_dir().join(format!("omnibus_wf271_{}", uuid::Uuid::new_v4()));
+        let series_dir = base.join("DC Comics").join("BatmanSuperman World's Finest (2022)");
+        std::fs::create_dir_all(&series_dir).unwrap();
+        let cbz = |name: &str, comic_info: Option<&str>| -> String {
+            use std::io::Write as _;
+            let p = series_dir.join(name);
+            let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+            if let Some(xml) = comic_info {
+                zw.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default()).unwrap();
+                zw.write_all(xml.as_bytes()).unwrap();
+            }
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let ci = |number: &str, issue_id: &str| format!(
+            r#"<?xml version="1.0"?><ComicInfo><Series>Batman/Superman: World's Finest</Series><Number>{number}</Number><Format>Annual</Format><Web>https://comicvine.gamespot.com/x/4000-{issue_id}/</Web></ComicInfo>"#
+        );
+        let run2 = cbz("Batman-Superman Worlds Finest #002 (2022).cbz", Some(&ci("2", "911244")));
+        let fmt_only3 = cbz("Batman-Superman Worlds Finest #003 (2022).cbz", Some(&ci("3", "555555")));
+        let annual1 = cbz("Batman-Superman Worlds Finest 2024 Annual #001 (2024).cbz", Some(&ci("1", "999001")));
+        let split5 = cbz("Batman-Superman Worlds Finest #005 (2022).cbz", None);
+        // A Special's lane row holds this id: a lane's id is no run issue's, so the Format decides.
+        let lane_id7 = cbz("Batman-Superman Worlds Finest #007 (2022).cbz", Some(&ci("7", "911249")));
+
+        let db_file = base.join("wf.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        sqlx::query(r#"DROP TABLE "ReadProgress""#).execute(&db.pool).await.unwrap();
+        issue_children_schema(&db).await;
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path) VALUES ('lib', 'Comics', $1)"#)
+            .bind(base.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId")
+                       VALUES ('wf', $1, 'Batman/Superman: World''s Finest', 2022, 'DC Comics', '141907', 'COMICVINE', 'MATCHED', 'lib')"#)
+            .bind(series_dir.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name)
+                       VALUES ('att_sp', 'wf', 'COMICVINE', '170000', 'SPECIAL', 'Superman Special')"#)
+            .execute(&db.pool).await.unwrap();
+        // The run's #2 and #3 lost their files (the old names are gone); #5 is already split.
+        for (id, number, mid, annual, file, lane) in [
+            ("run_2", "2", "911244", false, None, None),
+            ("run_3", "3", "911245", false, None, None),
+            ("run_5", "5", "911247", false, None, None),
+            ("ann_5", "5", "911247", true, Some(&split5), None),
+            ("sp_7", "7", "911249", false, None, Some("att_sp")),
+        ] {
+            sqlx::query(&format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", number, "isAnnual", status, "filePath", "metadataId", "metadataSource", "matchState", "attachedVolumeId")
+                   VALUES ($1, 'wf', $2, {}, $3, $4, $5, 'COMICVINE', 'MATCHED', $6)"#,
+                if annual { "true" } else { "false" }
+            ))
+            .bind(id).bind(number).bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" }).bind(file).bind(mid).bind(lane)
+            .execute(&db.pool).await.unwrap();
+        }
+
+        scan_library(db.clone(), base.to_string_lossy().replace('\\', "/"), "lib".to_string(), None).await.expect("scan");
+
+        let rows = sqlx::query(r#"SELECT id, number, "filePath", CAST("isAnnual" AS INTEGER) AS annual FROM "Issue""#)
+            .fetch_all(&db.pool).await.unwrap();
+        let by_file = |f: &str| rows.iter().find(|r| r.get::<Option<String>, _>("filePath").as_deref() == Some(f))
+            .unwrap_or_else(|| panic!("no row for {f}"));
+        let r2 = by_file(&run2);
+        assert_eq!(r2.get::<String, _>("id"), "run_2", "the run's #2 takes its file back");
+        assert_eq!(r2.get::<i64, _>("annual"), 0);
+        let r3 = by_file(&fmt_only3);
+        assert_eq!(r3.get::<i64, _>("annual"), 1, "no run issue's id: the Format still decides");
+        assert_ne!(r3.get::<String, _>("id"), "run_3");
+        assert_eq!(by_file(&annual1).get::<i64, _>("annual"), 1, "a real annual stays an annual");
+        let r5 = by_file(&split5);
+        assert_eq!(r5.get::<String, _>("id"), "run_5", "the scan repaired the split it found");
+        assert_eq!(r5.get::<i64, _>("annual"), 0);
+        assert!(rows.iter().all(|r| r.get::<String, _>("id") != "ann_5"), "and dropped the twin");
+        let r7 = by_file(&lane_id7);
+        assert_ne!(r7.get::<String, _>("id"), "sp_7", "a Special's row is not the run's");
+        assert_eq!(r7.get::<i64, _>("annual"), 1, "a lane row's id proves nothing: the Format decides");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #271 guard B, read side: a <Format> naming Annual never becomes the SERIES' format — every embed
+    // would then stamp the whole run "Annual" and every rescan read it back as annuals.
+    #[test]
+    fn comicinfo_series_defaults_never_take_an_annual_format() {
+        for format in ["Annual", "annual", "Annual Series"] {
+            let info = ScanComicInfo { format: Some(format.to_string()), ..Default::default() };
+            assert_eq!(comicinfo_series_defaults(&info).format, None, "{format}");
+        }
+        let info = ScanComicInfo { format: Some("Limited Series".to_string()), ..Default::default() };
+        assert_eq!(comicinfo_series_defaults(&info).format.as_deref(), Some("Limited Series"), "any other format is kept as it is");
     }
 
     // ------------------------------------------------------------------
@@ -4414,7 +5284,7 @@ mod tests {
             let f = File::create(&cbz).expect("create fixture cbz");
             let mut zw = zip::ZipWriter::new(f);
             for name in ["01.jpg", "02.jpg", "03.jpg"] {
-                zw.start_file(name, zip::write::FileOptions::default()).unwrap();
+                zw.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
                 zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             }
             zw.finish().unwrap();

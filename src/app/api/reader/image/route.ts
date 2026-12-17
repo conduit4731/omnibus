@@ -3,10 +3,9 @@ import fs from 'fs';
 import path from 'path';
 import sharp from 'sharp';
 import crypto from 'crypto';
-import os from 'os';
 import { prisma } from '@/lib/db'; 
 import { Logger } from '@/lib/logger';
-import { getErrorMessage } from '@/lib/utils/error';
+import { getErrorMessage, errorCode } from '@/lib/utils/error';
 import { CACHE_DIR as BASE_CACHE_DIR, isPathWithinRoots } from '@/lib/utils/paths';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
@@ -90,7 +89,7 @@ export async function GET(request: Request) {
     // Per-library access: the file must live under a library the user has been granted (admins bypass).
     const authOptions = await getAuthOptions();
     const session = await getServerSession(authOptions);
-    const accessiblePaths = await getAccessibleLibraryPaths((session?.user as any)?.id, (session?.user as any)?.role);
+    const accessiblePaths = await getAccessibleLibraryPaths(session?.user?.id, session?.user?.role);
     if (!canAccessPath(accessiblePaths, filePath)) {
       return new NextResponse("You don't have access to this library.", { status: 403 });
     }
@@ -126,8 +125,8 @@ export async function GET(request: Request) {
                 'Cache-Control': 'public, max-age=86400',
             },
         });
-    } catch (e: any) {
-        if (e?.code !== 'ENOENT') Logger.log(`[Reader] Failed to read image cache: ${getErrorMessage(e)}`, 'warn');
+    } catch (e) {
+        if (errorCode(e) !== 'ENOENT') Logger.log(`[Reader] Failed to read image cache: ${getErrorMessage(e)}`, 'warn');
     }
 
     // --- ENGINE OFFLOAD ---

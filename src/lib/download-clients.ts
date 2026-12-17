@@ -7,13 +7,14 @@ import fs from 'fs';
 import path from 'path';
 import { pipeline } from 'stream/promises';
 import { DiscordNotifier } from './discord';
-import { getErrorMessage } from './utils/error';
+import { getErrorMessage, errorResponseStatus } from './utils/error';
 import { HosterEngine } from './hosters';
 import { decryptSecret } from './encryption';
 import { assertSafeFetchUrl, assertSafeRedirect, isTrustedConfiguredOrigin } from './utils/ssrf';
 import { looksLikeHtmlPage } from './utils/content-sniff';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
 import { writeUnlessClosed } from '@/lib/request-guard';
+import { createTransmissionRpc, getTransmissionTorrents, mapTransmissionDownloads } from '@/lib/transmission';
 
 async function getNetworkHeaders() {
     const customHeaders = await prisma.customHeader.findMany();
@@ -60,14 +61,14 @@ export async function qbitAuthHeaders(
             new URLSearchParams({ username: client.user || '', password: client.pass || '' }),
             { headers: { ...baseHeaders, 'Content-Type': 'application/x-www-form-urlencoded', Referer: cleanUrl, Origin: cleanUrl }, timeout: timeoutMs }
         );
-    } catch (e: any) {
+    } catch (e) {
         // qBittorrent 5.2 rewrote the login responses (measured against 5.2.3): wrong credentials
         // are now HTTP 401 (older versions answered 200 + "Fails."), and the failed-login IP ban
         // stays 403 (now with an explicit body). Both are axios throws — name each.
-        if (e?.response?.status === 401) {
+        if (errorResponseStatus(e) === 401) {
             throw new Error('qBittorrent rejected the username/password (HTTP 401). Check the WebUI credentials in qBittorrent under Tools → Options → Web UI — and note qBittorrent uses a TEMPORARY password (printed in its startup log) that changes on every restart until a permanent one is set. Repeated failed attempts will get this IP temporarily banned.');
         }
-        if (e?.response?.status === 403) {
+        if (errorResponseStatus(e) === 403) {
             throw new Error('qBittorrent refused the login (HTTP 403) — it has banned this IP after failed login attempts. Restart qBittorrent (or wait ~1 hour), verify the credentials, then try again. Tip: with qBittorrent 5.2+ an API key (Preferences → WebUI → API Key) avoids login bans entirely.');
         }
         throw e;
@@ -161,6 +162,27 @@ export const DownloadService = {
           ...baseConfig, headers: { ...authHeaders, ...form.getHeaders() }
         });
       }
+            else if (client.type === 'transmission') {
+                const rpc = createTransmissionRpc(client, baseConfig.headers, baseConfig.timeout);
+                const session = await rpc('session_get');
+                const rpcVersion = Number(session.rpc_version);
+                const args: Record<string, unknown> = fileBuffer
+                    ? { metainfo: fileBuffer.toString('base64') }
+                    : { filename: downloadUrl };
+                if (rpcVersion >= 17) args.labels = [primaryCategory];
+                const addResult = await rpc('torrent_add', args);
+                const addedTorrent = addResult.torrent_added || addResult.torrent_duplicate;
+                const torrentId = addedTorrent?.hash_string || addedTorrent?.id;
+                if (torrentId !== undefined && (seedRatio > 0 || (rpcVersion >= 16 && rpcVersion < 17))) {
+                    const setArgs: Record<string, unknown> = { ids: [torrentId] };
+                    if (rpcVersion >= 16 && rpcVersion < 17) setArgs.labels = [primaryCategory];
+                    if (seedRatio > 0) {
+                        setArgs.seed_ratio_limit = seedRatio;
+                        setArgs.seed_ratio_mode = 1;
+                    }
+                    await rpc('torrent_set', setArgs);
+                }
+            }
       else if (client.type === 'deluge') {
         const authRes = await axios.post(`${cleanUrl}/json`, { method: "auth.login", params: [client.pass], id: 1 }, baseConfig);
         const cookie = authRes.headers['set-cookie'];
@@ -252,6 +274,10 @@ export const DownloadService = {
                   headers: authHeaders
               });
           }
+          else if (client.type === 'transmission') {
+              const rpc = createTransmissionRpc(client, baseConfig.headers, baseConfig.timeout);
+              await rpc('torrent_remove', { ids: [downloadId], delete_local_data: true });
+          }
           else if (client.type === 'sab') {
               await axios.get(`${cleanUrl}/api`, {
                   params: { mode: 'queue', name: 'delete', value: downloadId, del_files: 1, apikey: client.apiKey, output: 'json' },
@@ -300,8 +326,6 @@ export const DownloadService = {
           throw new Error("Download aborted: Disk Space is Critically Full (< 2GB).");
       }
 
-      const { Importer } = await import('./importer');
-      
       const extMatch = url.split(/[#?]/)[0].split('.').pop();
       const ext = (extMatch && extMatch.length <= 4) ? extMatch : 'cbz';
       let finalFilename = filename.toLowerCase().endsWith(`.${ext}`) ? filename : `${filename}.${ext}`;
@@ -317,7 +341,7 @@ export const DownloadService = {
               if (!fs.existsSync(getComicsFolder)) {
                   fs.mkdirSync(getComicsFolder, { recursive: true });
               }
-          } catch (mkdirErr: any) {}
+          } catch (mkdirErr) {}
 
           let resolvedHoster: any = null;
 
@@ -558,6 +582,11 @@ export const DownloadService = {
             })));
           }
         }
+                else if (client.type === 'transmission') {
+                    const rpc = createTransmissionRpc(client, baseHeaders, 15000);
+                    const torrents = await getTransmissionTorrents(rpc);
+                    downloads.push(...mapTransmissionDownloads(torrents, categoryString, client.name));
+                }
         else if (client.type === 'deluge') {
             const authRes = await axios.post(`${cleanUrl}/json`, { method: "auth.login", params: [client.pass], id: 1 }, { headers: baseHeaders, timeout: 15000 });
             const cookie = authRes.headers['set-cookie'];

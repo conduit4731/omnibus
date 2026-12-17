@@ -91,6 +91,8 @@ COPY --from=builder --chown=node:node /app/.next/standalone ./
 COPY --from=builder --chown=node:node /app/.next/static ./.next/static
 COPY --from=builder --chown=node:node /app/node_modules/prisma ./node_modules/prisma
 COPY --from=builder --chown=node:node /app/node_modules/@prisma ./node_modules/@prisma
+# Fork: the server runs as 99:100 (compose `user:`), not node, so Next could not create its prerender cache (EACCES on every ISR render)
+RUN mkdir -p .next/cache && chmod 1777 .next/cache
 
 USER node
 EXPOSE 3000

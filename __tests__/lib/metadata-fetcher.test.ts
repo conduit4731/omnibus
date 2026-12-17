@@ -18,7 +18,8 @@ const mocks = vi.hoisted(() => ({
     // Volume-level credits (library-aware recommendations, Beta A) land through one transaction.
     transaction: vi.fn(),
     creditDeleteMany: vi.fn(),
-    creditCreateMany: vi.fn()
+    creditCreateMany: vi.fn(),
+    attachedVolumeFindMany: vi.fn()
 }));
 
 // 2. Mock Dependencies
@@ -28,6 +29,7 @@ vi.mock('@/lib/db', () => ({
         // <-- ADDED: findMany wired to our mock
         issue: { findFirst: mocks.issueFindFirst, findMany: mocks.issueFindMany, create: mocks.issueCreate, update: mocks.issueUpdate },
         systemSetting: { findUnique: mocks.systemSettingFindUnique },
+        attachedVolume: { findMany: mocks.attachedVolumeFindMany },
         seriesCredit: { deleteMany: mocks.creditDeleteMany, createMany: mocks.creditCreateMany },
         $transaction: mocks.transaction
     }
@@ -77,6 +79,7 @@ describe('Metadata Pipeline: ComicVine Sync Engine', () => {
         mocks.systemSettingFindUnique.mockResolvedValue({ value: 'mock_api_key' });
         mocks.issueFindFirst.mockResolvedValue(null); // Default: assume no issues exist locally
         mocks.issueFindMany.mockResolvedValue([]);    // <-- ADDED: Default return value for duplicate check
+        mocks.attachedVolumeFindMany.mockResolvedValue([]); // no local editions to claim for
     });
 
     afterEach(() => {
@@ -292,6 +295,81 @@ describe('Metadata Pipeline: ComicVine Sync Engine', () => {
         expect(mocks.issueCreate).not.toHaveBeenCalled();
     });
 
+    // #275 (Ark-M, CaptainEpix): first matched to "Absolute Batman: Ark-M", then fixed to "Absolute
+    // Batman (2024)". Two rows are #1: the Ark-M file still holding Ark-M's issue, and the run's own
+    // 001, still a scan placeholder. Engine twin: metadata.rs resolve_pair_target + unlink_unlisted_run_rows.
+    const arkmRows = () => [
+        { id: 'arkm', number: '1', metadataId: '1151955', metadataSource: 'COMICVINE', matchState: 'MATCHED', hasCustomMetadata: false,
+          hasCustomCover: false, filePath: '/comics/Absolute Batman/Absolute Batman - Ark M 001 (2026).cbz', coverUrl: 'https://cv.example/arkm.jpg', name: 'A History of Arkham' },
+        { id: 'run1', number: '1', metadataId: 'unmatched_ab12', metadataSource: 'COMICVINE', matchState: 'UNMATCHED', hasCustomMetadata: false,
+          hasCustomCover: false, filePath: '/comics/Absolute Batman/Absolute Batman 001 (2024).cbz', coverUrl: null, name: null },
+        { id: 'covered', number: '0', metadataId: '800000', metadataSource: 'COMICVINE', matchState: 'MATCHED', hasCustomMetadata: false,
+          hasCustomCover: true, filePath: '/comics/Absolute Batman/Absolute Batman 000.cbz', coverUrl: '/api/uploads/issue-covers/covered.jpg', name: 'Old' },
+        { id: 'locked', number: '5', metadataId: '800005', metadataSource: 'COMICVINE', matchState: 'MATCHED', hasCustomMetadata: true,
+          hasCustomCover: false, filePath: '/comics/Absolute Batman/Absolute Batman 005.cbz', coverUrl: null, name: 'Curated' },
+        { id: 'skel30', number: '30', metadataId: '800030', metadataSource: 'COMICVINE', matchState: 'MATCHED', hasCustomMetadata: false,
+          hasCustomCover: false, filePath: null, coverUrl: null, name: 'Thirty' },
+        // Another provider's issue whose id happens to equal one this volume lists: still a leftover.
+        { id: 'metron', number: '3', metadataId: '900001', metadataSource: 'METRON', matchState: 'MATCHED', hasCustomMetadata: false,
+          hasCustomCover: false, filePath: '/comics/Absolute Batman/Absolute Batman 003.cbz', coverUrl: null, name: 'Three' },
+    ];
+    const cvListing = (total: number) => async (url: string) => {
+        if (url.includes('/volume/')) {
+            return { data: { results: { name: 'Absolute Batman', start_year: '2024', publisher: { name: 'DC Comics' }, image: null } } };
+        }
+        if (url.includes('/issues/')) {
+            return { data: { number_of_total_results: total, results: [{ id: 900001, issue_number: '1', name: 'The Zoo, Part One', store_date: '2024-10-09' }] } };
+        }
+        return { data: Buffer.from('img') };
+    };
+
+    it("#275: a shared number goes to the unlinked row, and a complete listing unlinks the old volume's leftover file", async () => {
+        mocks.issueFindMany.mockResolvedValue(arkmRows());
+        mocks.axiosGet.mockImplementation(cvListing(1));
+        mocks.existsSync.mockReturnValue(false);
+
+        const result = await syncSeriesMetadata('160294', '/comics/Absolute Batman', 'COMICVINE');
+        expect(result.success).toBe(true);
+
+        const updates = mocks.issueUpdate.mock.calls.map(c => c[0]);
+        const byId = (id: string) => updates.filter(u => u.where.id === id);
+        // The run's own 001 takes the new #1, not the Ark-M file that came first.
+        expect(byId('run1')).toHaveLength(1);
+        expect(byId('run1')[0].data.metadataId).toBe('900001');
+        // The Ark-M file is an unmatched #1 again: Ark-M's id and fields gone, its file kept.
+        expect(byId('arkm')).toHaveLength(1);
+        const arkm = byId('arkm')[0].data;
+        expect(arkm.metadataId).toMatch(/^unmatched_/);
+        expect(arkm).toMatchObject({ metadataSource: 'COMICVINE', matchState: 'UNMATCHED', name: null, description: null, coverUrl: null,
+            genres: null, writers: null, artists: null, characters: null, storyArcs: null, inker: null, editor: null, translator: null });
+        expect('filePath' in arkm).toBe(false);
+        expect('releaseDate' in arkm).toBe(false);
+        // A custom cover survives; a locked row and a row with no file are left alone.
+        expect(byId('covered')).toHaveLength(1);
+        expect(byId('covered')[0].data.metadataId).toMatch(/^unmatched_/);
+        expect(byId('covered')[0].data.coverUrl).toBe('/api/uploads/issue-covers/covered.jpg');
+        expect(byId('locked')).toHaveLength(0);
+        expect(byId('skel30')).toHaveLength(0);
+        expect(byId('metron')).toHaveLength(1);
+        expect(byId('metron')[0].data).toMatchObject({ metadataSource: 'COMICVINE', matchState: 'UNMATCHED' });
+        expect(byId('metron')[0].data.metadataId).toMatch(/^unmatched_/);
+        // Each unlinked row gets its own placeholder id.
+        expect(byId('covered')[0].data.metadataId).not.toBe(arkm.metadataId);
+    });
+
+    it('#275: a listing short of the volume count unlinks nothing', async () => {
+        mocks.issueFindMany.mockResolvedValue(arkmRows());
+        // ComicVine says 2 issues; the walk ends with 1.
+        mocks.axiosGet.mockImplementation(cvListing(2));
+        mocks.existsSync.mockReturnValue(false);
+
+        await syncSeriesMetadata('160294', '/comics/Absolute Batman', 'COMICVINE');
+
+        const updates = mocks.issueUpdate.mock.calls.map(c => c[0]);
+        expect(updates.filter(u => u.where.id === 'run1')[0].data.metadataId).toBe('900001');
+        expect(updates.some(u => String(u.data.metadataId).startsWith('unmatched_'))).toBe(false);
+    });
+
     it('strips stored genre noise from the series and unlocked issues in one re-sync', async () => {
         mocks.seriesFindFirst.mockResolvedValue({
             id: 'series_1', metadataId: '4050-123', folderPath: '/comics/Batman', metadataSource: 'COMICVINE', year: 2016,
@@ -370,6 +448,58 @@ describe('Metadata Pipeline: ComicVine Sync Engine', () => {
         // …and never reaches for an attached lane's skeleton (#239): a volume kept as its own series
         // used to take the parent's COLLECTED skeleton here, carrying the parent's attachment id along.
         expect(adoption?.where?.attachedVolumeId).toBeNull();
+    });
+
+    it("claims a LOCAL edition's unbound book by name before the pairing, so it never becomes the run's #1 (#257)", async () => {
+        // "Batman TPB Vol. 001" sits unbound on the series (scanned before its edition existed). Its
+        // "Vol. 1" parses as #1; unclaimed, the pairing would hand it the run's #1 identity.
+        mocks.seriesFindFirst.mockResolvedValue({ id: 'series_1', name: 'Batman', metadataId: '123', folderPath: '/comics/Batman', metadataSource: 'COMICVINE', year: 2016 });
+        mocks.attachedVolumeFindMany.mockResolvedValue([{ id: 'attL', name: 'Batman TPB', kind: 'COLLECTED', metadataSource: 'LOCAL' }]);
+        mocks.issueFindMany.mockImplementation(async (args: any) => args?.select?.filePath
+            ? [{ id: 'tpb1', filePath: '/comics/Batman/Batman TPB Vol. 001 (2016).cbz', name: null }]
+            : []);
+        mocks.axiosGet.mockImplementation(async (url: string) => {
+            if (url.includes('/volume/')) return { data: { results: { name: 'Batman', start_year: '2016', publisher: { name: 'DC Comics' }, image: null } } };
+            if (url.includes('/issues/')) return { data: { number_of_total_results: 1, results: [{ id: 999, issue_number: '1', name: 'I Am Gotham Part 1', store_date: '2016-06-01' }] } };
+            return { data: Buffer.from('img') };
+        });
+        mocks.existsSync.mockReturnValue(false);
+
+        const result = await syncSeriesMetadata('123', '/comics/Batman', 'COMICVINE');
+        expect(result.success).toBe(true);
+
+        const claimIdx = mocks.issueUpdate.mock.calls.findIndex(c => c[0]?.where?.id === 'tpb1');
+        expect(mocks.issueUpdate.mock.calls[claimIdx]?.[0]).toEqual({
+            where: { id: 'tpb1' },
+            data: {
+                attachedVolumeId: 'attL', isAnnual: false, matchState: 'MATCHED',
+                metadataId: 'local_attL_1', metadataSource: 'LOCAL', number: '1', name: 'Vol. 1',
+            },
+        });
+        // …and before the pairing snapshot is read, which then leaves this series' lane rows out.
+        const pairingIdx = mocks.issueFindMany.mock.calls.findIndex(c => Array.isArray(c[0]?.where?.OR));
+        expect(pairingIdx).toBeGreaterThanOrEqual(0);
+        expect(mocks.issueUpdate.mock.invocationCallOrder[claimIdx]).toBeLessThan(mocks.issueFindMany.mock.invocationCallOrder[pairingIdx]);
+        // The run's #1 lands on a new row, not on the trade.
+        expect(mocks.issueUpdate.mock.calls.some(c => c[0]?.where?.id === 'tpb1' && c[0]?.data?.metadataId === '999')).toBe(false);
+        expect(mocks.issueCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ number: '1', metadataId: '999' }) }));
+    });
+
+    it("still syncs when the local edition claim fails (#257)", async () => {
+        // The claim is a best-effort step before the pairing, as in the engine: a failed claim is
+        // logged and the run's issues still sync.
+        mocks.attachedVolumeFindMany.mockRejectedValue(new Error('db locked'));
+        mocks.axiosGet.mockImplementation(async (url: string) => {
+            if (url.includes('/volume/')) return { data: { results: { name: 'Batman', start_year: '2016', publisher: { name: 'DC Comics' }, image: null } } };
+            if (url.includes('/issues/')) return { data: { number_of_total_results: 1, results: [{ id: 999, issue_number: '1', name: 'I Am Gotham Part 1', store_date: '2016-06-01' }] } };
+            return { data: Buffer.from('img') };
+        });
+        mocks.existsSync.mockReturnValue(false);
+
+        const result = await syncSeriesMetadata('123', '/comics/Batman', 'COMICVINE');
+        expect(result.success).toBe(true);
+        expect(mocks.attachedVolumeFindMany).toHaveBeenCalled();
+        expect(mocks.issueCreate).toHaveBeenCalledWith(expect.objectContaining({ data: expect.objectContaining({ number: '1', metadataId: '999' }) }));
     });
 
     // Library-aware recommendations (Beta A): the volume call asks for the VOLUME resource's credit
@@ -470,6 +600,31 @@ describe('Metadata Pipeline: ComicVine Sync Engine', () => {
         expect(mocks.queueAdd).not.toHaveBeenCalledWith('EMBED_METADATA', expect.anything(), expect.anything());
         expect(mocks.queueAdd).toHaveBeenCalledWith('EXPORT_SERIES_JSON',
             { type: 'EXPORT_SERIES_JSON', seriesId: 'series_1' }, expect.objectContaining({ delay: 300000 }));
+    });
+
+    // Print follow-up (book-type.ts): the guess fills a blank and records that it is one, so a file's
+    // <Format> or Metron may replace it later; it never replaces a type that is already there.
+    it("the ComicVine book-type guess fills a blank, says it is a guess, and replaces nothing", async () => {
+        mocks.axiosGet.mockImplementation(async (url: string) => {
+            if (url.includes('/volume/')) {
+                return { data: { results: { name: 'Batman: The Killing Joke', count_of_issues: 1, start_year: '1988', publisher: { name: 'DC Comics' }, image: null } } };
+            }
+            if (url.includes('/issues/')) return { data: { number_of_total_results: 0, results: [] } };
+        });
+        mocks.existsSync.mockReturnValue(true);
+        const seriesWrite = () => mocks.seriesUpdate.mock.calls.map(c => c[0].data).find(d => 'name' in d);
+
+        await syncSeriesMetadata('123', '/comics/Batman', 'COMICVINE');
+        expect(seriesWrite()).toMatchObject({ bookType: 'OneShot', bookTypeSource: 'GUESS' });
+
+        mocks.seriesUpdate.mockClear();
+        mocks.seriesFindFirst.mockResolvedValue({
+            id: 'series_1', metadataId: '4050-123', folderPath: '/comics/Batman', metadataSource: 'COMICVINE', year: 1988,
+            bookType: 'Print', bookTypeSource: null,
+        });
+        await syncSeriesMetadata('123', '/comics/Batman', 'COMICVINE');
+        expect('bookType' in seriesWrite()).toBe(false);
+        expect('bookTypeSource' in seriesWrite()).toBe(false);
     });
 
     it('isCvRateLimited treats ComicVine\'s 420 velocity block the same as a 429', () => {

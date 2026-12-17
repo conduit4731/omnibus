@@ -60,11 +60,49 @@ export function extractIssueNumber(filename: string, seriesName?: string): strin
 // The annual FLAG alone (#203), for callers whose NUMBER comes from ComicInfo rather than the
 // filename (the importer). Signals: ComicInfo <Format>, an "Annual…"-shaped <Number>, or the
 // filename token. Parity: omnibus-engine scanner.rs annual_flag_for_signals.
+const ANNUAL_TOKEN = /(?<![a-zA-Z])annual(?![a-zA-Z])/i;
+
 export function annualFlagForSignals(format: string | null | undefined, number: string | null | undefined, filename: string): boolean {
-    const token = /(?<![a-zA-Z])annual(?![a-zA-Z])/i;
-    if (format && token.test(format)) return true;
-    if (number && token.test(number)) return true;
+    if (format && ANNUAL_TOKEN.test(format)) return true;
+    if (number && ANNUAL_TOKEN.test(number)) return true;
     return describeIssueFromFilename(filename).isAnnual;
+}
+
+// #271: the annual flag rests on the file's <Format> ALONE - no "Annual…" <Number>, no filename
+// token. That is the one signal a mislabelled row feeds back to itself: the engine's writer stamps
+// an annual row's file <Format>Annual</Format>. Parity: scanner.rs annual_by_format_only.
+export function annualByFormatOnly(format: string | null | undefined, number: string | null | undefined, filename: string): boolean {
+    return !!format && ANNUAL_TOKEN.test(format)
+        && !(number && ANNUAL_TOKEN.test(number))
+        && !describeIssueFromFilename(filename).isAnnual;
+}
+
+export interface ProviderIssueRow {
+    metadataSource: string | null;
+    metadataId: string | null;
+    number: string;
+    isAnnual?: boolean | null;
+    attachedVolumeId?: string | null;
+}
+
+// #271: whether one of the run's own rows (neither an annual nor on a lane) holds this provider issue
+// id for the same number. A real annual carries its ANNUAL volume's ids, so a file with a run issue's
+// id and number IS that run issue. Parity: scanner.rs main_run_holds_issue_id.
+export function mainRunHoldsIssueId(source: string | null | undefined, issueId: string | null | undefined, number: string, rows: ProviderIssueRow[]): boolean {
+    if (!issueId) return false;
+    return rows.some(r => !r.isAnnual && !r.attachedVolumeId && r.metadataSource === source && r.metadataId === issueId && isSameIssue(r.number, number));
+}
+
+// #271: annualFlagForSignals, except that a file whose only Annual sign is its <Format> while its
+// ComicInfo carries a same-number run issue's id is that run issue (the engine scanner and watched
+// sync decide the same way).
+export function annualFlagAfterRunGuard(
+    file: { format?: string | null; number?: string | null; filename: string; source?: string | null; issueId?: string | null },
+    number: string,
+    rows: ProviderIssueRow[],
+): boolean {
+    if (!annualFlagForSignals(file.format, file.number, file.filename)) return false;
+    return !(annualByFormatOnly(file.format, file.number, file.filename) && mainRunHoldsIssueId(file.source, file.issueId, number, rows));
 }
 
 export function describeIssueFromFilename(filename: string, seriesName?: string): IssueDescriptor {
@@ -94,6 +132,11 @@ export function describeIssueFromFilename(filename: string, seriesName?: string)
 
     // 1. Strip years explicitly
     clean = clean.replace(/\[\d{4}(?:-\d{4})?\]/g, '').replace(/\(\d{4}(?:-\d{4})?\)/g, ''); 
+
+    // #292: Drop bracketed cover counts before cross-reference handling. Parity: scanner.rs.
+    clean = clean.replace(/[\[(][^[\]()]*[\])]/g, (block) =>
+        /[0-9]/.test(block) && /(?:^|[^a-zA-Z0-9])covers?(?:[^a-zA-Z0-9]|$)/i.test(block) ? '' : block,
+    );
 
     // 2. Smartly strip cross-references
     const crossRefRegex = /[\[\(][^[\]()]*[a-zA-Z]+[^[\]()]*\d+[^[\]()]*[\]\)]/g;
@@ -128,6 +171,11 @@ export function describeIssueFromFilename(filename: string, seriesName?: string)
     const issueMatch = clean.match(/(?:#|(?<=^|[^a-zA-Z])(?:issue\s*#?|ch(?:apter)?\.?))\s*0*(\d+(?:\.\d+)?[a-zA-Z]?)/i);
     if (issueMatch) return { number: issueMatch[1].replace(/^0+(?=\d)/, ''), isAnnual };
 
+    // #292: Strip only the bare count and word after checking explicit issue and annual numbers.
+    clean = clean.replace(/(^|[^a-zA-Z0-9.])[0-9]+[ \t]+(?:variant[ \t]+)?covers?/gi, (match, prefix, offset, input) =>
+        /[a-zA-Z0-9]/.test(input.charAt(offset + match.length)) ? match : prefix,
+    );
+
     // 4. Temporarily hide Volume tokens
     let volumeNum: string | null = null;
     const volRegex = /(?<=^|[^a-zA-Z])(?:vol(?:ume)?\s*\.?|v\s*\.?)\s*0*(\d{1,3}(?:\.\d+)?[a-zA-Z]?)(?!\d)/gi;
@@ -135,6 +183,15 @@ export function describeIssueFromFilename(filename: string, seriesName?: string)
         if (!volumeNum) volumeNum = p1.replace(/^0+(?=\d)/, '');
         return ''; 
     });
+
+    // #292: a bare "NN of MM" is issue NN, ranked after an explicit "#"/"Issue" (and after the
+    // volume tokens are hidden, so "Vol 2 of 3" keeps its old reading). Parity: scanner.rs.
+    for (const match of noVolString.matchAll(/(?:^|[^a-zA-Z0-9.])([0-9]+(?:\.[0-9]+)?)[ \t]+of[ \t]+[0-9]+/gi)) {
+        if (/[a-zA-Z0-9.]/.test(noVolString.charAt(match.index + match[0].length))) continue;
+        const value = Number(match[1]);
+        if (value >= 1900 && value <= 2099) continue;
+        return { number: match[1].replace(/^0+(?=\d)/, ''), isAnnual };
+    }
 
     // 5. SECONDARY PRIORITY: Standalone numbers
     // Note: We DO NOT capture negative signs here anymore. This ensures standalone

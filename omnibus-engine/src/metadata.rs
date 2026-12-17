@@ -1,6 +1,6 @@
 use crate::db::Db;
 use sqlx::Row;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
@@ -190,9 +190,19 @@ pub(crate) async fn cross_series_candidates(db: &Db, series_id: &str, source: &s
 pub(crate) async fn run_rows(db: &Db, series_id: &str, columns: &str) -> anyhow::Result<Vec<sqlx::any::AnyRow>> {
     let sql = format!(
         r#"SELECT {columns} FROM "Issue" WHERE "seriesId" = $1 AND "isAnnual" = false
-           AND ("attachedVolumeId" IS NULL OR "attachedVolumeId" NOT IN (SELECT id FROM "AttachedVolume" WHERE "seriesId" = $1))"#
+           AND ("attachedVolumeId" IS NULL OR "attachedVolumeId" NOT IN (SELECT id FROM "AttachedVolume" WHERE "seriesId" = $1))
+           ORDER BY id"#
     );
     Ok(sqlx::query(&sql).bind(series_id).fetch_all(&db.pool).await?)
+}
+
+/// #257: the step right before a series' provider fetch. Its LOCAL editions claim their books by
+/// name (no provider call), so the pairing that follows — run_rows, which leaves this series' lane
+/// rows out — never takes an unbound trade's "Vol. 1" for the run's #1. Provider lanes claim after
+/// the fetch (sync_series_attachments). Twin of the Node claim before syncSeriesMetadata's pairing
+/// (src/lib/local-attachment-claim.ts).
+async fn claim_before_pairing(db: &Db, client: &Client, series_id: &str) {
+    crate::attached_volumes::claim_local_attachments(db, client, series_id).await;
 }
 
 /// One ComicVine volume GET through the shared response cache — usage-logged, and 429-flagged,
@@ -311,33 +321,96 @@ pub(crate) fn plan_rate_limit_retry(all_ids: &[String], halt_index: usize, attem
     Some(ids.to_vec())
 }
 
-/// Series ids with a metadata sync currently in flight, shared across every spawned sync task.
+/// Series ids with a metadata sync currently in flight, shared across every spawned sync task, each
+/// with the re-run its later triggers queued (None = none yet).
+///
 /// Two concurrent syncs of the same series interleave non-idempotent issue upserts and can
-/// cross-pair rows (issue #194) — the later trigger is always redundant, so it skips the series.
-fn in_flight_syncs() -> &'static Mutex<HashSet<String>> {
-    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
+/// cross-pair rows (issue #194), so a later trigger never runs alongside the first. It isn't always
+/// redundant, though (#275): after a re-match the running sync is still pairing against the volume it
+/// read when it started. A targeted trigger therefore queues a re-run, and the claim holder runs it,
+/// once, when its own pass ends.
+fn in_flight_syncs() -> &'static Mutex<HashMap<String, Option<SyncOptions>>> {
+    static MAP: OnceLock<Mutex<HashMap<String, Option<SyncOptions>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// RAII claim on a series id in [`in_flight_syncs`]; released when the claim drops, including
-/// on error/early-continue paths.
-pub(crate) struct SyncClaim(String);
+fn lock_in_flight() -> std::sync::MutexGuard<'static, HashMap<String, Option<SyncOptions>>> {
+    in_flight_syncs().lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One re-run for every trigger that arrived during a pass (#275): a full fetch or per-issue credits
+/// if any of them asked for it, and the newest write-to-file choice. A trigger with no choice of its
+/// own (None: the setting decides) doesn't erase an earlier trigger's explicit one.
+pub(crate) fn merge_rerun(queued: Option<SyncOptions>, newer: SyncOptions) -> SyncOptions {
+    match queued {
+        None => newer,
+        Some(q) => SyncOptions {
+            full_fetch: q.full_fetch || newer.full_fetch,
+            fetch_credits: q.fetch_credits || newer.fetch_credits,
+            write_comicinfo: newer.write_comicinfo.or(q.write_comicinfo),
+        },
+    }
+}
+
+/// RAII claim on a series id in [`in_flight_syncs`]; released when the claim drops, including on
+/// error/early-continue paths, or by [`SyncClaim::next_rerun`] when no re-run is queued.
+pub(crate) struct SyncClaim {
+    series_id: String,
+    released: bool,
+}
 
 impl SyncClaim {
-    /// Claims the series for syncing, or None when a sync for it is already in flight.
-    pub(crate) fn try_acquire(series_id: &str) -> Option<SyncClaim> {
-        let mut set = in_flight_syncs().lock().unwrap_or_else(|p| p.into_inner());
-        if set.insert(series_id.to_string()) {
-            Some(SyncClaim(series_id.to_string()))
-        } else {
-            None
+    /// Claims the series, or, when a sync for it is already in flight, queues `rerun` (if given) for
+    /// the holder and returns None. Re-runs queued during one pass merge into one ([`merge_rerun`]).
+    pub(crate) fn acquire_or_queue(series_id: &str, rerun: Option<SyncOptions>) -> Option<SyncClaim> {
+        let mut map = lock_in_flight();
+        match map.get_mut(series_id) {
+            Some(queued) => {
+                if let Some(request) = rerun {
+                    *queued = Some(merge_rerun(*queued, request));
+                }
+                None
+            }
+            None => {
+                map.insert(series_id.to_string(), None);
+                Some(SyncClaim { series_id: series_id.to_string(), released: false })
+            }
         }
+    }
+
+    /// Whether a trigger has queued a re-run during this pass.
+    pub(crate) fn rerun_pending(&self) -> bool {
+        lock_in_flight().get(&self.series_id).is_some_and(|q| q.is_some())
+    }
+
+    /// Ends the current pass. Some(options) when a re-run was queued meanwhile: the claim stays held
+    /// for it. None when nothing was: the claim is released in the same lock as the check, so a
+    /// trigger arriving now claims the series itself instead of queueing behind a pass that is over.
+    pub(crate) fn next_rerun(&mut self) -> Option<SyncOptions> {
+        if self.released {
+            return None;
+        }
+        let mut map = lock_in_flight();
+        if let Some(rerun) = map.get_mut(&self.series_id).and_then(|q| q.take()) {
+            return Some(rerun);
+        }
+        map.remove(&self.series_id);
+        self.released = true;
+        None
+    }
+
+    /// Releases the claim and hands back whatever re-run was queued (a rate-limit halt reschedules it).
+    pub(crate) fn release_with_queued(mut self) -> Option<SyncOptions> {
+        self.released = true;
+        lock_in_flight().remove(&self.series_id).flatten()
     }
 }
 
 impl Drop for SyncClaim {
     fn drop(&mut self) {
-        in_flight_syncs().lock().unwrap_or_else(|p| p.into_inner()).remove(&self.0);
+        if !self.released {
+            lock_in_flight().remove(&self.series_id);
+        }
     }
 }
 
@@ -391,7 +464,7 @@ const DETAIL_PASS_CANDIDATES: &str = r#"SELECT id, "metadataId", number, name, w
 /// `write_comicinfo`: an edit's own write-to-file choice (#251); None = the setting decides.
 pub async fn sync_metadata(db: Db, series_ids: Option<Vec<String>>, fetch_credits: bool, write_comicinfo: Option<bool>) -> anyhow::Result<()> {
     let opts = SyncOptions { write_comicinfo, ..SyncOptions::for_request(&series_ids, fetch_credits) };
-    sync_metadata_attempt(db, series_ids, opts, 0).await
+    sync_metadata_attempt(db, series_ids, opts, 0).await.map(|_| ())
 }
 
 /// Boxed indirection for the retry recursion — an async fn cannot await itself directly; the
@@ -401,13 +474,14 @@ fn sync_metadata_attempt_boxed(
     series_ids: Option<Vec<String>>,
     opts: SyncOptions,
     attempt: u32,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<BatchTally>> + Send>> {
     Box::pin(sync_metadata_attempt(db, series_ids, opts, attempt))
 }
 
 /// Body of [`sync_metadata`]. `rate_limit_attempt` counts how many times this batch has already
-/// re-queued itself after a provider rate-limit halt (0 = the original request).
-async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: SyncOptions, rate_limit_attempt: u32) -> anyhow::Result<()> {
+/// re-queued itself after a provider rate-limit halt (0 = the original request). Returns the batch's
+/// tally, the numbers its "Sync batch complete" line logs.
+async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: SyncOptions, rate_limit_attempt: u32) -> anyhow::Result<BatchTally> {
     // ComicVine API key (Metron series don't need it, so this is optional).
     let cv_api_key: Option<String> = sqlx::query_scalar(r#"SELECT value FROM "SystemSetting" WHERE key = 'cv_api_key'"#)
         .fetch_optional(&db.pool)
@@ -420,12 +494,8 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
     let cover_source: String = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = 'cover_source'"#)
         .fetch_optional(&db.pool).await.ok().flatten().unwrap_or_else(|| "metadata".to_string());
 
-    // Resolve target series records. hasCustomCover is CAST and lastMetadataSync read via the
-    // per-dialect ISO expression — SQLite's BOOLEAN/DATETIME decltypes have no Any-driver mapping.
-    let series_select = format!(
-        r#"SELECT id, name, "metadataId", "metadataSource", "folderPath", year, "coverUrl", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", {last_sync} as "lastMetadataSync" FROM "Series""#,
-        last_sync = db.iso_utc_expr(r#""lastMetadataSync""#)
-    );
+    // Resolve target series records.
+    let series_select = series_select_sql(&db);
     let series_list = match &series_ids {
         // Empty id list → no series (matches the old `= ANY('{}')`); `IN ()` is invalid SQL.
         Some(ids) if ids.is_empty() => Vec::new(),
@@ -484,126 +554,61 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
     // #251: "Write metadata to ComicInfo.xml" (metadata_write_comicinfo, absent = on). Off, a sync
     // refreshes the database and series.json but never rewrites an archive; an edit's own choice
     // (the Smart Matcher's toggle, SyncOptions.write_comicinfo) outranks the setting either way.
+    // Resolved per pass (sync_series_pass): a #275 re-run carries its own triggers' choice.
     let comicinfo_setting: Option<String> = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = 'metadata_write_comicinfo'"#)
         .fetch_optional(&db.pool).await.ok().flatten();
-    let write_comicinfo = crate::metadata_writer::writes_comicinfo(comicinfo_setting.as_deref(), opts.write_comicinfo);
 
     // metron_detail_credits (opt-in, quota-heavy): fetch per-issue credits via Metron detail calls —
     // one /issue/{id}/ call per owned issue still missing them, budgeted against the account's daily
     // window. Off: only when a person asks on the Refresh button (runs_detail_pass).
     let metron_detail_credits: bool = sqlx::query_scalar::<_, String>(r#"SELECT value FROM "SystemSetting" WHERE key = 'metron_detail_credits'"#)
         .fetch_optional(&db.pool).await.ok().flatten().as_deref() == Some("true");
-    let run_detail_pass = runs_detail_pass(metron_detail_credits, opts);
 
-    let mut ok_count = 0usize;
-    let mut fail_count = 0usize;
+    let batch = BatchSettings {
+        cv_api_key: cv_api_key.as_deref(),
+        cover_source: &cover_source,
+        file_priority,
+        comicinfo_setting: comicinfo_setting.as_deref(),
+        metron_detail_credits,
+    };
+
+    let mut tally = BatchTally::default();
     // Batch order snapshot — on a rate-limit halt, the tail from the halted series onward is
     // re-queued (best-effort, in-process; the scheduled sweep is the durable backstop).
     let all_ids: Vec<String> = series_list.iter().map(|r| r.get::<String, _>("id")).collect();
     let mut halted_at: Option<usize> = None;
+    // #275: the re-run the halted series had queued, if any - rescheduled with its own options.
+    let mut halted_rerun: Option<SyncOptions> = None;
     for (series_idx, series) in series_list.iter().enumerate() {
-        let series_id: String = series.get("id");
-        let series_name: String = series.get("name");
+        let target = SeriesTarget::from_row(series);
 
         // Issue #194: a second trigger for a series mid-sync (double-queue, sweep overlap,
         // double-click) must not race the first — interleaved upserts cross-pair issue rows.
-        // `_claim` (not `_`, which would drop immediately) holds until the end of this iteration.
-        let _claim = match SyncClaim::try_acquire(&series_id) {
+        // #275: a targeted trigger isn't dropped, though - after a re-match it carries the new
+        // volume - so it queues a re-run that the claim holder runs when its pass ends. A sweep
+        // (or a sweep's rate-limit tail) has nothing newer to say and just skips, as before.
+        let claim = match SyncClaim::acquire_or_queue(&target.id, opts.full_fetch.then_some(opts)) {
             Some(claim) => claim,
+            None if opts.full_fetch => {
+                log::warn!("[Metadata] Sync already in flight for {} — it syncs once more when that one finishes.", target.name);
+                continue;
+            }
             None => {
-                log::warn!("[Metadata] Sync already in flight for {} — skipping duplicate trigger.", series_name);
+                log::warn!("[Metadata] Sync already in flight for {} — skipping duplicate trigger.", target.name);
                 continue;
             }
         };
 
-        let metadata_id: String = series.get("metadataId");
-        let metadata_source: String = series.try_get("metadataSource").unwrap_or_else(|_| "COMICVINE".to_string());
-        let folder_path: String = series.try_get("folderPath").unwrap_or_default();
-        let current_year: i32 = series.try_get("year").unwrap_or(0);
-        let current_cover: Option<String> = series.try_get("coverUrl").unwrap_or(None);
-        let has_custom_cover: bool = series.try_get::<i64, _>("hasCustomCover").map(|v| v != 0).unwrap_or(false);
-        // ISO timestamp of the last successful sync (UTC) — keys incremental fetches. None = never synced.
-        let last_sync: Option<String> = series.try_get("lastMetadataSync").unwrap_or(None);
-
-        log::info!("Syncing metadata for: {} ({} ID: {})", series_name, metadata_source, metadata_id);
-
-        let fetch_result: anyhow::Result<i32> = match metadata_source.as_str() {
-            "COMICVINE" => match &cv_api_key {
-                Some(key) if !key.is_empty() => {
-                    fetch_comicvine(
-                        &db, &client, key, &series_id, &series_name, &metadata_id, &folder_path, current_year, current_cover, full_fetch, has_custom_cover, &cover_source, file_priority,
-                    ).await
-                }
-                Some(_) => {
-                    log::warn!("[Metadata] cv_api_key is empty; skipping ComicVine fetch for {}", series_name);
-                    Ok(0)
-                }
-                None => {
-                    log::warn!("[Metadata] Missing cv_api_key; skipping ComicVine fetch for {}", series_name);
-                    Ok(0)
-                }
-            },
-            "METRON" => {
-                fetch_metron(
-                    &db, &client, &series_id, &series_name, &metadata_id, &folder_path, current_year, current_cover,
-                    last_sync.as_deref(), full_fetch, has_custom_cover, &cover_source, file_priority, run_detail_pass,
-                ).await
-            }
-            other => {
-                log::debug!("[Metadata] No provider fetch for source '{}' ({})", other, series_name);
-                Ok(0)
-            }
-        };
-
-        if let Err(e) = fetch_result {
-            let msg = e.to_string();
-            // Mirror Node's METADATA_SYNC batch halt: a ComicVine 429 or Metron FATAL_RATE_LIMIT means the
-            // provider has cut us off, so stop the entire batch to protect our IP instead of hammering the
-            // just-blocked API for every remaining series.
-            if msg.contains("FATAL_RATE_LIMIT") || msg.contains("429") {
-                log::warn!("[Metadata Sync] Halted batch due to rate limits to protect IP. ({})", msg);
-                halted_at = Some(series_idx);
-                break;
-            }
-            log::error!("[Metadata] {} fetch failed for {}: {:?}", metadata_source, series_name, e);
-            // Non-fatal: don't re-embed stale data for this series; move on to the next one.
-            fail_count += 1;
-            continue;
-        }
-        ok_count += 1;
-
-        // #203 Phase 1: the series' attached volumes (annuals) ride along with its own refresh —
-        // an id-anchored lane per attachment, run AFTER the parent volume so a newly-scanned annual
-        // file is already a row by the time the claim looks for it. Never fatal to the series.
-        crate::attached_volumes::sync_series_attachments(&db, &client, &series_id).await;
-
-        // Write the (now-refreshed) DB values into the series' files: the full-tag ComicInfo.xml
-        // embed (unified on metadata_writer::process_embed_job — no more duplicate 4-tag writer),
-        // or series.json alone while ComicInfo writing is off (#251).
-        match crate::metadata_writer::refresh_files_after_sync(&db, &series_id, write_comicinfo).await {
-            // FIX (comicinfo-embed-logging): this call's (success, fail, json_count) result used to be
-            // discarded entirely on the Ok path -- only the outer Err (a hard query/DB failure) ever
-            // got logged, so a batch that ran fine but embedded 0 of N files (e.g. every file's path
-            // was stale) looked identical in the log to one that embedded all of them.
-            Ok((success, fail, _json_count)) if fail > 0 => {
-                log::warn!("[Metadata] Embed for {} completed with failures: {} succeeded, {} failed.", series_name, success, fail);
-            }
-            Ok(_) => {}
-            Err(e) => {
-                log::error!("[Metadata] Embed failed for {}: {:?}", series_name, e);
-            }
-        }
-
-        if let Err(e) = sqlx::query(&format!(
-            r#"UPDATE "Series" SET "updatedAt" = {now}, "lastMetadataSync" = {now_utc} WHERE id = $1"#,
-            now = db.now_expr(),
-            now_utc = db.now_utc_ts_expr()
-        ))
-            .bind(&series_id)
-            .execute(&db.pool)
-            .await
-        {
-            log::error!("[Metadata] Failed to bump updatedAt for {}: {:?}", series_name, e);
+        let run = run_series_passes(&db, &client, &batch, target, opts, claim).await;
+        tally.add(&run);
+        if let Some(halt) = run.halted {
+            // Mirror Node's METADATA_SYNC batch halt: a ComicVine 429 or Metron FATAL_RATE_LIMIT means
+            // the provider has cut us off, so stop the entire batch to protect our IP instead of
+            // hammering the just-blocked API for every remaining series.
+            log::warn!("[Metadata Sync] Halted batch due to rate limits to protect IP. ({})", halt.message);
+            halted_at = Some(series_idx);
+            halted_rerun = halt.queued_rerun;
+            break;
         }
     }
 
@@ -621,31 +626,365 @@ async fn sync_metadata_attempt(db: Db, series_ids: Option<Vec<String>>, opts: Sy
     // unfinished tail here (delayed, attempt-capped). A retried batch runs the way the original did
     // (retry_options): a halted sweep tail stays incremental, a targeted batch stays full.
     if let Some(idx) = halted_at {
-        match plan_rate_limit_retry(&all_ids, idx, rate_limit_attempt) {
-            Some(retry_ids) => {
-                let attempt = rate_limit_attempt + 1;
-                let retry_db = db.clone();
-                let retry_opts = retry_options(opts);
-                log::info!(
-                    "[Metadata Sync] Re-queuing {} rate-limit-halted series in {}s (attempt {}/{}).",
-                    retry_ids.len(), RATE_LIMIT_RETRY_DELAY_SECS, attempt, MAX_RATE_LIMIT_RETRIES
-                );
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(RATE_LIMIT_RETRY_DELAY_SECS)).await;
-                    if let Err(e) = sync_metadata_attempt_boxed(retry_db, Some(retry_ids), retry_opts, attempt).await {
-                        log::error!("[Metadata Sync] Rate-limit retry attempt {} failed: {:?}", attempt, e);
-                    }
-                });
+        // #275: when the halted series had a re-run queued, that re-run's options are newer than
+        // this batch's (say, a Fix Match with "Write to file" off), so it retries on its own with
+        // them and the batch tail picks up after it. The retry re-reads the series either way.
+        let tail_start = match halted_rerun {
+            Some(rerun) => {
+                schedule_rate_limit_retry(&db, vec![all_ids[idx].clone()], rerun, rate_limit_attempt);
+                idx + 1
             }
-            None => log::warn!(
-                "[Metadata Sync] Rate-limit halt left {} series unfinished and the retry cap ({}) is spent — the scheduled sweep will finish them.",
-                all_ids.len() - idx, MAX_RATE_LIMIT_RETRIES
-            ),
+            None => idx,
+        };
+        if tail_start < all_ids.len() {
+            schedule_rate_limit_retry(&db, all_ids[tail_start..].to_vec(), retry_options(opts), rate_limit_attempt);
         }
     }
 
-    log::info!("[Metadata] Sync batch complete: {} series synced, {} failed.", ok_count, fail_count);
-    Ok(())
+    log::info!("[Metadata] Sync batch complete: {}", tally.summary());
+    Ok(tally)
+}
+
+/// Re-queues rate-limit-halted series after [`RATE_LIMIT_RETRY_DELAY_SECS`] (attempt-capped by
+/// [`plan_rate_limit_retry`]; past the cap the scheduled sweep finishes them).
+fn schedule_rate_limit_retry(db: &Db, ids: Vec<String>, opts: SyncOptions, rate_limit_attempt: u32) {
+    let count = ids.len();
+    match plan_rate_limit_retry(&ids, 0, rate_limit_attempt) {
+        Some(retry_ids) => {
+            let attempt = rate_limit_attempt + 1;
+            let retry_db = db.clone();
+            log::info!(
+                "[Metadata Sync] Re-queuing {} rate-limit-halted series in {}s (attempt {}/{}).",
+                retry_ids.len(), RATE_LIMIT_RETRY_DELAY_SECS, attempt, MAX_RATE_LIMIT_RETRIES
+            );
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(RATE_LIMIT_RETRY_DELAY_SECS)).await;
+                if let Err(e) = sync_metadata_attempt_boxed(retry_db, Some(retry_ids), opts, attempt).await {
+                    log::error!("[Metadata Sync] Rate-limit retry attempt {} failed: {:?}", attempt, e);
+                }
+            });
+        }
+        None => log::warn!(
+            "[Metadata Sync] Rate-limit halt left {} series unfinished and the retry cap ({}) is spent — the scheduled sweep will finish them.",
+            count, MAX_RATE_LIMIT_RETRIES
+        ),
+    }
+}
+
+/// The series select every sync reads its targets through (the batch, and a #275 re-run's fresh
+/// read). hasCustomCover is CAST and lastMetadataSync read via the per-dialect ISO expression —
+/// SQLite's BOOLEAN/DATETIME decltypes have no Any-driver mapping.
+fn series_select_sql(db: &Db) -> String {
+    format!(
+        r#"SELECT id, name, "metadataId", "metadataSource", "folderPath", year, "coverUrl", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover", {last_sync} as "lastMetadataSync" FROM "Series""#,
+        last_sync = db.iso_utc_expr(r#""lastMetadataSync""#)
+    )
+}
+
+/// One series as a sync pass needs it, read through [`series_select_sql`].
+struct SeriesTarget {
+    id: String,
+    name: String,
+    metadata_id: String,
+    metadata_source: String,
+    folder_path: String,
+    year: i32,
+    cover_url: Option<String>,
+    has_custom_cover: bool,
+    /// ISO timestamp of the last successful sync (UTC) — keys incremental fetches. None = never synced.
+    last_sync: Option<String>,
+}
+
+impl SeriesTarget {
+    fn from_row(series: &sqlx::any::AnyRow) -> Self {
+        SeriesTarget {
+            id: series.get("id"),
+            name: series.get("name"),
+            metadata_id: series.get("metadataId"),
+            metadata_source: series.try_get("metadataSource").unwrap_or_else(|_| "COMICVINE".to_string()),
+            folder_path: series.try_get("folderPath").unwrap_or_default(),
+            year: series.try_get("year").unwrap_or(0),
+            cover_url: series.try_get("coverUrl").unwrap_or(None),
+            has_custom_cover: series.try_get::<i64, _>("hasCustomCover").map(|v| v != 0).unwrap_or(false),
+            last_sync: series.try_get("lastMetadataSync").unwrap_or(None),
+        }
+    }
+}
+
+/// A #275 re-run's fresh read: the series by id, through the batch's select and its
+/// `"metadataId" IS NOT NULL` filter. None = gone, or no longer matched.
+async fn load_series_target(db: &Db, series_id: &str) -> anyhow::Result<Option<SeriesTarget>> {
+    let sql = format!(r#"{} WHERE id = $1 AND "metadataId" IS NOT NULL"#, series_select_sql(db));
+    let row = sqlx::query(&sql).bind(series_id).fetch_optional(&db.pool).await?;
+    Ok(row.as_ref().map(SeriesTarget::from_row))
+}
+
+/// The settings a sync batch reads once and every pass shares.
+struct BatchSettings<'a> {
+    cv_api_key: Option<&'a str>,
+    cover_source: &'a str,
+    file_priority: bool,
+    comicinfo_setting: Option<&'a str>,
+    metron_detail_credits: bool,
+}
+
+/// What a claimed series' passes came to: its own pass plus any #275 re-runs.
+struct SeriesRun {
+    /// How the series' last finished pass ended (true = synced) - the one with the current match.
+    /// None when no pass finished (a rate-limit halt on its first).
+    last_pass_synced: Option<bool>,
+    /// #275 re-runs that finished after the series' own pass.
+    reruns: usize,
+    halted: Option<RateLimitHalt>,
+}
+
+/// A sync batch's counts. Each series counts once, by its last finished pass, so a #275 re-run
+/// doesn't read as a second series; re-runs are counted beside it.
+#[derive(Debug, Default, PartialEq)]
+struct BatchTally {
+    synced: usize,
+    failed: usize,
+    reruns: usize,
+}
+
+impl BatchTally {
+    fn add(&mut self, run: &SeriesRun) {
+        match run.last_pass_synced {
+            Some(true) => self.synced += 1,
+            Some(false) => self.failed += 1,
+            None => {}
+        }
+        self.reruns += run.reruns;
+    }
+
+    /// "1 series synced, 0 failed (+1 re-run)." - the re-run note only when there was one.
+    fn summary(&self) -> String {
+        let counts = format!("{} series synced, {} failed", self.synced, self.failed);
+        match self.reruns {
+            0 => format!("{counts}."),
+            1 => format!("{counts} (+1 re-run)."),
+            n => format!("{counts} (+{n} re-runs)."),
+        }
+    }
+}
+
+/// A rate-limit halt, with the re-run the series had queued (rescheduled with its own options).
+struct RateLimitHalt {
+    message: String,
+    queued_rerun: Option<SyncOptions>,
+}
+
+/// Runs a claimed series' pass, then every re-run queued meanwhile (#275), until none is left; the
+/// claim is released on return. A re-run follows a failed fetch too, since the newer trigger may
+/// name a different volume, and each re-run reads the series fresh by id through the batch's select,
+/// so one whose match was cleared meanwhile is skipped.
+async fn run_series_passes(db: &Db, client: &Client, batch: &BatchSettings<'_>, mut target: SeriesTarget, opts: SyncOptions, mut claim: SyncClaim) -> SeriesRun {
+    let mut run = SeriesRun { last_pass_synced: None, reruns: 0, halted: None };
+    let mut pass_opts = opts;
+    let mut rerun_pass = false;
+    'series: loop {
+        match sync_series_pass(db, client, batch, &target, pass_opts, &claim).await {
+            PassOutcome::Synced => run.last_pass_synced = Some(true),
+            PassOutcome::Failed => run.last_pass_synced = Some(false),
+            PassOutcome::RateLimited(message) => {
+                let queued_rerun = rerun_after_halt(pass_opts, rerun_pass, claim.release_with_queued());
+                run.halted = Some(RateLimitHalt { message, queued_rerun });
+                return run;
+            }
+        }
+        if rerun_pass {
+            run.reruns += 1;
+        }
+        loop {
+            let Some(rerun) = claim.next_rerun() else { break 'series };
+            match load_series_target(db, &target.id).await {
+                Ok(Some(fresh)) => {
+                    log::info!("[Metadata] {} was triggered again while syncing — syncing it once more with the current match (#275).", fresh.name);
+                    target = fresh;
+                    pass_opts = rerun;
+                    rerun_pass = true;
+                    continue 'series;
+                }
+                Ok(None) => log::info!("[Metadata] {} is no longer matched — skipping its queued re-run.", target.name),
+                Err(e) => log::error!("[Metadata] Couldn't re-read {} for its queued re-run: {:?}", target.name, e),
+            }
+        }
+    }
+    run
+}
+
+/// What a rate-limit halt reschedules for the halted series on its own: the halted pass's options when
+/// that pass was itself a #275 re-run (so a Fix Match's "Write to file" off survives the halt), merged
+/// with anything queued since; otherwise just the queued re-run, if any (None: the batch tail retries
+/// it with the batch's options).
+fn rerun_after_halt(pass_opts: SyncOptions, rerun_pass: bool, queued: Option<SyncOptions>) -> Option<SyncOptions> {
+    match (rerun_pass, queued) {
+        (true, Some(q)) => Some(merge_rerun(Some(pass_opts), q)),
+        (true, None) => Some(pass_opts),
+        (false, queued) => queued,
+    }
+}
+
+/// How one series pass ended.
+enum PassOutcome {
+    Synced,
+    Failed,
+    /// The provider cut us off (ComicVine 429, Metron FATAL_RATE_LIMIT); the batch halts.
+    RateLimited(String),
+}
+
+/// One sync of one series: the provider fetch, its attached volumes, the files, the timestamp.
+/// `opts` is this pass's own (the batch's, or a #275 re-run's merged options).
+async fn sync_series_pass(db: &Db, client: &Client, batch: &BatchSettings<'_>, target: &SeriesTarget, opts: SyncOptions, claim: &SyncClaim) -> PassOutcome {
+    let series_id = &target.id;
+    let series_name = &target.name;
+    let full_fetch = opts.full_fetch;
+    let run_detail_pass = runs_detail_pass(batch.metron_detail_credits, opts);
+    let write_comicinfo = crate::metadata_writer::writes_comicinfo(batch.comicinfo_setting, opts.write_comicinfo);
+
+    log::info!("Syncing metadata for: {} ({} ID: {})", series_name, target.metadata_source, target.metadata_id);
+
+    claim_before_pairing(db, client, series_id).await;
+
+    let fetch_result: anyhow::Result<i32> = match target.metadata_source.as_str() {
+        "COMICVINE" => match batch.cv_api_key {
+            Some(key) if !key.is_empty() => {
+                fetch_comicvine(
+                    db, client, key, series_id, series_name, &target.metadata_id, &target.folder_path, target.year, target.cover_url.clone(),
+                    full_fetch, target.has_custom_cover, batch.cover_source, batch.file_priority,
+                ).await
+            }
+            Some(_) => {
+                log::warn!("[Metadata] cv_api_key is empty; skipping ComicVine fetch for {}", series_name);
+                Ok(0)
+            }
+            None => {
+                log::warn!("[Metadata] Missing cv_api_key; skipping ComicVine fetch for {}", series_name);
+                Ok(0)
+            }
+        },
+        "METRON" => {
+            fetch_metron(
+                db, client, series_id, series_name, &target.metadata_id, &target.folder_path, target.year, target.cover_url.clone(),
+                target.last_sync.as_deref(), full_fetch, target.has_custom_cover, batch.cover_source, batch.file_priority, run_detail_pass,
+            ).await
+        }
+        other => {
+            log::debug!("[Metadata] No provider fetch for source '{}' ({})", other, series_name);
+            Ok(0)
+        }
+    };
+
+    if let Err(e) = fetch_result {
+        let msg = e.to_string();
+        if msg.contains("FATAL_RATE_LIMIT") || msg.contains("429") {
+            return PassOutcome::RateLimited(msg);
+        }
+        log::error!("[Metadata] {} fetch failed for {}: {:?}", target.metadata_source, series_name, e);
+        // Non-fatal: don't re-embed stale data for this series; move on to the next one.
+        return PassOutcome::Failed;
+    }
+
+    // #203 Phase 1: the series' attached volumes (annuals) ride along with its own refresh —
+    // an id-anchored lane per attachment, run AFTER the parent volume so a newly-scanned annual
+    // file is already a row by the time the claim looks for it. Never fatal to the series.
+    crate::attached_volumes::sync_series_attachments(db, client, series_id).await;
+
+    // #275: a re-run is already queued (say, a Fix Match landed while this pass was fetching the old
+    // volume), and it rewrites the files from the fresh data - so this pass leaves them alone rather
+    // than write the old volume's data into every archive first.
+    if claim.rerun_pending() {
+        log::info!("[Metadata] {} has a newer sync queued — leaving its files for that one.", series_name);
+    } else {
+        // Write the (now-refreshed) DB values into the series' files: the full-tag ComicInfo.xml
+        // embed (unified on metadata_writer::process_embed_job — no more duplicate 4-tag writer),
+        // or series.json alone while ComicInfo writing is off (#251).
+        match crate::metadata_writer::refresh_files_after_sync(db, series_id, write_comicinfo).await {
+            // FIX (comicinfo-embed-logging): this call's (success, fail, json_count) result used to be
+            // discarded entirely on the Ok path -- only the outer Err (a hard query/DB failure) ever
+            // got logged, so a batch that ran fine but embedded 0 of N files (e.g. every file's path
+            // was stale) looked identical in the log to one that embedded all of them.
+            Ok((success, fail, _json_count)) if fail > 0 => {
+                log::warn!("[Metadata] Embed for {} completed with failures: {} succeeded, {} failed.", series_name, success, fail);
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log::error!("[Metadata] Embed failed for {}: {:?}", series_name, e);
+            }
+        }
+    }
+
+    if let Err(e) = sqlx::query(&format!(
+        r#"UPDATE "Series" SET "updatedAt" = {now}, "lastMetadataSync" = {now_utc} WHERE id = $1"#,
+        now = db.now_expr(),
+        now_utc = db.now_utc_ts_expr()
+    ))
+        .bind(series_id)
+        .execute(&db.pool)
+        .await
+    {
+        log::error!("[Metadata] Failed to bump updatedAt for {}: {:?}", series_name, e);
+    }
+    PassOutcome::Synced
+}
+
+/// The ComicVine series UPDATE. `locked` (curated, or file priority): the cover plus blank-fills only;
+/// otherwise the volume's fields land. The one-shot guess only fills a blank (book_type.rs).
+/// Locked binds: cover, remote cover, guess, its source, genres, description, status, id.
+/// Open binds: name, publisher, year, description, cover, status, remote cover, guess, its source, genres, id.
+fn cv_series_update_sql(locked: bool) -> String {
+    use crate::book_type::{set_clauses, BLANK};
+    if locked {
+        format!(
+            r#"UPDATE "Series" SET "coverUrl"=$1,
+               "remoteCoverUrl"=COALESCE($2, "remoteCoverUrl"),
+               {book_type},
+               genres=COALESCE(genres, $5),
+               description=COALESCE(description, $6),
+               status=COALESCE(status, $7)
+               WHERE id=$8"#,
+            book_type = set_clauses(BLANK, 3, 4)
+        )
+    } else {
+        format!(
+            r#"UPDATE "Series" SET name=$1, publisher=$2, year=$3, description=$4, "coverUrl"=$5, status=$6,
+               "remoteCoverUrl"=COALESCE($7, "remoteCoverUrl"),
+               {book_type},
+               genres=COALESCE($10, genres)
+               WHERE id=$11"#,
+            book_type = set_clauses(BLANK, 8, 9)
+        )
+    }
+}
+
+/// The Metron series UPDATE, shaped like cv_series_update_sql, with universe. series_type is evidence:
+/// it also replaces a Print nobody chose (book_type.rs).
+/// Locked binds: cover, universe, remote cover, book type, its source, genres, description, status, id.
+/// Open binds: name, publisher, year, description, cover, status, universe, remote cover, book type,
+/// its source, genres, id.
+fn metron_series_update_sql(locked: bool) -> String {
+    use crate::book_type::{set_clauses, EVIDENCE_MAY_REPLACE};
+    if locked {
+        format!(
+            r#"UPDATE "Series" SET "coverUrl"=$1, universe=COALESCE($2, universe),
+               "remoteCoverUrl"=COALESCE($3, "remoteCoverUrl"),
+               {book_type},
+               genres=COALESCE(genres, $6),
+               description=COALESCE(description, $7),
+               status=COALESCE(status, $8)
+               WHERE id=$9"#,
+            book_type = set_clauses(EVIDENCE_MAY_REPLACE, 4, 5)
+        )
+    } else {
+        format!(
+            r#"UPDATE "Series" SET name=$1, publisher=$2, year=$3, description=$4, "coverUrl"=$5, status=$6, universe=COALESCE($7, universe),
+               "remoteCoverUrl"=COALESCE($8, "remoteCoverUrl"),
+               {book_type},
+               genres=COALESCE($11, genres)
+               WHERE id=$12"#,
+            book_type = set_clauses(EVIDENCE_MAY_REPLACE, 9, 10)
+        )
+    }
 }
 
 /// True when a series was manually curated in the metadata editor — auto-sync must then leave its
@@ -748,21 +1087,17 @@ async fn fetch_comicvine(
     // coverUrl becomes a local path. The bookType heuristic only fills a blank (never clobbers
     // a manual categorization). Parity with metadata-fetcher.ts (beta.032-034).
     // A manually curated series keeps its narrative fields; only the cover + blank-fills update.
+    // The guess only fills a blank and records that it is one (book_type.rs), so a file's <Format> or
+    // Metron may still replace it.
+    let guess_source = crate::book_type::source_for(guessed_book_type, "GUESS");
     let update_res = if series_is_locked(db, series_id).await || file_priority {
         // Locked OR file-priority: narrative fields stay as the files/admin set them; the cover and
         // blank-fills (incl. description/status, which the files may not have carried) still apply.
-        sqlx::query(
-            r#"UPDATE "Series" SET "coverUrl"=$1,
-               "remoteCoverUrl"=COALESCE($2, "remoteCoverUrl"),
-               "bookType"=COALESCE("bookType", $3),
-               genres=COALESCE(genres, $4),
-               description=COALESCE(description, $5),
-               status=COALESCE(status, $6)
-               WHERE id=$7"#,
-        )
+        sqlx::query(&cv_series_update_sql(true))
         .bind(&final_cover)
         .bind(&image_url)
         .bind(guessed_book_type)
+        .bind(guess_source)
         .bind(&vol_genres_json)
         .bind(&description)
         .bind(status)
@@ -770,13 +1105,7 @@ async fn fetch_comicvine(
         .execute(&db.pool)
         .await
     } else {
-        sqlx::query(
-            r#"UPDATE "Series" SET name=$1, publisher=$2, year=$3, description=$4, "coverUrl"=$5, status=$6,
-               "remoteCoverUrl"=COALESCE($7, "remoteCoverUrl"),
-               "bookType"=COALESCE("bookType", $8),
-               genres=COALESCE($9, genres)
-               WHERE id=$10"#,
-        )
+        sqlx::query(&cv_series_update_sql(false))
         .bind(&name)
         .bind(&publisher)
         .bind(year)
@@ -785,6 +1114,7 @@ async fn fetch_comicvine(
         .bind(status)
         .bind(&image_url)
         .bind(guessed_book_type)
+        .bind(guess_source)
         .bind(&vol_genres_json)
         .bind(series_id)
         .execute(&db.pool)
@@ -844,6 +1174,8 @@ async fn fetch_comicvine(
     // guards the same-page dup case, where the fresh row isn't in the snapshot yet.
     let mut claimed: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut inserted_nums: Vec<String> = Vec::new();
+    // #275: every issue id the volume lists, across the pages, for the unlink after the walk.
+    let mut listed_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     while offset < total_results && loop_count < 20 {
         log::debug!("[Metadata Fetcher Debug] Fetching issues for volume {} (Offset: {}, Limit: 100)", metadata_id, offset);
@@ -927,6 +1259,7 @@ async fn fetch_comicvine(
         let page_cv_ids: Vec<String> = cv_issues.iter()
             .filter_map(|i| i["id"].as_i64().map(|n| n.to_string()))
             .collect();
+        listed_ids.extend(page_cv_ids.iter().cloned());
         let mut by_cv: std::collections::HashMap<String, sqlx::any::AnyRow> = std::collections::HashMap::new();
         let rows = cross_series_candidates(
             db, series_id, "COMICVINE",
@@ -1122,6 +1455,14 @@ async fn fetch_comicvine(
         tokio::time::sleep(Duration::from_secs(3)).await;
     }
 
+    // #275: with the whole volume listed, a file-backed row an earlier match left holding another
+    // volume's issue goes back to unmatched. A failed unlink never fails the sync.
+    if listing_is_complete(listed_ids.len(), total_results as i64, offset >= total_results) {
+        if let Err(e) = unlink_unlisted_run_rows(db, series_id, series_name, "COMICVINE", &listed_ids).await {
+            log::warn!("[Metadata] Couldn't unlink {}'s rows left from an earlier match: {:?}", series_name, e);
+        }
+    }
+
     // "Ended" after the admin-configured inactivity window (only if not already flagged by end_year).
     if status != "Ended" && latest_date_ms > 0 {
         if let Some((cutoff_ms, months)) = get_series_ended_cutoff(db).await {
@@ -1304,36 +1645,24 @@ async fn fetch_metron(
     // yields None, so the COALESCE writes below leave the existing column untouched.
     let series_genres_json = names_json(&series_data, "genres");
 
-    // Metron's series_type is authoritative for the Mylar booktype, but never clobber a manual one.
+    // Metron's series_type is evidence for the Mylar booktype: it fills a blank and replaces a Print
+    // nobody chose, never the admin's choice (book_type.rs).
     let book_type = map_series_type(&series_data["series_type"]);
+    let book_type_source = crate::book_type::source_for(book_type, "METRON");
 
     if !series_unchanged {
     let final_cover = resolve_cover(client, cover_remote.as_deref(), folder_path, current_cover, has_custom_cover, cover_source).await;
 
     // A manually curated series keeps its narrative fields; only the cover + blank-fills update.
     let update_res = if series_is_locked(db, series_id).await || file_priority {
-        sqlx::query(
-            r#"UPDATE "Series" SET "coverUrl"=$1, universe=COALESCE($2, universe),
-               "remoteCoverUrl"=COALESCE($3, "remoteCoverUrl"),
-               "bookType"=COALESCE("bookType", $4),
-               genres=COALESCE(genres, $5),
-               description=COALESCE(description, $6),
-               status=COALESCE(status, $7)
-               WHERE id=$8"#,
-        )
-        .bind(&final_cover).bind(&universe).bind(&cover_remote).bind(book_type).bind(&series_genres_json)
+        sqlx::query(&metron_series_update_sql(true))
+        .bind(&final_cover).bind(&universe).bind(&cover_remote).bind(book_type).bind(book_type_source).bind(&series_genres_json)
         .bind(&description).bind(status_str).bind(series_id)
         .execute(&db.pool).await
     } else {
-        sqlx::query(
-            r#"UPDATE "Series" SET name=$1, publisher=$2, year=$3, description=$4, "coverUrl"=$5, status=$6, universe=COALESCE($7, universe),
-               "remoteCoverUrl"=COALESCE($8, "remoteCoverUrl"),
-               "bookType"=COALESCE("bookType", $9),
-               genres=COALESCE($10, genres)
-               WHERE id=$11"#,
-        )
+        sqlx::query(&metron_series_update_sql(false))
         .bind(&name).bind(&publisher).bind(year).bind(&description).bind(&final_cover).bind(status_str).bind(&universe)
-        .bind(&cover_remote).bind(book_type).bind(&series_genres_json).bind(series_id)
+        .bind(&cover_remote).bind(book_type).bind(book_type_source).bind(&series_genres_json).bind(series_id)
         .execute(&db.pool).await
     };
     if let Err(e) = update_res {
@@ -1572,6 +1901,17 @@ async fn fetch_metron(
             log::error!("[Metadata] Failed to upsert Metron issue #{} for {}: {:?}", issue_num, series_name, e);
         } else {
             synced_count += 1;
+        }
+    }
+
+    // #275: a full walk (not a modified_gt top-up) lists the whole series; with it, a file-backed row
+    // an earlier match left holding another series' issue goes back to unmatched. A 304 on the series
+    // detail carries no issue_count, so the walk's own count stands in. Never fails the sync.
+    let listed_meta_ids: std::collections::HashSet<String> = all_meta_ids.iter().cloned().collect();
+    let reported_total = if metron_total > 0 { metron_total } else { listed_meta_ids.len() as i64 };
+    if listing_is_complete(listed_meta_ids.len(), reported_total, !incremental) {
+        if let Err(e) = unlink_unlisted_run_rows(db, series_id, series_name, "METRON", &listed_meta_ids).await {
+            log::warn!("[Metadata] Couldn't unlink {}'s rows left from an earlier match: {:?}", series_name, e);
         }
     }
 
@@ -1971,9 +2311,11 @@ pub(crate) fn resolve_pair_target(
         return PairTarget::Update { row_id: rid.clone(), heal_id: false, cross_series: false };
     }
     // 2. Number match — the heal path. heal_id when the stored id differs (or is absent/unmatched).
-    if let Some((rid, _, mid)) = in_series.iter().find(|(rid, num, _)| {
-        is_same_issue(num, provider_num) && !claimed.contains(rid)
-    }) {
+    //    #275 (Ark-M): when rows share the number, an unlinked one (no id, or a scan's `unmatched_*`)
+    //    goes first. A row holding another real id is a leftover of an earlier match; taking it
+    //    gave the leftover's file this issue and left the run's own file unmatched.
+    let by_number = || in_series.iter().filter(|(rid, num, _)| is_same_issue(num, provider_num) && !claimed.contains(rid));
+    if let Some((rid, _, mid)) = by_number().find(|(_, _, mid)| !holds_provider_id(mid.as_deref())).or_else(|| by_number().next()) {
         let heal = mid.as_deref() != Some(provider_id);
         return PairTarget::Update { row_id: rid.clone(), heal_id: heal, cross_series: false };
     }
@@ -1988,6 +2330,77 @@ pub(crate) fn resolve_pair_target(
         }
     }
     PairTarget::Insert
+}
+
+/// A row's stored metadataId is a real provider issue id: not missing, not a scan's `unmatched_*`.
+pub(crate) fn holds_provider_id(mid: Option<&str>) -> bool {
+    mid.map(str::trim).is_some_and(|m| !m.is_empty() && !m.starts_with("unmatched_"))
+}
+
+/// #275: a provider listing is the whole volume only when the walk reached its end and holds at
+/// least the issue count the provider reported. Anything less (the 20-page cap, a short page, an
+/// empty answer) is no evidence that a row's id isn't in the volume.
+pub(crate) fn listing_is_complete(listed: usize, reported_total: i64, walked_to_end: bool) -> bool {
+    walked_to_end && reported_total > 0 && listed as i64 >= reported_total
+}
+
+/// #275 (Ark-M, CaptainEpix): after a COMPLETE listing of the series' own volume, a run row that
+/// still holds a provider id the volume doesn't list is a leftover of an earlier match. Matched to
+/// "Absolute Batman: Ark-M" first and fixed to "Absolute Batman (2024)", the Ark-M file kept Ark-M's
+/// issue and title as a second #1 for good: the number-anchored pairing never reaches a row whose
+/// number another row already took, and nothing else unlinks it. Its file stays; the row becomes an
+/// unmatched placeholder again, as a scan leaves it (a fresh `unmatched_` id, the series' own source,
+/// the provider's text, cover and credits cleared, its release date kept). Left alone: a locked row,
+/// a row with no file (a WANTED placeholder), annuals and this series' attached lanes (run_rows
+/// leaves those out). A row unlinked by mistake heals by number on the next sync, now that an
+/// unlinked row is the first a number goes to. Twin: unlinkUnlistedRunRows (metadata-fetcher.ts).
+pub(crate) async fn unlink_unlisted_run_rows(
+    db: &Db,
+    series_id: &str,
+    series_name: &str,
+    source: &str,
+    listed: &std::collections::HashSet<String>,
+) -> anyhow::Result<u64> {
+    let rows = run_rows(
+        db,
+        series_id,
+        r#"id, number, "metadataId", "metadataSource", "filePath", "coverUrl",
+           CAST("hasCustomMetadata" AS INTEGER) AS "hasCustomMetadata", CAST("hasCustomCover" AS INTEGER) AS "hasCustomCover""#,
+    )
+    .await?;
+    let mut unlinked = 0u64;
+    for r in &rows {
+        let mid: Option<String> = r.try_get("metadataId").unwrap_or(None);
+        let row_source: Option<String> = r.try_get("metadataSource").unwrap_or(None);
+        let has_file = r.try_get::<Option<String>, _>("filePath").unwrap_or(None).is_some_and(|p| !p.trim().is_empty());
+        let locked = r.try_get::<i64, _>("hasCustomMetadata").map(|v| v != 0).unwrap_or(false);
+        let Some(old_id) = mid.filter(|m| holds_provider_id(Some(m))) else { continue };
+        if !has_file || locked || (row_source.as_deref() == Some(source) && listed.contains(old_id.trim())) {
+            continue;
+        }
+        let custom_cover = r.try_get::<i64, _>("hasCustomCover").map(|v| v != 0).unwrap_or(false);
+        let cover: Option<String> = if custom_cover { r.try_get("coverUrl").unwrap_or(None) } else { None };
+        let row_id: String = r.get("id");
+        let number: String = r.try_get("number").unwrap_or_default();
+        sqlx::query(
+            r#"UPDATE "Issue" SET "metadataId"=$1, "metadataSource"=$2, "matchState"='UNMATCHED', name=NULL, description=NULL,
+                   "coverUrl"=$3, genres=NULL, writers=NULL, artists=NULL, "coverArtists"=NULL, colorists=NULL, letterers=NULL,
+                   characters=NULL, teams=NULL, locations=NULL, "storyArcs"=NULL, inker=NULL, editor=NULL, translator=NULL
+               WHERE id=$4"#,
+        )
+        .bind(format!("unmatched_{}", uuid::Uuid::new_v4()))
+        .bind(source)
+        .bind(cover)
+        .bind(&row_id)
+        .execute(&db.pool)
+        .await?;
+        unlinked += 1;
+        log::warn!(
+            "[Metadata] Unlinked issue #{} of {}: it still held {} issue {}, which this volume doesn't list (left from an earlier match). Its file stays, as an unmatched issue (#275).",
+            number, series_name, row_source.as_deref().unwrap_or("?"), old_id
+        );
+    }
+    Ok(unlinked)
 }
 
 /// ComicVine signals its velocity/burst block with HTTP 420 (not 429) -- a separate throttle from
@@ -2325,15 +2738,96 @@ mod tests {
 
     #[test]
     fn sync_claim_blocks_second_acquire_until_dropped() {
-        let claim = SyncClaim::try_acquire("claim-test-194");
+        let claim = SyncClaim::acquire_or_queue("claim-test-194", None);
         assert!(claim.is_some());
         // A second trigger while the first is in flight is refused…
-        assert!(SyncClaim::try_acquire("claim-test-194").is_none());
+        assert!(SyncClaim::acquire_or_queue("claim-test-194", None).is_none());
         // …an unrelated series is unaffected…
-        assert!(SyncClaim::try_acquire("claim-test-other").is_some());
+        assert!(SyncClaim::acquire_or_queue("claim-test-other", None).is_some());
         // …and dropping the claim frees the series for the next legitimate sync.
         drop(claim);
-        assert!(SyncClaim::try_acquire("claim-test-194").is_some());
+        assert!(SyncClaim::acquire_or_queue("claim-test-194", None).is_some());
+    }
+
+    // ==== Issue #275: a refused trigger isn't always redundant - after a re-match it carries the
+    // new volume. A targeted trigger queues one re-run for the claim holder instead of being dropped. ====
+
+    const TARGETED: SyncOptions = SyncOptions { full_fetch: true, fetch_credits: false, write_comicinfo: None };
+
+    #[test]
+    fn a_trigger_during_a_sync_gives_exactly_one_rerun() {
+        let mut claim = SyncClaim::acquire_or_queue("claim-test-275-one", None).expect("first trigger claims");
+        assert!(!claim.rerun_pending());
+        let fix_match = SyncOptions { write_comicinfo: Some(false), ..TARGETED };
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-one", Some(fix_match)).is_none(), "still never two at once (#194)");
+        assert!(claim.rerun_pending());
+        assert_eq!(claim.next_rerun(), Some(fix_match), "the queued re-run, with that trigger's options");
+        // The re-run runs under the same claim: a trigger now still queues rather than starting a second sync.
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-one", None).is_none());
+        assert_eq!(claim.next_rerun(), None, "nothing more was queued: the pass ends and the claim is released");
+        assert_eq!(claim.next_rerun(), None, "and stays released");
+        let next = SyncClaim::acquire_or_queue("claim-test-275-one", Some(TARGETED));
+        assert!(next.is_some(), "a trigger after the last pass claims the series itself");
+        drop(claim);
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-one", None).is_none(), "the old claim's drop leaves the new one alone");
+    }
+
+    #[test]
+    fn several_triggers_during_a_sync_still_give_one_rerun() {
+        let mut claim = SyncClaim::acquire_or_queue("claim-test-275-many", None).expect("claims");
+        for _ in 0..3 {
+            assert!(SyncClaim::acquire_or_queue("claim-test-275-many", Some(TARGETED)).is_none());
+        }
+        assert_eq!(claim.next_rerun(), Some(TARGETED));
+        assert_eq!(claim.next_rerun(), None);
+    }
+
+    #[test]
+    fn a_sweep_trigger_skips_without_queueing_a_rerun() {
+        let mut claim = SyncClaim::acquire_or_queue("claim-test-275-sweep", None).expect("claims");
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-sweep", None).is_none());
+        assert!(!claim.rerun_pending());
+        assert_eq!(claim.next_rerun(), None);
+    }
+
+    #[test]
+    fn queued_reruns_merge_their_options() {
+        let credits = SyncOptions { fetch_credits: true, write_comicinfo: Some(true), ..TARGETED };
+        let write_off = SyncOptions { write_comicinfo: Some(false), ..TARGETED };
+        let no_choice = SyncOptions { full_fetch: false, write_comicinfo: None, ..TARGETED };
+        // Credits or a full fetch if any trigger asked; the newest write-to-file choice wins...
+        let merged = merge_rerun(Some(credits), write_off);
+        assert_eq!(merged, SyncOptions { full_fetch: true, fetch_credits: true, write_comicinfo: Some(false) });
+        // ...and a later trigger with no choice of its own doesn't erase it.
+        assert_eq!(merge_rerun(Some(merged), no_choice), merged);
+        assert_eq!(merge_rerun(None, no_choice), no_choice, "the first queued trigger is taken as is");
+
+        // The same through the claim.
+        let mut claim = SyncClaim::acquire_or_queue("claim-test-275-merge", None).expect("claims");
+        for trigger in [credits, write_off, no_choice] {
+            assert!(SyncClaim::acquire_or_queue("claim-test-275-merge", Some(trigger)).is_none());
+        }
+        assert_eq!(claim.next_rerun(), Some(merged));
+    }
+
+    #[test]
+    fn a_rate_limit_halt_hands_back_the_queued_rerun_and_releases() {
+        let claim = SyncClaim::acquire_or_queue("claim-test-275-halt", None).expect("claims");
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-halt", Some(TARGETED)).is_none());
+        assert_eq!(claim.release_with_queued(), Some(TARGETED));
+        assert!(SyncClaim::acquire_or_queue("claim-test-275-halt", None).is_some(), "released");
+    }
+
+    #[test]
+    fn a_halt_during_a_rerun_keeps_that_reruns_options() {
+        let write_off = SyncOptions { write_comicinfo: Some(false), ..TARGETED };
+        let credits = SyncOptions { fetch_credits: true, ..TARGETED };
+        // The halted pass was the batch's own: only a queued re-run is rescheduled on its own.
+        assert_eq!(rerun_after_halt(TARGETED, false, None), None);
+        assert_eq!(rerun_after_halt(TARGETED, false, Some(write_off)), Some(write_off));
+        // The halted pass was a re-run: its options survive, merged with anything queued since.
+        assert_eq!(rerun_after_halt(write_off, true, None), Some(write_off));
+        assert_eq!(rerun_after_halt(write_off, true, Some(credits)), Some(SyncOptions { fetch_credits: true, write_comicinfo: Some(false), ..TARGETED }));
     }
 
     // ==== Library-aware recommendations (Beta A): volume-level credits. The parser rules are the
@@ -2657,6 +3151,169 @@ mod tests {
             resolve_pair_target("819000", "1", &rows, Some(("other", "4")), &Default::default()),
             PairTarget::Insert
         );
+    }
+
+    // #275 (Ark-M, CaptainEpix): a folder first matched to "Absolute Batman: Ark-M", then fixed to
+    // "Absolute Batman (2024)". Two rows are #1: the Ark-M file, still holding Ark-M's issue, and the
+    // run's own 001, still a scan placeholder. The run's #1 goes to the placeholder, in either order.
+    #[test]
+    fn pairing_gives_a_shared_number_to_the_unlinked_row_first() {
+        let none: std::collections::HashSet<String> = Default::default();
+        for rows in [
+            snap(&[("arkm", "1", Some("1151955")), ("run1", "001", Some("unmatched_ab12"))]),
+            snap(&[("run1", "001", Some("unmatched_ab12")), ("arkm", "1", Some("1151955"))]),
+        ] {
+            assert_eq!(
+                resolve_pair_target("900001", "1", &rows, None, &none),
+                PairTarget::Update { row_id: "run1".into(), heal_id: true, cross_series: false },
+                "{rows:?}"
+            );
+        }
+        // A row with no id at all counts as unlinked too.
+        let rows = snap(&[("arkm", "1", Some("1151955")), ("bare", "1", None)]);
+        assert_eq!(
+            resolve_pair_target("900001", "1", &rows, None, &none),
+            PairTarget::Update { row_id: "bare".into(), heal_id: true, cross_series: false }
+        );
+        // With the placeholder already claimed, the leftover is still the number's row (one write per
+        // row; the unlink after the listing decides about it).
+        let mut claimed = std::collections::HashSet::new();
+        claimed.insert("run1".to_string());
+        let rows = snap(&[("arkm", "1", Some("1151955")), ("run1", "1", Some("unmatched_ab12"))]);
+        assert_eq!(
+            resolve_pair_target("900002", "1", &rows, None, &claimed),
+            PairTarget::Update { row_id: "arkm".into(), heal_id: true, cross_series: false }
+        );
+        // The row already holding THIS id still wins outright (step 1).
+        let rows = snap(&[("bare", "1", None), ("run1", "1", Some("900001"))]);
+        assert_eq!(
+            resolve_pair_target("900001", "1", &rows, None, &none),
+            PairTarget::Update { row_id: "run1".into(), heal_id: false, cross_series: false }
+        );
+    }
+
+    #[test]
+    fn holds_provider_id_is_a_real_id_only() {
+        assert!(holds_provider_id(Some("1151955")));
+        assert!(!holds_provider_id(Some("unmatched_ab12")));
+        assert!(!holds_provider_id(Some("  ")));
+        assert!(!holds_provider_id(None));
+    }
+
+    // #275: rows are unlinked only after a listing that walked the whole volume and holds what the
+    // provider says it has. A capped walk (20 pages), a short page or an empty answer unlinks nothing.
+    #[test]
+    fn only_a_complete_listing_can_unlink() {
+        assert!(listing_is_complete(25, 25, true));
+        assert!(listing_is_complete(26, 25, true), "more than the count (a new issue) is still complete");
+        assert!(!listing_is_complete(25, 25, false), "stopped before the end (the page cap)");
+        assert!(!listing_is_complete(24, 25, true), "a page came back short");
+        assert!(!listing_is_complete(0, 0, true), "nothing listed is never a reason to unlink");
+        assert!(!listing_is_complete(3, 0, true), "no count to check against");
+    }
+
+    #[tokio::test]
+    async fn a_complete_listing_unlinks_the_old_volumes_file_backed_rows() {
+        let base = std::env::temp_dir().join(format!("omnibus_md275u_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("md.db");
+        std::fs::File::create(&db_file).unwrap();
+        let db = Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        sqlx::query(
+            r#"CREATE TABLE "Issue" ("id" TEXT NOT NULL PRIMARY KEY, "seriesId" TEXT NOT NULL, "number" TEXT NOT NULL,
+                "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, "metadataId" TEXT,
+                "metadataSource" TEXT NOT NULL DEFAULT 'COMICVINE', "matchState" TEXT DEFAULT 'UNMATCHED', "status" TEXT NOT NULL DEFAULT 'WANTED',
+                "filePath" TEXT, "hasCustomMetadata" BOOLEAN NOT NULL DEFAULT false, "hasCustomCover" BOOLEAN NOT NULL DEFAULT false,
+                "name" TEXT, "description" TEXT, "releaseDate" TEXT, "coverUrl" TEXT, "genres" TEXT, "writers" TEXT, "artists" TEXT,
+                "coverArtists" TEXT, "colorists" TEXT, "letterers" TEXT, "characters" TEXT, "teams" TEXT, "locations" TEXT,
+                "storyArcs" TEXT, "inker" TEXT, "editor" TEXT, "translator" TEXT)"#,
+        )
+        .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"CREATE TABLE "AttachedVolume" ("id" TEXT NOT NULL PRIMARY KEY, "seriesId" TEXT NOT NULL)"#)
+            .execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId") VALUES ('att_sp', 'ab')"#)
+            .execute(&db.pool).await.unwrap();
+        let dir = "/lib/DC Comics/Absolute Batman (2024)";
+        // (id, series, number, metadataId, source, file, locked, custom cover, annual, lane)
+        type Seed = (&'static str, &'static str, &'static str, &'static str, &'static str, Option<&'static str>, bool, bool, bool, Option<&'static str>);
+        let rows: [Seed; 10] = [
+            ("arkm", "ab", "1", "1151955", "COMICVINE", Some("Absolute Batman - Ark M 001 (2026).cbz"), false, false, false, None),
+            ("run1", "ab", "1", "900001", "COMICVINE", Some("Absolute Batman 001 (2024).cbz"), false, false, false, None),
+            ("metron", "ab", "3", "900003", "METRON", Some("Absolute Batman 003 (2024).cbz"), false, false, false, None),
+            ("covered", "ab", "0", "800000", "COMICVINE", Some("Absolute Batman 000 (2024).cbz"), false, true, false, None),
+            ("locked", "ab", "2", "800002", "COMICVINE", Some("Absolute Batman 002 (2024).cbz"), true, false, false, None),
+            ("skel30", "ab", "30", "800030", "COMICVINE", None, false, false, false, None),
+            ("placeholder", "ab", "4", "unmatched_zz", "COMICVINE", Some("Absolute Batman 004 (2024).cbz"), false, false, false, None),
+            ("annual", "ab", "1", "700001", "COMICVINE", Some("Absolute Batman Annual 001.cbz"), false, false, true, None),
+            ("lane", "ab", "1", "1151955", "COMICVINE", Some("Absolute Batman Ark-M #001 (2026).cbz"), false, false, false, Some("att_sp")),
+            ("elsewhere", "other", "1", "1151955", "COMICVINE", Some("Ark-M 001.cbz"), false, false, false, None),
+        ];
+        for (id, series, number, mid, source, file, locked, covered, annual, lane) in rows {
+            sqlx::query(&format!(
+                r#"INSERT INTO "Issue" (id, "seriesId", number, "metadataId", "metadataSource", "matchState", status, "filePath",
+                       "hasCustomMetadata", "hasCustomCover", "isAnnual", "attachedVolumeId",
+                       name, description, "releaseDate", "coverUrl", genres, writers, artists, characters, "storyArcs")
+                   VALUES ($1, $2, $3, $4, $5, 'MATCHED', $6, $7, {}, {}, {}, $8,
+                       'Old Title', 'Old text.', '2026-01-07', $9, '["Super-Hero"]', '["Old Writer"]', '["Old Artist"]', '["Old Hero"]', '["Old Arc"]')"#,
+                if locked { "true" } else { "false" }, if covered { "true" } else { "false" }, if annual { "true" } else { "false" },
+            ))
+            .bind(id).bind(series).bind(number).bind(mid).bind(source)
+            .bind(if file.is_some() { "DOWNLOADED" } else { "WANTED" })
+            .bind(file.map(|f| format!("{dir}/{f}")))
+            .bind(lane)
+            .bind(if covered { "/api/uploads/issue-covers/covered.jpg" } else { "https://cv.example/old.jpg" })
+            .execute(&db.pool).await.unwrap();
+        }
+
+        let listed: std::collections::HashSet<String> = ["900001", "900003"].iter().map(|s| s.to_string()).collect();
+        let unlinked = unlink_unlisted_run_rows(&db, "ab", "Absolute Batman", "COMICVINE", &listed).await.unwrap();
+        assert_eq!(unlinked, 3, "the Ark-M file, the row with its own cover, and the other provider's row");
+
+        let row = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                sqlx::query(r#"SELECT "metadataId", "metadataSource", "matchState", status, "filePath", name, description, "releaseDate",
+                                      "coverUrl", genres, writers, artists, characters, "storyArcs" FROM "Issue" WHERE id = $1"#)
+                    .bind(id).fetch_one(&db.pool).await.unwrap()
+            }
+        };
+        let col = |r: &sqlx::any::AnyRow, c: &str| r.try_get::<Option<String>, _>(c).unwrap();
+
+        // The Ark-M file is an unmatched #1 again: its file and date stay, Ark-M's fields are gone.
+        let arkm = row("arkm").await;
+        assert!(col(&arkm, "metadataId").unwrap().starts_with("unmatched_"), "{:?}", col(&arkm, "metadataId"));
+        assert_eq!(col(&arkm, "matchState").as_deref(), Some("UNMATCHED"));
+        assert_eq!(col(&arkm, "metadataSource").as_deref(), Some("COMICVINE"));
+        assert_eq!(col(&arkm, "status").as_deref(), Some("DOWNLOADED"));
+        assert_eq!(col(&arkm, "filePath"), Some(format!("{dir}/Absolute Batman - Ark M 001 (2026).cbz")));
+        assert_eq!(col(&arkm, "releaseDate").as_deref(), Some("2026-01-07"));
+        for c in ["name", "description", "coverUrl", "genres", "writers", "artists", "characters", "storyArcs"] {
+            assert_eq!(col(&arkm, c), None, "{c} cleared");
+        }
+        // Each unlinked row gets its own placeholder id.
+        let metron = row("metron").await;
+        assert!(col(&metron, "metadataId").unwrap().starts_with("unmatched_"));
+        assert_ne!(col(&metron, "metadataId"), col(&arkm, "metadataId"));
+        assert_eq!(col(&metron, "metadataSource").as_deref(), Some("COMICVINE"), "the series' own source, like a scan's placeholder");
+        // A custom cover survives, as it survives every sync.
+        let covered = row("covered").await;
+        assert!(col(&covered, "metadataId").unwrap().starts_with("unmatched_"));
+        assert_eq!(col(&covered, "coverUrl").as_deref(), Some("/api/uploads/issue-covers/covered.jpg"));
+
+        // Untouched: the listed row, a locked row, a row with no file, a placeholder, an annual, the
+        // Special's lane book, and another series' row.
+        for (id, mid) in [("run1", "900001"), ("locked", "800002"), ("skel30", "800030"), ("placeholder", "unmatched_zz"),
+                          ("annual", "700001"), ("lane", "1151955"), ("elsewhere", "1151955")] {
+            let r = row(id).await;
+            assert_eq!(col(&r, "metadataId").as_deref(), Some(mid), "{id}");
+            assert_eq!(col(&r, "name").as_deref(), Some("Old Title"), "{id}");
+            assert_eq!(col(&r, "matchState").as_deref(), Some("MATCHED"), "{id}");
+        }
+
+        // A second pass has nothing left to do.
+        assert_eq!(unlink_unlisted_run_rows(&db, "ab", "Absolute Batman", "COMICVINE", &listed).await.unwrap(), 0);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     // ==== Issue #179: per-issue credits/appearances from the ComicVine ISSUE LIST response. ====
@@ -3022,31 +3679,29 @@ mod tests {
             "a hand-edited issue keeps its date whatever else holds");
     }
 
-    // #251: with "Write metadata to ComicInfo.xml" off, only the Edit Metadata dialog held back -
-    // every series sync still rewrote the archives. A LOCAL series skips the provider fetch, so this
-    // drives the real sync end to end with no network: the setting, an edit's own choice, the file
-    // step and the lastMetadataSync bump.
-    #[tokio::test]
-    async fn a_sync_leaves_the_archives_alone_while_comicinfo_writing_is_off() {
-        use std::io::{Read as _, Write as _};
-        let base = std::env::temp_dir().join(format!("omnibus_sync_251_{}", std::process::id()));
+    /// A LOCAL series `s{tag}` (one archive, `i{tag}`, with no ComicInfo.xml) in a file-backed SQLite
+    /// with the columns a sync reads. A LOCAL series skips the provider fetch, so tests drive the real
+    /// sync with no network (#251, #275). The tag keeps parallel tests off each other's sync claims.
+    struct LocalSyncFixture {
+        db: Db,
+        base: std::path::PathBuf,
+        folder: std::path::PathBuf,
+        cbz: std::path::PathBuf,
+    }
+
+    async fn local_sync_fixture(tag: &str) -> LocalSyncFixture {
+        use std::io::Write as _;
+        let base = std::env::temp_dir().join(format!("omnibus_sync_{}_{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let folder = base.join("Saga (2012)");
         std::fs::create_dir_all(&folder).unwrap();
         let cbz = folder.join("Saga 001.cbz");
         {
             let mut zw = zip::ZipWriter::new(std::fs::File::create(&cbz).unwrap());
-            zw.start_file("01.jpg", zip::write::FileOptions::default()).unwrap();
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
             zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
             zw.finish().unwrap();
         }
-        let comicinfo = |p: &std::path::Path| -> Option<String> {
-            let mut za = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
-            let mut entry = za.by_name("ComicInfo.xml").ok()?;
-            let mut xml = String::new();
-            entry.read_to_string(&mut xml).unwrap();
-            Some(xml)
-        };
 
         let db_file = base.join("sync.db");
         std::fs::File::create(&db_file).unwrap();
@@ -3087,12 +3742,33 @@ mod tests {
         }
         sqlx::query(
             r#"INSERT INTO "Series" (id, name, publisher, year, "folderPath", "metadataId", "metadataSource", status)
-               VALUES ('s251', 'Saga', 'Image', 2012, $1, 'local-1', 'LOCAL', 'Ongoing')"#,
-        ).bind(folder.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+               VALUES ($2, 'Saga', 'Image', 2012, $1, 'local-1', 'LOCAL', 'Ongoing')"#,
+        ).bind(folder.to_string_lossy().replace('\\', "/")).bind(format!("s{tag}")).execute(&db.pool).await.unwrap();
         sqlx::query(
             r#"INSERT INTO "Issue" (id, "seriesId", "filePath", number, name, "metadataSource")
-               VALUES ('i251', 's251', $1, '1', 'Chapter One', 'LOCAL')"#,
-        ).bind(cbz.to_string_lossy().replace('\\', "/")).execute(&db.pool).await.unwrap();
+               VALUES ($2, $3, $1, '1', 'Chapter One', 'LOCAL')"#,
+        ).bind(cbz.to_string_lossy().replace('\\', "/")).bind(format!("i{tag}")).bind(format!("s{tag}")).execute(&db.pool).await.unwrap();
+        LocalSyncFixture { db, base, folder, cbz }
+    }
+
+    /// The archive's ComicInfo.xml, if it has one.
+    fn comicinfo_of(p: &std::path::Path) -> Option<String> {
+        use std::io::Read as _;
+        let mut za = zip::ZipArchive::new(std::fs::File::open(p).unwrap()).unwrap();
+        let mut entry = za.by_name("ComicInfo.xml").ok()?;
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        Some(xml)
+    }
+
+    // #251: with "Write metadata to ComicInfo.xml" off, only the Edit Metadata dialog held back -
+    // every series sync still rewrote the archives. A LOCAL series skips the provider fetch, so this
+    // drives the real sync end to end with no network: the setting, an edit's own choice, the file
+    // step and the lastMetadataSync bump.
+    #[tokio::test]
+    async fn a_sync_leaves_the_archives_alone_while_comicinfo_writing_is_off() {
+        let LocalSyncFixture { db, base, folder, cbz } = local_sync_fixture("251").await;
+        let comicinfo = comicinfo_of;
         sqlx::query(r#"INSERT INTO "SystemSetting" (key, value) VALUES ('metadata_write_comicinfo', 'false')"#)
             .execute(&db.pool).await.unwrap();
 
@@ -3122,6 +3798,112 @@ mod tests {
         sync_metadata(db.clone(), Some(vec!["s251".into()]), false, None).await.expect("sync, setting on");
         assert!(comicinfo(&cbz).unwrap().contains("<Title>Renamed In Omnibus</Title>"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ComicInfo writing on (the setting's default), no ComicVine key: what a LOCAL test series needs.
+    fn local_batch() -> BatchSettings<'static> {
+        BatchSettings { cv_api_key: None, cover_source: "metadata", file_priority: false, comicinfo_setting: None, metron_detail_credits: false }
+    }
+
+    // #275: a pass that finds a newer sync queued leaves the files to it - otherwise the running sync
+    // writes the old volume's data into every archive before the re-run writes the new one.
+    #[tokio::test]
+    async fn a_pass_with_a_rerun_queued_leaves_the_files_for_it() {
+        let LocalSyncFixture { db, base, cbz, .. } = local_sync_fixture("275a").await;
+        let client = Client::new();
+        let target = load_series_target(&db, "s275a").await.unwrap().expect("the matched series");
+        let mut claim = SyncClaim::acquire_or_queue("s275a", None).expect("claims");
+        assert!(SyncClaim::acquire_or_queue("s275a", Some(TARGETED)).is_none(), "a Fix Match lands mid-pass");
+
+        let untouched = std::fs::read(&cbz).unwrap();
+        assert!(matches!(sync_series_pass(&db, &client, &local_batch(), &target, TARGETED, &claim).await, PassOutcome::Synced));
+        assert_eq!(std::fs::read(&cbz).unwrap(), untouched, "the files wait for the queued re-run");
+
+        let rerun = claim.next_rerun().expect("the queued re-run");
+        assert!(matches!(sync_series_pass(&db, &client, &local_batch(), &target, rerun, &claim).await, PassOutcome::Synced));
+        assert!(comicinfo_of(&cbz).is_some(), "the last pass writes the files as usual");
+        assert_eq!(claim.next_rerun(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #275: the series' passes run the queued re-run with that trigger's own options - a Fix Match with
+    // "Write to file" off (#251) leaves the archives alone even though the setting is on.
+    #[tokio::test]
+    async fn the_rerun_runs_once_with_the_newest_triggers_options() {
+        let LocalSyncFixture { db, base, cbz, .. } = local_sync_fixture("275b").await;
+        let client = Client::new();
+        let target = load_series_target(&db, "s275b").await.unwrap().expect("the matched series");
+        let claim = SyncClaim::acquire_or_queue("s275b", None).expect("claims");
+        let fix_match = SyncOptions { write_comicinfo: Some(false), ..TARGETED };
+        assert!(SyncClaim::acquire_or_queue("s275b", Some(fix_match)).is_none());
+
+        let untouched = std::fs::read(&cbz).unwrap();
+        let run = run_series_passes(&db, &client, &local_batch(), target, TARGETED, claim).await;
+        assert_eq!((run.last_pass_synced, run.reruns), (Some(true), 1), "its own pass and exactly one re-run");
+        assert!(run.halted.is_none());
+        assert_eq!(std::fs::read(&cbz).unwrap(), untouched, "neither pass wrote the archive");
+        assert!(SyncClaim::acquire_or_queue("s275b", None).is_some(), "the claim is released afterwards");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #275: the re-run reads the series fresh by id; one whose match was cleared meanwhile is skipped.
+    #[tokio::test]
+    async fn the_rerun_skips_a_series_whose_match_was_cleared() {
+        let LocalSyncFixture { db, base, cbz, .. } = local_sync_fixture("275c").await;
+        let client = Client::new();
+        let target = load_series_target(&db, "s275c").await.unwrap().expect("the matched series");
+        let claim = SyncClaim::acquire_or_queue("s275c", None).expect("claims");
+        assert!(SyncClaim::acquire_or_queue("s275c", Some(TARGETED)).is_none());
+        sqlx::query(r#"UPDATE "Series" SET "metadataId" = NULL WHERE id = 's275c'"#).execute(&db.pool).await.unwrap();
+        assert!(load_series_target(&db, "s275c").await.unwrap().is_none(), "the select's own filter");
+
+        let run = run_series_passes(&db, &client, &local_batch(), target, TARGETED, claim).await;
+        assert_eq!((run.last_pass_synced, run.reruns), (Some(true), 0), "the running pass finishes; the re-run is skipped");
+        assert!(comicinfo_of(&cbz).is_none(), "and the pass left the files for a re-run that never came");
+        assert!(SyncClaim::acquire_or_queue("s275c", None).is_some(), "the claim is released");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #275: the batch itself - a sweep (or a sweep's rate-limit tail) that finds the series busy skips,
+    // a targeted trigger queues a re-run with its own options.
+    #[tokio::test]
+    async fn the_batch_queues_a_targeted_trigger_and_skips_a_sweep() {
+        let LocalSyncFixture { db, base, .. } = local_sync_fixture("275d").await;
+        let mut claim = SyncClaim::acquire_or_queue("s275d", None).expect("a sync is in flight");
+        let sweep_tail = SyncOptions { full_fetch: false, fetch_credits: false, write_comicinfo: None };
+        sync_metadata_attempt(db.clone(), Some(vec!["s275d".into()]), sweep_tail, 1).await.expect("sweep tail");
+        assert!(!claim.rerun_pending(), "a sweep has nothing newer to say");
+        sync_metadata(db.clone(), Some(vec!["s275d".into()]), false, Some(false)).await.expect("Fix Match");
+        assert_eq!(claim.next_rerun(), Some(SyncOptions { write_comicinfo: Some(false), ..TARGETED }), "the Fix Match's own options");
+        assert_eq!(claim.next_rerun(), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #281 follow-up: a series counts once in the batch's tally, by its last finished pass, and its
+    // re-runs are counted beside it - "1 series synced, 0 failed (+1 re-run)", not "2 series synced".
+    #[test]
+    fn the_batch_tally_counts_a_series_once_and_its_reruns_beside_it() {
+        let run = |last_pass_synced, reruns| SeriesRun { last_pass_synced, reruns, halted: None };
+        let mut tally = BatchTally::default();
+        assert_eq!(tally.summary(), "0 series synced, 0 failed.");
+        tally.add(&run(Some(true), 0));
+        assert_eq!(tally.summary(), "1 series synced, 0 failed.", "no re-run, no note: the usual line is unchanged");
+        tally.add(&run(Some(true), 1));
+        assert_eq!(tally.summary(), "2 series synced, 0 failed (+1 re-run).");
+        tally.add(&run(Some(false), 2));
+        assert_eq!(tally.summary(), "2 series synced, 1 failed (+3 re-runs).", "the last pass decides: a failed re-run is a failed series");
+        tally.add(&run(None, 0));
+        assert_eq!(tally, BatchTally { synced: 2, failed: 1, reruns: 3 }, "a series halted on its first pass counts as neither");
+    }
+
+    // #281 follow-up: the batch adds each series to its tally - a plain targeted sync of the LOCAL
+    // fixture comes back as one series synced, no re-run.
+    #[tokio::test]
+    async fn the_batch_returns_its_tally() {
+        let LocalSyncFixture { db, base, .. } = local_sync_fixture("281a").await;
+        let tally = sync_metadata_attempt(db.clone(), Some(vec!["s281a".into()]), TARGETED, 0).await.expect("sync");
+        assert_eq!(tally, BatchTally { synced: 1, failed: 0, reruns: 0 });
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3254,6 +4036,129 @@ mod tests {
         // So the resolver, given the parent's #1 from the provider, creates it rather than taking a lane's row.
         let snapshot: Vec<(String, String, Option<String>)> = vec![("run_2".into(), "2".into(), None)];
         assert!(matches!(resolve_pair_target("9100001", "1", &snapshot, None, &std::collections::HashSet::new()), PairTarget::Insert));
+
+        // #275: the rows come in a fixed order (by id), not the database's, so two rows tied for a
+        // number pair the same way on SQLite and Postgres and on every run. Inserted out of order here.
+        for id in ["zz_last", "aa_first"] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", "metadataId", number, "isAnnual", "attachedVolumeId") VALUES ($1, 'ordered', NULL, '1', false, NULL)"#)
+                .bind(id).execute(&db.pool).await.unwrap();
+        }
+        let ordered: Vec<String> = run_rows(&db, "ordered", "id").await.unwrap().iter().map(|r| r.get::<String, _>("id")).collect();
+        assert_eq!(ordered, vec!["aa_first".to_string(), "zz_last".to_string()]);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // #257: the step before the fetch claims a LOCAL edition's unbound book by name, so the pairing
+    // rows no longer hold it. Without the claim its "Vol. 1" is one of the run's rows, and the
+    // number-only pairing would hand it the run's #1.
+    #[tokio::test]
+    async fn a_local_editions_unbound_book_leaves_the_pairing_rows_before_the_fetch() {
+        let base = std::env::temp_dir().join(format!("omnibus_md257_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let db_file = base.join("md.db");
+        std::fs::File::create(&db_file).unwrap();
+        let db = Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        for ddl in [
+            r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, "folderPath" TEXT)"#,
+            r#"CREATE TABLE "Issue" (id TEXT PRIMARY KEY, "seriesId" TEXT NOT NULL, number TEXT NOT NULL,
+                "isAnnual" BOOLEAN NOT NULL DEFAULT false, "attachedVolumeId" TEXT, "metadataId" TEXT, "metadataSource" TEXT,
+                "filePath" TEXT, name TEXT, "matchState" TEXT, "coversIssues" TEXT)"#,
+            r#"CREATE TABLE "AttachedVolume" (id TEXT PRIMARY KEY, "seriesId" TEXT, "metadataSource" TEXT, "volumeId" TEXT,
+                kind TEXT, name TEXT, "issueCount" INTEGER DEFAULT 0, retained BOOLEAN NOT NULL DEFAULT false,
+                "lastSyncedAt" TEXT, "createdAt" TEXT, "updatedAt" TEXT)"#,
+        ] {
+            sqlx::query(ddl).execute(&db.pool).await.unwrap();
+        }
+        sqlx::query(r#"INSERT INTO "Series" (id, name, "folderPath") VALUES ('saga', 'Saga', '')"#).execute(&db.pool).await.unwrap();
+        sqlx::query(r#"INSERT INTO "AttachedVolume" (id, "seriesId", "metadataSource", "volumeId", kind, name)
+                       VALUES ('att_tpb', 'saga', 'LOCAL', 'local_x', 'COLLECTED', 'Saga TPB')"#)
+            .execute(&db.pool).await.unwrap();
+        for (id, file) in [("run_1", "/c/Saga/Saga 001 (2012).cbz"), ("tpb_1", "/c/Saga/Saga TPB Vol. 001 (2013).cbz")] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, "filePath", "metadataSource") VALUES ($1, 'saga', '1', $2, 'COMICVINE')"#)
+                .bind(id).bind(file).execute(&db.pool).await.unwrap();
+        }
+        let pairing = |db: Db| async move {
+            let mut ids: Vec<String> = run_rows(&db, "saga", "id").await.unwrap().iter().map(|r| r.get::<String, _>("id")).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(pairing(db.clone()).await, vec!["run_1".to_string(), "tpb_1".to_string()], "unclaimed, the trade looks like the run's #1");
+
+        claim_before_pairing(&db, &Client::new(), "saga").await;
+
+        assert_eq!(pairing(db.clone()).await, vec!["run_1".to_string()]);
+        let book = sqlx::query(r#"SELECT "attachedVolumeId", "metadataId", name FROM "Issue" WHERE id = 'tpb_1'"#).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(book.get::<Option<String>, _>("attachedVolumeId").as_deref(), Some("att_tpb"));
+        assert_eq!(book.get::<String, _>("metadataId"), "local_att_tpb_1");
+        assert_eq!(book.get::<Option<String>, _>("name").as_deref(), Some("Vol. 1"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The series UPDATEs carry two book-type placeholders in the middle of their lists (book_type.rs).
+    // Each column gets its own value here, so a misnumbered placeholder lands in the wrong column.
+    async fn series_update_table() -> sqlx::AnyPool {
+        sqlx::any::install_default_drivers();
+        let pool = sqlx::any::AnyPoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query(r#"CREATE TABLE "Series" (id TEXT PRIMARY KEY, name TEXT, publisher TEXT, year INTEGER, description TEXT,
+            "coverUrl" TEXT, status TEXT, universe TEXT, "remoteCoverUrl" TEXT, genres TEXT, "bookType" TEXT, "bookTypeSource" TEXT)"#)
+            .execute(&pool).await.unwrap();
+        // blank: nothing set. legacy: a Print nobody chose. admin: the admin's Print.
+        sqlx::query(r#"INSERT INTO "Series" (id, "bookType", "bookTypeSource") VALUES ('blank', NULL, NULL), ('legacy', 'Print', NULL), ('admin', 'Print', 'ADMIN')"#)
+            .execute(&pool).await.unwrap();
+        pool
+    }
+
+    type SeriesRow = (Option<String>, Option<String>, Option<i64>, Option<String>, Option<String>, Option<String>,
+                      Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+
+    async fn series_row(pool: &sqlx::AnyPool, id: &str) -> SeriesRow {
+        sqlx::query_as(r#"SELECT name, publisher, year, description, "coverUrl", status, universe, "remoteCoverUrl", genres,
+            "bookType", "bookTypeSource" FROM "Series" WHERE id = $1"#).bind(id).fetch_one(pool).await.unwrap()
+    }
+
+    fn s(v: &str) -> Option<String> { Some(v.to_string()) }
+
+    #[tokio::test]
+    async fn cv_series_updates_land_each_value_in_its_column_and_the_guess_only_fills_a_blank() {
+        let pool = series_update_table().await;
+        for id in ["blank", "legacy"] {
+            sqlx::query(&cv_series_update_sql(true))
+                .bind("cover").bind("remote").bind(Some("OneShot")).bind(Some("GUESS")).bind("[\"g\"]").bind("desc").bind("Ended").bind(id)
+                .execute(&pool).await.unwrap();
+        }
+        assert_eq!(series_row(&pool, "blank").await,
+            (None, None, None, s("desc"), s("cover"), s("Ended"), None, s("remote"), s("[\"g\"]"), s("OneShot"), s("GUESS")));
+        assert_eq!(series_row(&pool, "legacy").await.9, s("Print"), "a guess never replaces a stored type");
+
+        let pool = series_update_table().await;
+        sqlx::query(&cv_series_update_sql(false))
+            .bind("Name").bind("Pub").bind(2001).bind("desc").bind("cover").bind("Ended").bind("remote")
+            .bind(Some("OneShot")).bind(Some("GUESS")).bind("[\"g\"]").bind("blank")
+            .execute(&pool).await.unwrap();
+        assert_eq!(series_row(&pool, "blank").await,
+            (s("Name"), s("Pub"), Some(2001), s("desc"), s("cover"), s("Ended"), None, s("remote"), s("[\"g\"]"), s("OneShot"), s("GUESS")));
+    }
+
+    #[tokio::test]
+    async fn metron_series_updates_land_each_value_in_its_column_and_replace_a_print_nobody_chose() {
+        let pool = series_update_table().await;
+        for id in ["legacy", "admin"] {
+            sqlx::query(&metron_series_update_sql(true))
+                .bind("cover").bind("uni").bind("remote").bind(Some("TPB")).bind(Some("METRON")).bind("[\"g\"]").bind("desc").bind("Ended").bind(id)
+                .execute(&pool).await.unwrap();
+        }
+        assert_eq!(series_row(&pool, "legacy").await,
+            (None, None, None, s("desc"), s("cover"), s("Ended"), s("uni"), s("remote"), s("[\"g\"]"), s("TPB"), s("METRON")));
+        let admin = series_row(&pool, "admin").await;
+        assert_eq!((admin.9, admin.10), (s("Print"), s("ADMIN")), "Metron never replaces the admin's choice");
+
+        let pool = series_update_table().await;
+        sqlx::query(&metron_series_update_sql(false))
+            .bind("Name").bind("Pub").bind(2001).bind("desc").bind("cover").bind("Ended").bind("uni").bind("remote")
+            .bind(Some("TPB")).bind(Some("METRON")).bind("[\"g\"]").bind("legacy")
+            .execute(&pool).await.unwrap();
+        assert_eq!(series_row(&pool, "legacy").await,
+            (s("Name"), s("Pub"), Some(2001), s("desc"), s("cover"), s("Ended"), s("uni"), s("remote"), s("[\"g\"]"), s("TPB"), s("METRON")));
     }
 }

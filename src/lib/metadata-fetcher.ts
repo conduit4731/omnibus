@@ -5,7 +5,7 @@ import fs from 'fs-extra';
 import path from 'path';
 import { Logger } from './logger';
 import { parseComicVineCredits, stripGenreNoise } from '@/lib/utils';
-import { getErrorMessage } from './utils/error';
+import { getErrorMessage, errorMessageOr, errorResponseStatus } from './utils/error';
 import { MetronProvider } from './metadata/providers/metron';
 import { omnibusQueue } from './queue';
 import { markSystemFlag, countApiUsage } from './utils/system-flags';
@@ -18,6 +18,9 @@ import { findLocalCoverBasename, providerCoverBlocked } from '@/lib/utils/cover-
 import { CV_VOLUME_CREDIT_FIELDS, parseVolumeCredits, persistSeriesCredits } from '@/lib/utils/volume-credits';
 import { syncedReleaseDate } from '@/lib/utils/synced-release-date';
 import { comicInfoWritesEnabled } from '@/lib/comicinfo-writes';
+import { bookTypeFromEvidence, bookTypeFromGuess } from '@/lib/book-type';
+import { claimLocalAttachments } from '@/lib/local-attachment-claim';
+import { randomUUID } from 'crypto';
 
 // ComicVine signals its velocity/burst block with HTTP 420 (not 429) -- a separate throttle from
 // the documented 200/hr quota that can trip even well under it. Engine parity: metadata.rs
@@ -59,6 +62,69 @@ export function guessBookTypeFromCvVolume(
     return null;
 }
 
+/** A stored metadataId that is a real provider issue id: not missing, not a scan's `unmatched_*`. Engine twin: holds_provider_id. */
+export function holdsProviderId(id: string | null | undefined): boolean {
+    const t = (id ?? '').trim();
+    return t !== '' && !t.startsWith('unmatched_');
+}
+
+/**
+ * The number-anchored pairing's heal step (#194): the first unclaimed row with this number. #275
+ * (Ark-M): when rows share the number, an unlinked one goes first - a row holding another real id
+ * is a leftover of an earlier match, and taking it gave the leftover's file this issue while the run's
+ * own file stayed unmatched. Engine twin: resolve_pair_target step 2.
+ */
+function pairByNumber<T extends { id: string; number: string; metadataId: string | null }>(rows: T[], num: string, claimedIds: Set<string>): T | undefined {
+    const candidates = rows.filter(i => isSameIssue(i.number, num) && !claimedIds.has(i.id));
+    return candidates.find(i => !holdsProviderId(i.metadataId)) ?? candidates[0];
+}
+
+/** #275: a listing is the whole volume only when the walk reached its end and holds the reported count. Engine twin: listing_is_complete. */
+export function listingIsComplete(listed: number, reportedTotal: number, walkedToEnd: boolean): boolean {
+    return walkedToEnd && reportedTotal > 0 && listed >= reportedTotal;
+}
+
+/**
+ * #275 (Ark-M, CaptainEpix): after a COMPLETE listing of the series' own volume, a file-backed run row
+ * still holding a provider id the volume doesn't list is a leftover of an earlier match; it goes back
+ * to an unmatched placeholder (fresh `unmatched_` id, the series' source, the provider's text, cover
+ * and credits cleared, the file and release date kept). Left alone: locked rows, rows with no file,
+ * annuals and this series' attached lanes. Engine twin: unlink_unlisted_run_rows.
+ */
+async function unlinkUnlistedRunRows(series: { id: string; name: string }, source: 'COMICVINE' | 'METRON', listed: Set<string>): Promise<number> {
+    const rows = await prisma.issue.findMany({
+        where: { seriesId: series.id, isAnnual: false, OR: [{ attachedVolumeId: null }, { attachedVolume: { seriesId: { not: series.id } } }] },
+        select: { id: true, number: true, metadataId: true, metadataSource: true, filePath: true, coverUrl: true, hasCustomMetadata: true, hasCustomCover: true },
+        orderBy: { id: 'asc' },
+    });
+    let unlinked = 0;
+    for (const row of rows) {
+        if (!holdsProviderId(row.metadataId) || !row.filePath?.trim() || row.hasCustomMetadata) continue;
+        if (row.metadataSource === source && listed.has(String(row.metadataId).trim())) continue;
+        await prisma.issue.update({
+            where: { id: row.id },
+            data: {
+                metadataId: `unmatched_${randomUUID()}`, metadataSource: source, matchState: 'UNMATCHED',
+                name: null, description: null, coverUrl: row.hasCustomCover ? row.coverUrl : null, genres: null,
+                writers: null, artists: null, coverArtists: null, colorists: null, letterers: null, characters: null,
+                teams: null, locations: null, storyArcs: null, inker: null, editor: null, translator: null,
+            },
+        });
+        unlinked++;
+        Logger.log(`[Metadata] Unlinked issue #${row.number} of "${series.name}": it still held ${row.metadataSource} issue ${row.metadataId}, which this volume doesn't list (left from an earlier match). Its file stays, as an unmatched issue (#275).`, 'warn');
+    }
+    return unlinked;
+}
+
+/** The unlink after a sync's walk; never fails the sync. */
+async function unlinkAfterListing(series: { id: string; name: string }, source: 'COMICVINE' | 'METRON', listed: Set<string>) {
+    try {
+        await unlinkUnlistedRunRows(series, source, listed);
+    } catch (e: unknown) {
+        Logger.log(`[Metadata] Couldn't unlink "${series.name}"'s rows left from an earlier match: ${getErrorMessage(e)}`, 'warn');
+    }
+}
+
 /**
  * What a sync does to a series' files once its rows are refreshed (#251): the ComicInfo.xml embed
  * while "Write metadata to ComicInfo.xml" is on, otherwise series.json alone - it is its own setting,
@@ -88,6 +154,15 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
 
     // Update this line:
     Logger.log(`[Metadata] Fetching data for: "${series.name}" (ID: ${metadataId} via ${metadataSource})`, 'info');
+
+    // #257: the LOCAL editions claim their books by name before the pairing below, so an unbound
+    // "Vol. 1" of one is never taken for the run's #1 (engine parity: metadata.rs, before run_rows).
+    try {
+        const claimed = await claimLocalAttachments(series.id, series.name || '');
+        if (claimed > 0) Logger.log(`[Metadata] ${claimed} book(s) of "${series.name}" joined their local edition before the sync.`, 'info');
+    } catch (e) {
+        Logger.log(`[Metadata] Local edition claim failed for "${series.name}": ${getErrorMessage(e)}`, 'warn');
+    }
 
     // cover_source policy, parity with the engine's resolve_cover (issue #194 follow-up): a custom
     // cover is never overwritten; in 'archive' mode an existing local/extracted cover file wins.
@@ -160,8 +235,9 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
                     coverUrl: series.hasCustomCover ? series.coverUrl : metronFinalCover,
                     // Keep the remote URL for external consumers (series.json) — coverUrl is a local path
                     ...(details.coverUrl ? { remoteCoverUrl: details.coverUrl } : {}),
-                    // Metron's series_type is authoritative, but never clobber a manual categorization
-                    ...(details.bookType && !series.bookType ? { bookType: details.bookType } : {}),
+                    // Metron's series_type is evidence: it fills a blank and replaces a Print nobody
+                    // chose, never the admin's choice (book-type.ts).
+                    ...bookTypeFromEvidence(series, details.bookType, 'METRON'),
                     status: details.status
                 }
             });
@@ -176,7 +252,8 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
             // stray carrying another series' lane id still pairs; the rule is matkozera's, #258).
             // Engine parity: metadata.rs run_rows.
             const allSeriesIssues = await prisma.issue.findMany({
-                where: { seriesId: series.id, isAnnual: false, OR: [{ attachedVolumeId: null }, { attachedVolume: { seriesId: { not: series.id } } }] }
+                where: { seriesId: series.id, isAnnual: false, OR: [{ attachedVolumeId: null }, { attachedVolume: { seriesId: { not: series.id } } }] },
+                orderBy: { id: 'asc' },
             });
 
             let latestDateMs = 0;
@@ -196,8 +273,7 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
 
                 const inSeriesById = allSeriesIssues.find(i =>
                     i.metadataId === issue.sourceId && isSameIssue(i.number, issueNumStr) && !claimedIds.has(i.id));
-                const inSeriesByNum = inSeriesById || allSeriesIssues.find(i =>
-                    isSameIssue(i.number, issueNumStr) && !claimedIds.has(i.id));
+                const inSeriesByNum = inSeriesById || pairByNumber(allSeriesIssues, issueNumStr, claimedIds);
                 let targetRecord = inSeriesByNum;
                 let crossSeries = false;
                 if (!targetRecord) {
@@ -267,6 +343,13 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
                 syncedCount++;
             }
 
+            // #275: getSeriesIssues always walks the whole series (no modified_gt top-up here), so a
+            // non-empty walk is the full listing and its own count stands in for the series' count.
+            const listedMetronIds = new Set(issues.map(i => String(i.sourceId)));
+            if (listingIsComplete(listedMetronIds.size, listedMetronIds.size, true)) {
+                await unlinkAfterListing(series, 'METRON', listedMetronIds);
+            }
+
             if (details.status !== 'Ended' && latestDateMs > 0) {
                 const endedWindow = await getSeriesEndedCutoff();
                 if (endedWindow && latestDateMs < endedWindow.cutoffMs) {
@@ -326,13 +409,13 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
                             }
                         });
                         enriched++;
-                    } catch (e: any) {
-                        if (e.status === 404 || e.response?.status === 404) {
+                    } catch (e) {
+                        if ((e as { status?: unknown } | null)?.status === 404 || errorResponseStatus(e) === 404) {
                             // Gone from Metron — promote anyway so we never re-pay for the lookup.
                             await prisma.issue.update({ where: { id: candidate.id }, data: { matchState: 'DEEP_SYNCED' } }).catch(() => {});
                             continue;
                         }
-                        if (e.message?.includes('FATAL_RATE_LIMIT') || e.response?.status === 429) await markSystemFlag('metron_rate_limit_time');
+                        if (errorMessageOr(e, '').includes('FATAL_RATE_LIMIT') || errorResponseStatus(e) === 429) await markSystemFlag('metron_rate_limit_time');
                         // The series sync itself already succeeded — stop enriching, retry next sync.
                         Logger.log(`[Metadata] Metron credit enrichment stopped early for "${series.name}": ${getErrorMessage(e)} — remaining issues retry next sync.`, 'warn');
                         break;
@@ -346,8 +429,8 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
             Logger.log(`[Metadata] Successfully synced ${syncedCount} Metron issues.`, 'success');
             return { success: true, count: syncedCount };
 
-        } catch (e: any) {
-            if (e.response?.status === 429) await markSystemFlag('metron_rate_limit_time');
+        } catch (e) {
+            if (errorResponseStatus(e) === 429) await markSystemFlag('metron_rate_limit_time');
             throw e;
         }
     }
@@ -368,8 +451,8 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
             headers: { 'User-Agent': 'Omnibus/1.0' },
             timeout: 15000
         });
-    } catch (e: any) {
-        if (isCvRateLimited(e.response?.status)) await markSystemFlag('cv_rate_limit_time');
+    } catch (e) {
+        if (isCvRateLimited(errorResponseStatus(e))) await markSystemFlag('cv_rate_limit_time');
         throw e;
     }
 
@@ -435,7 +518,7 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
             // Keep the remote URL for external consumers (series.json) — coverUrl is a local path
             ...(imageUrl ? { remoteCoverUrl: imageUrl } : {}),
             // Heuristic only fills a blank — never clobber a manual categorization
-            ...(guessedBookType && !series.bookType ? { bookType: guessedBookType } : {}),
+            ...bookTypeFromGuess(series, guessedBookType),
             // Genre noise an earlier sync stored stays forever otherwise; removing it only takes
             // junk out, so it applies to a locked series too (engine parity).
             ...(stripGenreNoise(series.genres) !== (series.genres ?? null) ? { genres: stripGenreNoise(series.genres) } : {}),
@@ -463,7 +546,6 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
     let totalResults = 1;
     let loopCount = 0;
     let syncedCount = 0;
-    let issuesCallsMade = 0;
 
     Logger.log(`[Metadata Fetcher Debug] Fetching issues for volume "${series.name}" (ID: ${metadataId}, Offset: ${offset}, Limit: 100)`, 'debug');
     let latestDateMs = 0;
@@ -471,12 +553,14 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
     // duplicate provider number can't insert a second row or overwrite an earlier pairing.
     const claimedIds = new Set<string>();
     const insertedNums: string[] = [];
+    // #275: every issue id the volume lists, across the pages, for the unlink after the walk.
+    const listedCvIds = new Set<string>();
     while (offset < totalResults && loopCount < 20) {
         Logger.log(`[Metadata Fetcher Debug] Fetching issues for volume "${series.name}" (ID: ${metadataId}, Offset: ${offset}, Limit: 100)`, 'debug');
         let issueRes;
         try {
             // Cache-aware: each page is its own cache entry (offset is in the key); real calls are
-            // usage-logged inside cachedCvGet, so the old aggregate issuesCallsMade logging is gone.
+            // usage-logged inside cachedCvGet, so the old aggregate call counter is gone.
             issueRes = await cachedCvGet(`https://comicvine.gamespot.com/api/issues/`, {
                 params: {
                     api_key: setting.value, format: 'json', filter: `volume:${metadataId}`, sort: 'issue_number:asc', limit: 100, offset: offset,
@@ -485,9 +569,8 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
                 headers: { 'User-Agent': 'Omnibus/1.0' },
                 timeout: 15000
             });
-            issuesCallsMade++;
-        } catch (e: any) {
-            if (isCvRateLimited(e.response?.status)) await markSystemFlag('cv_rate_limit_time');
+        } catch (e) {
+            if (isCvRateLimited(errorResponseStatus(e))) await markSystemFlag('cv_rate_limit_time');
             throw e;
         }
 
@@ -495,12 +578,16 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
         if (offset === 0) totalResults = data.number_of_total_results || 0;
         
         const cvIssues = data.results || [];
+        for (const listedIssue of cvIssues) {
+            if (listedIssue?.id != null) listedCvIds.add(String(listedIssue.id));
+        }
 
         // #203 safety rule (see the Metron branch above): annual rows — and (#255) every book on
         // one of this series' attached lanes — are excluded from the parent volume's pairing
         // snapshot outright.
         const allSeriesIssuesForCv = await prisma.issue.findMany({
-            where: { seriesId: series.id, isAnnual: false, OR: [{ attachedVolumeId: null }, { attachedVolume: { seriesId: { not: series.id } } }] }
+            where: { seriesId: series.id, isAnnual: false, OR: [{ attachedVolumeId: null }, { attachedVolume: { seriesId: { not: series.id } } }] },
+            orderBy: { id: 'asc' },
         });
 
         for (const cvIssue of cvIssues) {
@@ -519,8 +606,7 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
             // set gives one write per row per sync, and number is never rewritten by an id match.
             const inSeriesById = allSeriesIssuesForCv.find(i =>
                 i.metadataId === cvIdStr && isSameIssue(i.number, issueNumStr) && !claimedIds.has(i.id));
-            const inSeriesByNum = inSeriesById || allSeriesIssuesForCv.find(i =>
-                isSameIssue(i.number, issueNumStr) && !claimedIds.has(i.id));
+            const inSeriesByNum = inSeriesById || pairByNumber(allSeriesIssuesForCv, issueNumStr, claimedIds);
             let targetRecord = inSeriesByNum;
             let crossSeries = false;
             if (!targetRecord) {
@@ -612,6 +698,11 @@ export async function syncSeriesMetadata(metadataId: string, folderPath: string,
     // genuinely has more — latestDateMs and the 'Ended' heuristic would also be incomplete in that case.
     if (loopCount >= 20 && offset < totalResults) {
         Logger.log(`[Metadata Fetcher] "${series.name}" exceeded the 2000-issue sync cap (${offset}/${totalResults}); remaining issues were not synced this run.`, 'warn');
+    }
+    // #275: with the whole volume listed, a file-backed row an earlier match left holding another
+    // volume's issue goes back to unmatched (engine twin).
+    if (listingIsComplete(listedCvIds.size, totalResults, offset >= totalResults)) {
+        await unlinkAfterListing(series, 'COMICVINE', listedCvIds);
     }
 
     if (!volData.end_year && latestDateMs > 0) {

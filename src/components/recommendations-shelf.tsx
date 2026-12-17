@@ -1,12 +1,14 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Sparkles, Image as ImageIcon, Library, Eye } from "lucide-react";
+import { Image as ImageIcon, Eye } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import type { ShelfSeriesCard, RecommendationsReply } from "@/types/api/shelves";
 
 export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: number }) {
-  const [items, setItems] = useState<any[]>([]);
-  const [basedOn, setBasedOn] = useState("");
+  const [items, setItems] = useState<ShelfSeriesCard[]>([]);
+  // The series the picks are for; null when the route had nothing to go on (the shelf is empty then).
+  const [basedOn, setBasedOn] = useState<string | null>("");
   const [loading, setLoading] = useState(true);
   const router = useRouter();
 
@@ -14,7 +16,7 @@ export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: nu
     let alive = true;
     fetch(`/api/recommendations?_t=${Date.now()}`, { cache: 'no-store' })
       .then(res => res.json())
-      .then(data => {
+      .then((data: RecommendationsReply) => {
         if (alive && data.series) {
             setItems(data.series);
             setBasedOn(data.basedOn);
@@ -42,7 +44,7 @@ export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: nu
               onClick={() => router.push(`/library/series?path=${encodeURIComponent(item.path)}`)}
             >
               {item.coverUrl ? (
-                  <img src={item.coverUrl} alt={item.name} className="object-cover w-full h-full" />
+                  <img loading="lazy" decoding="async" src={item.coverUrl} alt={item.name} className="object-cover w-full h-full" />
               ) : (
                   <div className="w-full h-full flex items-center justify-center">
                       <ImageIcon className="w-8 h-8 text-muted-foreground/50" />

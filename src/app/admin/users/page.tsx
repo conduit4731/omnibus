@@ -7,12 +7,11 @@ import { useSession } from "next-auth/react"
 import { Button } from "@/components/ui/button"
 import { ArrowLeft, Loader2, User as UserIcon, Trash2, Plus, Eye, Shield, DownloadCloud, Activity, ShieldOff, Mail, Globe, Send, Wand2, Library } from "lucide-react"
 import { useToast } from "@/components/ui/use-toast"
-import { copyText } from "@/lib/utils/clipboard"
 import { Switch } from "@/components/ui/switch"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Badge } from "@/components/ui/badge"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
-import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Card, CardContent } from "@/components/ui/card"
@@ -21,16 +20,17 @@ import { getErrorMessage } from "@/lib/utils/error"
 import { PERMISSION_TIERS, tierFlags, tierFromUser, type TierName } from "@/lib/permission-tiers"
 import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuCheckboxItem } from "@/components/ui/dropdown-menu"
 import { TIER_BADGE_CLASS } from "@/components/tier-badge"
+import type { AdminConfigResponse } from '@/types/api/config';
+import type { AdminLibraryOption, AdminUser } from '@/types/api/admin';
 
 export default function AdminUsersPage() {
   useEffect(() => {
       document.title = "Omnibus - Users";
   }, []);
 
-  const [copied, setCopied] = useState(false);
   const { data: session } = useSession()
-  const [users, setUsers] = useState<any[]>([])
-  const [libraries, setLibraries] = useState<any[]>([])
+  const [users, setUsers] = useState<AdminUser[]>([])
+  const [libraries, setLibraries] = useState<AdminLibraryOption[]>([])
   const [loading, setLoading] = useState(true)
   const [updating, setUpdating] = useState<string | null>(null)
 
@@ -61,16 +61,6 @@ export default function AdminUsersPage() {
   
   const { toast } = useToast()
 
-  const copyToClipboard = async (text: string) => {
-      if (await copyText(text)) {
-          setCopied(true);
-          toast({ title: "Copied!", description: "API Key copied to clipboard." });
-          setTimeout(() => setCopied(false), 2000);
-      } else {
-          toast({ title: "Copy failed", description: "Select the key text and copy it manually.", variant: "destructive" });
-      }
-  }
-
   const fetchUsers = async () => {
     try {
       const res = await fetch('/api/admin/users')
@@ -82,11 +72,11 @@ export default function AdminUsersPage() {
       // --- NEW: Fetch OIDC Settings to determine if we show the warning banner ---
       const configRes = await fetch('/api/admin/config')
       if (configRes.ok) {
-          const configData = await configRes.json()
+          const configData: AdminConfigResponse = await configRes.json()
           const settings = configData.settings || []
-          const isEnabled = settings.find((s: any) => s.key === 'oidc_enabled')?.value === 'true'
-          const hasGroups = !!settings.find((s: any) => s.key === 'oidc_admin_group')?.value || 
-                            !!settings.find((s: any) => s.key === 'oidc_user_group')?.value
+          const isEnabled = settings.find((s) => s.key === 'oidc_enabled')?.value === 'true'
+          const hasGroups = !!settings.find((s) => s.key === 'oidc_admin_group')?.value || 
+                            !!settings.find((s) => s.key === 'oidc_user_group')?.value
           setOidcConfig({ enabled: isEnabled, groupsMapped: hasGroups })
       }
     } catch (e) {
@@ -96,9 +86,11 @@ export default function AdminUsersPage() {
     }
   }
 
+  // Once, on mount. fetchUsers only calls state setters and toast (both never change).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { fetchUsers() }, [])
 
-  const handleUpdateUser = async (id: string, field: string, value: any) => {
+  const handleUpdateUser = async (id: string, field: string, value: string | boolean) => {
     setUpdating(id)
     try {
       const res = await fetch('/api/admin/users', {
@@ -142,8 +134,8 @@ export default function AdminUsersPage() {
   }
 
   // Toggle a single library grant for a user (admins bypass library access entirely).
-  const handleToggleLibrary = async (user: any, libraryId: string, checked: boolean) => {
-    const current: string[] = (user.libraryAccess || []).map((a: any) => a.libraryId)
+  const handleToggleLibrary = async (user: AdminUser, libraryId: string, checked: boolean) => {
+    const current: string[] = (user.libraryAccess || []).map((a) => a.libraryId)
     const next = checked ? Array.from(new Set([...current, libraryId])) : current.filter(x => x !== libraryId)
     setUpdating(user.id)
     try {
@@ -249,8 +241,8 @@ export default function AdminUsersPage() {
               toast({ title: "Reset Email Sent", description: `A password reset link has been sent to ${userToResetPass.username}.` });
               setResetPassConfirmOpen(false);
           } else throw new Error(data.error || "Failed to send reset email");
-      } catch (error: any) {
-          toast({ title: "Reset Failed", description: error.message, variant: "destructive" });
+      } catch (error) {
+          toast({ title: "Reset Failed", description: getErrorMessage(error), variant: "destructive" });
       } finally {
           setIsResettingPass(false);
           setUserToResetPass(null);
@@ -306,7 +298,7 @@ export default function AdminUsersPage() {
               <AlertTitle className="text-blue-800 dark:text-blue-300 font-bold">OIDC Group Sync Active</AlertTitle>
               <AlertDescription className="text-blue-700/90 dark:text-blue-400/90 mt-1 leading-relaxed">
                   User roles and permissions are currently being managed by your Identity Provider via Group Mappings. 
-                  Any manual changes made here to an SSO user's Role or Approval status will be overwritten the next time they log in. Local non-SSO users can still be managed normally.
+                  Any manual changes made here to an SSO user&apos;s Role or Approval status will be overwritten the next time they log in. Local non-SSO users can still be managed normally.
               </AlertDescription>
           </Alert>
       )}
@@ -369,7 +361,7 @@ export default function AdminUsersPage() {
                               <DropdownMenuLabel>Library access</DropdownMenuLabel>
                               <DropdownMenuSeparator />
                               {libraries.map(lib => {
-                                const granted = new Set((user.libraryAccess || []).map((a: any) => a.libraryId))
+                                const granted = new Set((user.libraryAccess || []).map((a) => a.libraryId))
                                 return (
                                   <DropdownMenuCheckboxItem key={lib.id} checked={granted.has(lib.id)} onCheckedChange={(c) => handleToggleLibrary(user, lib.id, !!c)} onSelect={(e) => e.preventDefault()}>
                                     {lib.name}{lib.isManga ? ' (Manga)' : ''}
@@ -487,7 +479,7 @@ export default function AdminUsersPage() {
                         <DropdownMenuLabel>Library access</DropdownMenuLabel>
                         <DropdownMenuSeparator />
                         {libraries.map(lib => {
-                          const granted = new Set((user.libraryAccess || []).map((a: any) => a.libraryId))
+                          const granted = new Set((user.libraryAccess || []).map((a) => a.libraryId))
                           return (
                             <DropdownMenuCheckboxItem key={lib.id} checked={granted.has(lib.id)} onCheckedChange={(c) => handleToggleLibrary(user, lib.id, !!c)} onSelect={(e) => e.preventDefault()}>
                               {lib.name}{lib.isManga ? ' (Manga)' : ''}

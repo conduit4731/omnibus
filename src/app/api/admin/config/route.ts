@@ -12,6 +12,7 @@ import { setupGate } from '@/lib/api-auth';
 import { encryptSecret, decryptSecret } from '@/lib/encryption';
 import { SECRET_SETTING_KEYS } from '@/lib/secret-keys';
 import { testAnnasArchiveKey } from '@/lib/annas-test';
+import type { AdminConfigPayload } from '@/types/api/config';
 
 // Masked on the way out: every credential stored encrypted (apprise_url included - it can carry basic
 // auth), plus two that aren't encrypted but still mustn't reach the browser. Derived from
@@ -22,7 +23,7 @@ const SENSITIVE_KEYS = new Set<string>([
     'omnibus_api_key',
 ]);
 
-export async function GET(request: Request) {
+export async function GET(_request: Request) {
   const authOptions = await getAuthOptions();
   const session = await getServerSession(authOptions);
   
@@ -98,7 +99,7 @@ export async function GET(request: Request) {
       customHeaders: headers,
       searchAcronyms: acronyms,
       envPaths 
-  });
+  } satisfies AdminConfigPayload);
 }
 
 export async function POST(request: Request) {

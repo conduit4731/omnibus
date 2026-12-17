@@ -28,6 +28,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { useToast } from "@/components/ui/use-toast"
 import { BookMarked, Link2, Loader2, Plus, RefreshCw, Search, Unlink } from "lucide-react"
 import { cn } from "@/lib/utils"
+import { getErrorMessage } from '@/lib/utils/error';
+import type { SearchReply, SearchResult } from '@/types/api/search';
 
 export interface Attachment {
     id: string
@@ -152,7 +154,7 @@ export function AttachedVolumesManager({
     const [dialogOpen, setDialogOpen] = useState(false)
     const [provider, setProvider] = useState<string>(defaultProvider === "METRON" ? "METRON" : "COMICVINE")
     const [query, setQuery] = useState("")
-    const [results, setResults] = useState<any[]>([])
+    const [results, setResults] = useState<SearchResult[]>([])
     const [isSearching, setIsSearching] = useState(false)
     const [hasSearched, setHasSearched] = useState(false)
     const [exactId, setExactId] = useState("")
@@ -215,8 +217,8 @@ export function AttachedVolumesManager({
             setDialogOpen(false)
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Couldn't add that edition", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Couldn't add that edition", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setAttachingId(null)
         }
@@ -227,18 +229,19 @@ export function AttachedVolumesManager({
         setIsSearching(true)
         try {
             const res = await fetch(`/api/search?q=${encodeURIComponent(query)}&provider=${provider}`)
-            const data = await res.json()
+            const data: SearchReply = await res.json()
             if (!res.ok) throw new Error(data.error || "Search failed")
             setResults(data.results || [])
             setHasSearched(true)
-        } catch (e: any) {
-            toast({ title: "Search failed", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Search failed", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setIsSearching(false)
         }
     }
 
-    const attach = async (volumeId: string, name?: string, startYear?: string | number) => {
+    // startYear as the search result has it (null when the provider has none); the route parses it.
+    const attach = async (volumeId: string, name?: string, startYear?: string | number | null) => {
         setAttachingId(volumeId)
         try {
             const res = await fetch(`/api/library/series/attachments`, {
@@ -259,8 +262,8 @@ export function AttachedVolumesManager({
             }
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Couldn't attach that volume", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Couldn't attach that volume", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setAttachingId(null)
         }
@@ -284,8 +287,8 @@ export function AttachedVolumesManager({
             }
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Refresh failed", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Refresh failed", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setBusyId(null)
         }
@@ -309,8 +312,8 @@ export function AttachedVolumesManager({
             setAbsorbPrompt(null)
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Couldn't move it", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Couldn't move it", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setIsAbsorbing(false)
         }
@@ -336,8 +339,8 @@ export function AttachedVolumesManager({
             setAbsorbPrompt(null)
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Couldn't keep it as its own series", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Couldn't keep it as its own series", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setIsAbsorbing(false)
         }
@@ -362,8 +365,8 @@ export function AttachedVolumesManager({
             setDropSkeletons(false)
             await load()
             onChanged?.()
-        } catch (e: any) {
-            toast({ title: "Detach failed", description: e.message, variant: "destructive" })
+        } catch (e) {
+            toast({ title: "Detach failed", description: getErrorMessage(e), variant: "destructive" })
         } finally {
             setBusyId(null)
         }
@@ -518,7 +521,7 @@ export function AttachedVolumesManager({
 
                         {results.length > 0 && (
                             <div className="space-y-2 max-h-[320px] overflow-y-auto pr-1">
-                                {results.map((r: any) => (
+                                {results.map((r) => (
                                     <div key={`${r.id}`} className="flex items-center gap-3 p-2 rounded-lg border border-border bg-muted/20">
                                         <div className="relative w-10 h-14 shrink-0 rounded overflow-hidden bg-muted">
                                             {r.image ? (

@@ -18,6 +18,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { ENGINE_URL, engineHeaders, engineFetchLong } from '@/lib/engine';
 import { isSameIssue, extractIssueNumber } from '@/lib/utils/issue-parser';
 import { requestedIssueRow } from '@/lib/utils/attachment-name';
+import { requestedIssueRows, releasedWithinDays, FRESH_RELEASE_DAYS, FRESH_RETRY_HOURS } from '@/lib/requested-release';
 import { issueNumberOf, settleDuplicateOnLink } from '@/lib/request-dedupe';
 import { processPageSweepChunk } from '@/lib/pages/page-sweep';
 import { SCHEDULE_SEED_KEY, newScheduleSeed, scheduleOffsetMs } from '@/lib/schedule-jitter';
@@ -558,8 +559,8 @@ export function initWorker() {
                             }
                         }
 
-                    } catch (err: any) {
-                        Logger.log(`[BullMQ] Failed to process Rust search response: ${err.message}`, 'error');
+                    } catch (err) {
+                        Logger.log(`[BullMQ] Failed to process Rust search response: ${getErrorMessage(err)}`, 'error');
                         // updateMany, guarded: a deleted request used to throw here too and fail the job.
                         await writeUnlessClosed(requestId, { status: 'STALLED' });
                     }
@@ -1081,43 +1082,21 @@ export function initWorker() {
                         }
                     }
 
-                    // Phase 3 -- UNRELEASED upgrade sweep. Load only the UNRELEASED requests and only the
-                    // series they reference (each issue projected to number + releaseDate) instead of the
-                    // entire library nested under every series — the old `series.findMany({ include: issues })`
-                    // hydrated the whole Issue table into memory every tick. Queried AFTER the candidate loop
-                    // so this-tick creations/upgrades are reflected.
+                    // Phase 3 -- UNRELEASED upgrade sweep: a request moves on once its issue's release
+                    // date has passed (requested-release.ts finds the issue - the date Request Management
+                    // shows). Queried AFTER the candidate loop so this-tick creations/upgrades are reflected.
                     const unreleasedRequests = await prisma.request.findMany({
                         where: { status: 'UNRELEASED' },
                         select: { id: true, volumeId: true, activeDownloadName: true }
                     });
-                    const unreleasedVolumeIds = [...new Set(unreleasedRequests.map(r => r.volumeId).filter(Boolean))] as string[];
-                    const localSeriesList = unreleasedVolumeIds.length
-                        ? await prisma.series.findMany({
-                            where: { OR: [{ metadataId: { in: unreleasedVolumeIds } }, { id: { in: unreleasedVolumeIds } }] },
-                            select: {
-                                id: true, metadataId: true, name: true, publisher: true, isManga: true,
-                                issues: { select: { number: true, releaseDate: true, attachedVolumeId: true, attachedVolume: { select: { name: true, kind: true } } } }
-                            }
-                        })
-                        : [];
+                    const waitingRows = await requestedIssueRows(unreleasedRequests);
                     for (const req of unreleasedRequests) {
-                        // Unified utility (negative-number aware) replaces the old inline extractor.
-                        const reqNumString = extractIssueNumber(req.activeDownloadName || "");
-                        const reqNum = parseFloat(reqNumString);
-
-                        if (!isNaN(reqNum)) {
-                            const matchedSeries = localSeriesList.find(s => s.metadataId === req.volumeId || s.id === req.volumeId);
-                            if (matchedSeries) {
-                                // #255: the Special's own row when the request names one (search worker twin).
-                                const skeleton = requestedIssueRow(matchedSeries.issues, reqNumString, req.activeDownloadName || '', matchedSeries.name || '');
-                                if (skeleton && skeleton.releaseDate) {
-                                    if (isReleasedYet(skeleton.releaseDate, skeleton.releaseDate)) {
-                                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING' } });
-                                        searchAndDownload(req.id, req.activeDownloadName || "", skeleton.releaseDate.split('-')[0], matchedSeries.publisher || "Unknown", matchedSeries.isManga, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
-                                        unreleasedUpgraded++;
-                                    }
-                                }
-                            }
+                        const waiting = waitingRows.get(req.id);
+                        const releaseDate = waiting?.row.releaseDate;
+                        if (waiting && releaseDate && isReleasedYet(releaseDate, releaseDate)) {
+                            await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING' } });
+                            searchAndDownload(req.id, req.activeDownloadName || "", releaseDate.split('-')[0], waiting.series.publisher || "Unknown", waiting.series.isManga, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
+                            unreleasedUpgraded++;
                         }
                     }
 
@@ -1195,12 +1174,44 @@ export function initWorker() {
                         details += `[BACKFILL] Failed: ${getErrorMessage(e)}\n`; // never fail the monitor over it
                     }
 
+                    // Phase 3c -- just-released issues no source had yet (calendar fix A, beta.040). A new
+                    // issue is searched on its release date, and GetComics and the indexers usually post it
+                    // a day or two later, so that first search often comes back NOT_FOUND - and the sweep
+                    // above would then wait awaiting_retry_days (default 7) to look again. A NOT_FOUND
+                    // request whose issue came out in the last FRESH_RELEASE_DAYS is searched again on every
+                    // run instead, at most every FRESH_RETRY_HOURS (an hourly monitor must not hammer the
+                    // sources). Only NOT_FOUND: a MANUAL_DDL hold would get the same link again, and a
+                    // dateless AWAITING_RELEASE has no release to count from. The pool stops at the sweep's
+                    // cutoff - anything older was just re-searched above.
+                    let freshRetried = 0;
+                    const freshCutoff = new Date(Date.now() - FRESH_RETRY_HOURS * 60 * 60 * 1000);
+                    const freshPool = await prisma.request.findMany({
+                        where: {
+                            status: 'NOT_FOUND',
+                            updatedAt: { lt: freshCutoff, gte: awaitingCutoff },
+                            OR: [{ snoozedUntil: null }, { snoozedUntil: { lt: nowTs } }]
+                        },
+                        select: { id: true, volumeId: true, activeDownloadName: true }
+                    });
+                    // The issue's own row (Specials included) gives the release date and the search year;
+                    // a request with no row in the library, or no date, stays on the slow cadence.
+                    const freshRows = await requestedIssueRows(freshPool);
+                    for (const req of freshPool) {
+                        const fresh = freshRows.get(req.id);
+                        const releaseDate = fresh?.row.releaseDate;
+                        if (!fresh || !releaseDate || !releasedWithinDays(releaseDate, FRESH_RELEASE_DAYS)) continue;
+                        await prisma.request.update({ where: { id: req.id }, data: { status: 'PENDING', retryCount: 0, progress: 0 } });
+                        searchAndDownload(req.id, req.activeDownloadName || "", releaseDate.split('-')[0], fresh.series.publisher || "Unknown", fresh.series.isManga, false, JOB_PRIORITY.BACKGROUND).catch(() => {});
+                        freshRetried++;
+                    }
+                    if (freshRetried > 0) details += `[FRESH] Re-searched ${freshRetried} just-released request(s) not found yet (released in the last ${FRESH_RELEASE_DAYS}d).\n`;
+
                     await prisma.jobLog.create({
                         data: {
                             jobType: 'SERIES_MONITOR',
                             status: 'COMPLETED',
                             durationMs: Date.now() - startTime,
-                            message: details + `\nFinal Summary: ${skeletonsCreated} calendar entries, ${newRequestsFound} new downloads, ${unreleasedUpgraded} upgrades, ${parkedRetried} parked re-searched, ${backfilled.length} gaps backfilled, ${requestsClosed} closed (already in the library).`
+                            message: details + `\nFinal Summary: ${skeletonsCreated} calendar entries, ${newRequestsFound} new downloads, ${unreleasedUpgraded} upgrades, ${parkedRetried} parked re-searched, ${freshRetried} just-released re-searched, ${backfilled.length} gaps backfilled, ${requestsClosed} closed (already in the library).`
                         }
                     });
                     break;
@@ -1434,9 +1445,9 @@ export function initWorker() {
 
             await job.updateProgress(100);
 
-        } catch (error: any) {
+        } catch (error) {
             await prisma.jobLog.create({ 
-                data: { jobType: type, status: 'FAILED', message: error.message } 
+                data: { jobType: type, status: 'FAILED', message: getErrorMessage(error) } 
             });
             throw error; 
         }

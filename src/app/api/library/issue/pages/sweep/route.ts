@@ -18,6 +18,7 @@ import {
     readSweepResult, sweepIsActive, PageSweepJobData, PageSweepItem,
     PAGE_SWEEP_RESULT_KEY, PAGE_SWEEP_CANCEL_KEY,
 } from '@/lib/pages/page-sweep';
+import type { PageSweepStatusPayload } from '@/types/api/page-sweep';
 
 const MAX_ITEMS = 2000;
 
@@ -27,7 +28,7 @@ export async function GET() {
         const session = await getServerSession(authOptions);
         if (session?.user?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
         const result = await readSweepResult();
-        return NextResponse.json({ result, active: sweepIsActive(result) });
+        return NextResponse.json({ result, active: sweepIsActive(result) } satisfies PageSweepStatusPayload);
     } catch (error: unknown) {
         return NextResponse.json({ error: getErrorMessage(error) }, { status: 500 });
     }
@@ -92,7 +93,7 @@ export async function POST(request: Request) {
         });
 
         const data: PageSweepJobData = {
-            type: 'PAGE_SWEEP', runId, sourceLabel, actorUserId: (session.user as any).id,
+            type: 'PAGE_SWEEP', runId, sourceLabel, actorUserId: session.user.id,
             total: items.length, items, processed: 0, removed: 0, failed: [], startedAt,
         };
         // Every chunk of a sweep takes the top tier (job-priority.ts), the first one too: the sweep
@@ -101,7 +102,7 @@ export async function POST(request: Request) {
 
         await AuditLogger.log('PAGE_SWEEP_STARTED', {
             source: sourceLabel, matchedFiles: items.length,
-        }, (session.user as any).id);
+        }, session.user.id);
         Logger.log(`[Page Sweep] Queued: "${sourceLabel}" across ${items.length} file(s) (issue #189).`, 'info');
 
         return NextResponse.json({ success: true, runId, total: items.length });

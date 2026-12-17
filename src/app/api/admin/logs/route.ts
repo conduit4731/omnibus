@@ -4,22 +4,23 @@ import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { Logger } from '@/lib/logger';
 import { AuditLogger } from '@/lib/audit-logger';
 import { getErrorMessage } from '@/lib/utils/error';
+import type { LiveLogEntry } from '@/types/api/admin';
 
 export const dynamic = 'force-dynamic';
 
 export async function GET() {
   // Defense-in-depth behind the middleware /api/admin/* gate.
   const session = await getServerSession(await getAuthOptions());
-  if ((session?.user as any)?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
-  return NextResponse.json(Logger.getLogs());
+  if (session?.user?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
+  return NextResponse.json(Logger.getLogs() satisfies LiveLogEntry[]);
 }
 
 export async function DELETE() {
   try {
       const authOptions = await getAuthOptions();
       const session = await getServerSession(authOptions);
-      if ((session?.user as any)?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
-      const userId = (session?.user as any)?.id;
+      if (session?.user?.role !== 'ADMIN') return NextResponse.json({ error: "Unauthorized" }, { status: 403 });
+      const userId = session?.user?.id;
 
       Logger.clear();
       if (userId) await AuditLogger.log('CLEARED_SYSTEM_LOGS', "Cleared the physical omnibus.log file.", userId);

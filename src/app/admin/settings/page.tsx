@@ -31,8 +31,11 @@ import { NotificationsTab } from "./tabs/notifications-tab"
 import { AccessSecurityTab } from "./tabs/access-security-tab"
 import { SystemTab } from "./tabs/system-tab"
 
-import type { LibraryConfig, IndexerConfig, CustomHeader, AcronymConfig, ScoringRule, ClientConfig, WebhookConfig, HosterAccountConfig } from "./tabs/shared"
-import { hasMetronCredentials } from "@/lib/metron/credentials"
+import type { LibraryConfig, IndexerConfig, CustomHeader, AcronymConfig, ScoringRule, ClientConfig, ClientType, WebhookConfig, HosterAccountConfig, SettingsBag, SettingsValues, TestResults, HosterPriorityEntry, SearchSourceEntry } from "./tabs/shared"
+import { primarySourceFallback, sourceHasCredentials } from "./tabs/primary-source"
+import { getErrorMessage, errorMessageOr } from '@/lib/utils/error';
+import type { AdminConfigResponse, ProwlarrIndexerOption } from '@/types/api/config';
+import type { AdminApiKey, AdminUser } from '@/types/api/admin';
 
 // --- Constants & Global Mappings ---
 // RECOMMENDED_PUBLISHERS / RECOMMENDED_KEYWORDS now live in @/lib/filter-defaults (shared with the setup wizard).
@@ -46,13 +49,13 @@ export default function SettingsPage() {
   
   const [activeTab, setActiveTab] = useState("metadata")
   
-  const [testResults, setTestResults] = useState<{ [key: string]: { success: boolean, text: string } | null }>({
+  const [testResults, setTestResults] = useState<TestResults>({
     comicvine: null, metron: null, prowlarr: null, clients: null, paths: null, mapping: null, webhooks: null, smtp: null, smtp_digest: null, flaresolverr: null,
     pushover: null, telegram: null, apprise: null
   })
   
   const [refreshing, setRefreshing] = useState(false)
-  const [availableIndexers, setAvailableIndexers] = useState<any[]>([])
+  const [availableIndexers, setAvailableIndexers] = useState<ProwlarrIndexerOption[]>([])
   const [hasRefreshed, setHasRefreshed] = useState(false)
 
   // DB Array States
@@ -63,11 +66,11 @@ export default function SettingsPage() {
   const [customHeaders, setCustomHeaders] = useState<CustomHeader[]>([])
   const [customAcronyms, setCustomAcronyms] = useState<AcronymConfig[]>([]) 
   const [scoringRules, setScoringRules] = useState<ScoringRule[]>([])
-  const [envPaths, setEnvPaths] = useState<any>({})
+  const [envPaths, setEnvPaths] = useState<Record<string, string>>({})
   
   // Hoster States
   const [configuredHosters, setConfiguredHosters] = useState<HosterAccountConfig[]>([])
-  const [hosterPriority, setHosterPriority] = useState<{hoster: string, enabled: boolean}[]>([
+  const [hosterPriority, setHosterPriority] = useState<HosterPriorityEntry[]>([
       { hoster: 'getcomics_direct', enabled: true },
       { hoster: 'getcomics_main', enabled: true },
       { hoster: 'mediafire', enabled: true },
@@ -78,7 +81,7 @@ export default function SettingsPage() {
       { hoster: 'terabox', enabled: false }
   ])
   // Automation search-source order (which source is tried first; separate from hoster-mirror priority).
-  const [searchSourcePriority, setSearchSourcePriority] = useState<{source: string, enabled: boolean}[]>([
+  const [searchSourcePriority, setSearchSourcePriority] = useState<SearchSourceEntry[]>([
       { source: 'getcomics', enabled: true },
       { source: 'annas_archive', enabled: false },
       { source: 'prowlarr', enabled: true }
@@ -87,8 +90,8 @@ export default function SettingsPage() {
   const [editingHoster, setEditingHoster] = useState<HosterAccountConfig | null>(null)
 
   // API Keys / Users States
-  const [apiKeys, setApiKeys] = useState<any[]>([])
-  const [users, setUsers] = useState<any[]>([])
+  const [apiKeys, setApiKeys] = useState<AdminApiKey[]>([])
+  const [users, setUsers] = useState<AdminUser[]>([])
   const [newKeyName, setNewKeyName] = useState("")
   const [newKeyUserId, setNewKeyUserId] = useState("")
   const [newKeyExpiration, setNewKeyExpiration] = useState("0")
@@ -102,14 +105,14 @@ export default function SettingsPage() {
   })
 
   const [clientModalOpen, setClientModalOpen] = useState(false)
-  const [editingClient, setEditingClient] = useState<any>(null)
+  const [editingClient, setEditingClient] = useState<ClientConfig | null>(null)
 
   const [webhookModalOpen, setWebhookModalOpen] = useState(false)
   const [editingWebhook, setEditingWebhook] = useState<WebhookConfig | null>(null)
 
   const { toast } = useToast()
   
-  const [config, setConfig] = useState<any>({
+  const [config, setConfig] = useState<SettingsValues>({
     primary_metadata_source: "COMICVINE",
     prowlarr_url: "", prowlarr_key: "", prowlarr_categories: "7030", download_path: "", cv_api_key: "",
     metron_api_token: "", metron_user: "", metron_pass: "",
@@ -147,7 +150,7 @@ export default function SettingsPage() {
     ddl_enabled: "true",
     getcomics_interactive_pages: "4",
     getcomics_automated_pages: "5",
-    annas_archive_interactive_enabled: "false", annas_archive_base_url: "", annas_archive_formats: "cbz,cbr,pdf,epub",
+    annas_archive_interactive_enabled: "false", annas_archive_base_url: "", annas_archive_formats: "cbz,cbr,epub",
     engine_max_scan_workers: "", engine_max_convert_workers: "", engine_cpu_cap: "",
     engine_max_blocking_threads: "", engine_memory_ceiling_mb: "", engine_max_db_connections: ""
   })
@@ -200,25 +203,18 @@ export default function SettingsPage() {
       ? computeDirtyTabs(JSON.parse(currentStateString), JSON.parse(initialStateHash))
       : [];
 
-  const isSourceAvailable = (source: string) => {
-    if (source === "COMICVINE") {
-      return !!config.cv_api_key && config.cv_api_key.trim() !== "";
-    } else if (source === "METRON") {
-      // An API token alone is a complete Metron setup (Metron is retiring username/password sign-in).
-      return hasMetronCredentials(config);
-    }
-    return false;
-  };
+  const isSourceAvailable = (source: string) => sourceHasCredentials(config, source);
 
+  // The chosen primary source lost its credentials and the other provider has them: move to it.
+  // The effect keys on the answer, so it sees every config change without listing the config.
+  const primarySourceSwitch = isDataLoaded ? primarySourceFallback(config) : null;
   useEffect(() => {
-    if (isDataLoaded && !isSourceAvailable(config.primary_metadata_source)) {
-      if (config.primary_metadata_source === "METRON" && isSourceAvailable("COMICVINE")) {
-        setConfig({...config, primary_metadata_source: "COMICVINE"});
-      } else if (config.primary_metadata_source === "COMICVINE" && isSourceAvailable("METRON")) {
-        setConfig({...config, primary_metadata_source: "METRON", show_popular_issues: "false"});
-      }
+    if (primarySourceSwitch === "COMICVINE") {
+      setConfig((c: Record<string, string>) => ({ ...c, primary_metadata_source: "COMICVINE" }));
+    } else if (primarySourceSwitch === "METRON") {
+      setConfig((c: Record<string, string>) => ({ ...c, primary_metadata_source: "METRON", show_popular_issues: "false" }));
     }
-  }, [config.cv_api_key, config.metron_api_token, config.metron_user, config.metron_pass, isDataLoaded]);
+  }, [primarySourceSwitch]);
 
   useEffect(() => {
       if (isDataLoaded && initialStateHash === "") {
@@ -257,15 +253,22 @@ export default function SettingsPage() {
       return () => document.removeEventListener('click', handleClick, { capture: true });
   }, [hasUnsavedChanges]);
 
-  const updateEditingClient = (key: string, value: any) => {
-    setEditingClient((prev: any) => ({ ...prev, [key]: value }));
+  const updateEditingClient = <K extends keyof ClientConfig>(key: K, value: ClientConfig[K]) => {
+    // The dialog's inputs only render while a client is open, so there's always one to update.
+    setEditingClient((prev) => prev ? { ...prev, [key]: value } : prev);
     if (testResults['clients'] !== null) {
         setTestResults(prev => ({ ...prev, clients: null }));
     }
   };
 
   useEffect(() => {
-    fetch('/api/admin/config').then(res => res.json()).then(data => {
+    // The unsaved-changes baseline is taken half a second after the settings load. Leaving the page
+    // cancels that timer, and a load that settles afterwards starts none - until beta.043 neither held,
+    // and the Jobs page's twin fired after a test file's jsdom teardown and failed a whole CI run. Each
+    // mount has its own flag, so StrictMode's development double mount is unaffected.
+    let alive = true;
+    let baselineTimer: ReturnType<typeof setTimeout> | undefined;
+    fetch('/api/admin/config').then(res => res.json()).then((data: AdminConfigResponse) => {
         setConfiguredLibraries(data.libraries || []);
         setConfiguredClients(data.downloadClients || []);
         setConfiguredWebhooks(data.discordWebhooks || []);
@@ -273,10 +276,10 @@ export default function SettingsPage() {
         setConfiguredHosters(data.hosterAccounts || []);
         setEnvPaths(data.envPaths || {});
         
-        const parsedHeaders = (data.customHeaders || []).map((h: any) => ({ ...h, id: h.id || `tmp_${Math.random()}` }));
+        const parsedHeaders = (data.customHeaders || []).map((h) => ({ ...h, id: h.id || `tmp_${Math.random()}` }));
         setCustomHeaders(parsedHeaders);
 
-        const parsedAcronyms = (data.searchAcronyms || []).map((a: any) => ({ ...a, id: a.id || `tmp_${Math.random()}` }));
+        const parsedAcronyms = (data.searchAcronyms || []).map((a) => ({ ...a, id: a.id || `tmp_${Math.random()}` }));
         if (parsedAcronyms.length > 0) {
             setCustomAcronyms(parsedAcronyms);
         } else {
@@ -292,15 +295,15 @@ export default function SettingsPage() {
             ]);
         }
 
-        const newConfig: any = { ...config };
+        const newConfig: SettingsValues = { ...config };
         if (Array.isArray(data.settings)) {
-            data.settings.forEach((item: any) => { 
+            data.settings.forEach((item) => { 
                 if (item.key !== 'omnibus_api_key' && item.key !== 'hoster_priority' && item.key !== 'release_scoring_rules' && item.key !== 'search_source_priority') {
                     newConfig[item.key] = item.value;
                 }
             });
 
-            const scoringSetting = data.settings.find((s: any) => s.key === 'release_scoring_rules');
+            const scoringSetting = data.settings.find((s) => s.key === 'release_scoring_rules');
             if (scoringSetting?.value) {
                 try {
                     setScoringRules(JSON.parse(scoringSetting.value));
@@ -311,7 +314,7 @@ export default function SettingsPage() {
                 setScoringRules(DEFAULT_SCORING_RULES.map((r, i) => ({ id: `s${i + 1}`, ...r })));
             }
 
-            const hpSetting = data.settings.find((s: any) => s.key === 'hoster_priority');
+            const hpSetting = data.settings.find((s) => s.key === 'hoster_priority');
             const defaultHosters = [
                 { hoster: 'getcomics_direct', enabled: true },
                 { hoster: 'getcomics_main', enabled: true },
@@ -326,7 +329,7 @@ export default function SettingsPage() {
             if (hpSetting?.value) {
                 try {
                     const savedHosters = JSON.parse(hpSetting.value);
-                    let mergedHosters: any[] = [];
+                    let mergedHosters: HosterPriorityEntry[] = [];
                     if (savedHosters.length > 0 && typeof savedHosters[0] === 'string') {
                         mergedHosters = savedHosters.map((h: string) => ({ hoster: h, enabled: true }));
                     } else {
@@ -348,7 +351,7 @@ export default function SettingsPage() {
                     });
                     // Anna's Archive is a search source now, not a hoster mirror — drop any legacy entry
                     // so it no longer shows in the Hoster Priority list (its API key lives in its own section).
-                    mergedHosters = mergedHosters.filter((mh: any) => mh.hoster !== 'annas_archive');
+                    mergedHosters = mergedHosters.filter((mh) => mh.hoster !== 'annas_archive');
                     setHosterPriority(mergedHosters);
                 } catch(e) {
                     setHosterPriority(defaultHosters);
@@ -357,7 +360,7 @@ export default function SettingsPage() {
                 setHosterPriority(defaultHosters);
             }
 
-            const sspSetting = data.settings.find((s: any) => s.key === 'search_source_priority');
+            const sspSetting = data.settings.find((s) => s.key === 'search_source_priority');
             const defaultSources = [
                 { source: 'getcomics', enabled: true },
                 { source: 'annas_archive', enabled: false },
@@ -366,7 +369,7 @@ export default function SettingsPage() {
             if (sspSetting?.value) {
                 try {
                     const saved = JSON.parse(sspSetting.value);
-                    let merged: any[] = (saved.length > 0 && typeof saved[0] === 'string')
+                    let merged: SearchSourceEntry[] = (saved.length > 0 && typeof saved[0] === 'string')
                         ? saved.map((s: string) => ({ source: s, enabled: true }))
                         : [...saved];
                     // Append any newly-added sources missing from a saved config (disabled by default),
@@ -407,7 +410,7 @@ export default function SettingsPage() {
         setCustomProwlarrCategories(currentCats.filter((c:string) => !predefinedIds.includes(c)).join(', '));
 
         setConfig(newConfig);
-        setTimeout(() => setIsDataLoaded(true), 500);
+        if (alive) baselineTimer = setTimeout(() => setIsDataLoaded(true), 500);
     })
 
     fetch('/api/admin/users').then(res => res.json()).then(data => {
@@ -416,12 +419,16 @@ export default function SettingsPage() {
     fetch('/api/admin/api-keys').then(res => res.json()).then(data => {
         if (Array.isArray(data)) setApiKeys(data);
     });
+    return () => {
+        alive = false;
+        if (baselineTimer) clearTimeout(baselineTimer);
+    };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
       if (session?.user?.id && !newKeyUserId && users.length > 0) {
-          setNewKeyUserId((session.user as any).id);
+          setNewKeyUserId(session.user.id);
       }
   }, [session, users, newKeyUserId]);
 
@@ -475,7 +482,7 @@ export default function SettingsPage() {
         })
 
         if (res.ok) {
-            const saveData = await res.json().catch(() => ({} as any));
+            const saveData: { warnings?: string[] } = await res.json().catch(() => ({}));
             // The server may have reverted Anna's Archive automation (the API-key + connection-test gate);
             // surface the reason. The toggle re-syncs to the persisted state on the next settings load.
             if (Array.isArray(saveData?.warnings) && saveData.warnings.length > 0) {
@@ -495,7 +502,7 @@ export default function SettingsPage() {
                 toast({ title: "Settings Saved", description: "Configuration persisted to database." })
             }
         } else {
-            const errData = await res.json().catch(() => ({} as any));
+            const errData: { error?: string } = await res.json().catch(() => ({}));
             // A 400 is the server turning the save away before writing anything (a folder path it
             // can't use, Force SSO without a local admin password) - nothing to reload for.
             toast({
@@ -506,12 +513,12 @@ export default function SettingsPage() {
                 variant: "destructive"
             });
         }
-    } catch (e: any) {
+    } catch (e) {
         toast({
-            title: e?.name === 'AbortError' ? "Save Timed Out" : "Save Failed",
-            description: e?.name === 'AbortError'
+            title: (e as { name?: unknown } | null)?.name === 'AbortError' ? "Save Timed Out" : "Save Failed",
+            description: (e as { name?: unknown } | null)?.name === 'AbortError'
                 ? "No response after 45 seconds. The server may still be applying the save in the background — reload the page to check before saving again."
-                : `Could not reach the server: ${e?.message || e}. Check that Omnibus is running, then try again.`,
+                : `Could not reach the server: ${errorMessageOr(e, String(e))}. Check that Omnibus is running, then try again.`,
             variant: "destructive"
         });
     } finally {
@@ -542,7 +549,7 @@ export default function SettingsPage() {
   };
 
   const handleRestoreNamingDefaults = () => {
-    setConfig((prev: any) => ({
+    setConfig((prev) => ({
         ...prev,
         folder_naming_pattern: "{Publisher}/{Series} ({Year})",
         file_naming_pattern: "{Series} #{Issue}",
@@ -569,7 +576,7 @@ export default function SettingsPage() {
     }]);
   }
   const removeLibrary = (id: string) => setConfiguredLibraries(configuredLibraries.filter(l => l.id !== id));
-  const updateLibrary = (id: string, field: keyof LibraryConfig, value: any) => {
+  const updateLibrary = <K extends keyof LibraryConfig>(id: string, field: K, value: LibraryConfig[K]) => {
     setConfiguredLibraries(prev => prev.map(lib => lib.id === id ? { ...lib, [field]: value } : lib));
   }
   const setLibraryDefault = (id: string, isMangaType: boolean) => {
@@ -617,7 +624,7 @@ export default function SettingsPage() {
               next[idx] = { ...next[idx], apiKey: value };
               return next;
           }
-          return [...prev, { id: `tmp_${Math.random().toString(36).slice(2, 11)}`, name: "Anna's Archive", hoster: 'annas_archive', username: '', password: '', apiKey: value, isActive: true } as any];
+          return [...prev, { id: `tmp_${Math.random().toString(36).slice(2, 11)}`, name: "Anna's Archive", hoster: 'annas_archive', username: '', password: '', apiKey: value, isActive: true }];
       });
   };
 
@@ -648,7 +655,7 @@ export default function SettingsPage() {
   }
 
   const applyRecommendedFilters = () => {
-      setConfig((prev: any) => ({
+      setConfig((prev) => ({
           ...prev,
           filter_enabled: "true",
           filter_publishers: RECOMMENDED_PUBLISHERS,
@@ -658,7 +665,7 @@ export default function SettingsPage() {
   }
 
   const applyForeignFilters = () => {
-      setConfig((prev: any) => ({
+      setConfig((prev) => ({
           ...prev,
           filter_foreign_publishers: "panini, panini espana, panini france, panini comics, panini verlag, urban comics, ecc ediciones, editorial televisa, planeta deagostini, ediciones zinco, norma editorial, panini brasil, panini mexico, panini uk, delcourt, glenat, dargaud, soleil, epsilon"
       }));
@@ -677,7 +684,8 @@ export default function SettingsPage() {
     } catch (e) { toast({ title: "Error", description: "Refresh failed.", variant: "destructive" }); } finally { setRefreshing(false); }
   }
 
-  const openIndexerModal = (indexer: any, isEdit = false) => {
+  // A Prowlarr offer (new) or a configured indexer (isEdit; it has a seed ratio).
+  const openIndexerModal = (indexer: ProwlarrIndexerOption & { seedRatio?: number }, isEdit = false) => {
     const protocol = indexer.protocol || "torrent";
     if (isEdit) {
         setEditingIndexer({ ...indexer, seedRatio: indexer.seedRatio || 0 })
@@ -780,9 +788,9 @@ export default function SettingsPage() {
     }
   }
 
-  const openClientSetup = (type: ClientConfig['type']) => {
-    const protocols: Record<string, 'Torrent' | 'Usenet'> = { qbit: 'Torrent', deluge: 'Torrent', sab: 'Usenet', nzbget: 'Usenet' };
-    const names: Record<string, string> = { qbit: 'qBittorrent', deluge: 'Deluge', sab: 'SABnzbd', nzbget: 'NZBGet' };
+  const openClientSetup = (type: ClientType) => {
+    const protocols: Record<string, 'Torrent' | 'Usenet'> = { qbit: 'Torrent', deluge: 'Torrent', transmission: 'Torrent', sab: 'Usenet', nzbget: 'Usenet' };
+    const names: Record<string, string> = { qbit: 'qBittorrent', deluge: 'Deluge', transmission: 'Transmission', sab: 'SABnzbd', nzbget: 'NZBGet' };
     setTestResults(prev => ({ ...prev, clients: null }));
     setEditingClient({
         id: `tmp_${Math.random().toString(36).substr(2, 9)}`,
@@ -808,7 +816,7 @@ export default function SettingsPage() {
     toast({ title: "Client Removed" });
   }
 
-  const handleTest = async (type: string, overrideConfig?: any) => {
+  const handleTest = async (type: string, overrideConfig?: Record<string, unknown>) => {
     setTesting(type); 
     setTestResults(prev => ({ ...prev, [type]: null }));
     
@@ -832,7 +840,7 @@ export default function SettingsPage() {
   }
 
   const addHeader = (k = "") => setCustomHeaders([...customHeaders, { id: `tmp_${Math.random()}`, key: k, value: "" }])
-  const updateHeader = (i: number, f: 'key' | 'value', v: string) => { const h = [...customHeaders]; (h[i] as any)[f] = v; setCustomHeaders(h); }
+  const updateHeader = (i: number, f: 'key' | 'value', v: string) => { const h = [...customHeaders]; h[i][f] = v; setCustomHeaders(h); }
   const removeHeader = (id: string) => setCustomHeaders(customHeaders.filter(c => c.id !== id))
 
   const handleGenerateKey = async () => {
@@ -845,7 +853,7 @@ export default function SettingsPage() {
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({
                   name: newKeyName,
-                  userId: newKeyUserId || (session?.user as any)?.id,
+                  userId: newKeyUserId || session?.user?.id,
                   expiresInDays: parseInt(newKeyExpiration)
               })
           });
@@ -857,8 +865,8 @@ export default function SettingsPage() {
           } else {
               setGenerateError(data.error || "Failed to generate key");
           }
-      } catch (e: any) {
-          setGenerateError(e.message);
+      } catch (e) {
+          setGenerateError(getErrorMessage(e));
       } finally {
           setIsGeneratingKey(false);
       }
@@ -885,7 +893,7 @@ export default function SettingsPage() {
 
   // Shared state bag consumed by the tab components (./tabs/*.tsx). Tabs are pure JSX:
   // every piece of state and every handler stays here, so the save pipeline is unchanged.
-  const s = {
+  const s: SettingsBag = {
     config, setConfig, isSourceAvailable, handleTest, testing, testResults, setTestResults,
     cacheStats, clearMetadataCache, clearingCache,
     configuredLibraries, addLibrary, removeLibrary, updateLibrary, setLibraryDefault,
@@ -1076,13 +1084,14 @@ export default function SettingsPage() {
                 <div className="grid gap-4 py-4">
                     <div className="grid gap-2">
                         <Label className="text-foreground font-semibold">Server URL</Label>
-                        <Input value={editingClient.url} onChange={e => updateEditingClient('url', e.target.value)} placeholder="http://192.168.1.100:8080" className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
+                        <Input value={editingClient.url} onChange={e => updateEditingClient('url', e.target.value)} placeholder={editingClient.type === 'transmission' ? 'http://192.168.1.100:9091' : 'http://192.168.1.100:8080'} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
+                        {editingClient.type === 'transmission' && <p className="text-[11px] text-muted-foreground">Omnibus uses Transmission&apos;s RPC endpoint at <code>/transmission/rpc</code> (default port 9091). You can enter the base URL or the full RPC URL.</p>}
                     </div>
 
                     <div className="grid gap-2">
                         <Label className="text-foreground font-semibold">Download Category / Label</Label>
                         <Input value={editingClient.category || ""} onChange={e => updateEditingClient('category', e.target.value)} placeholder="e.g. comics, manga" className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" />
-                        <p className="text-[11px] text-muted-foreground">Comma-separated. The <strong>first</strong> category is used for comics; add a <strong>second</strong> for manga (e.g. <code>comics, manga</code>). Both are tracked in the active-downloads list. <strong className="text-orange-500">Categories/labels MUST exist in your client</strong> (qBittorrent auto-creates them; Deluge needs the Label plugin).</p>
+                        <p className="text-[11px] text-muted-foreground">Comma-separated. The <strong>first</strong> category is used for comics; add a <strong>second</strong> for manga (e.g. <code>comics, manga</code>). Both are tracked in the active-downloads list. qBittorrent creates categories automatically; Transmission 3+ supports labels (added with the torrent on 4+); Deluge requires its Label plugin. Categories MUST already exist in SABnzbd and NZBGet; Omnibus filters their queues by category.</p>
                     </div>
 
                     <div className="border-t border-border pt-4 mt-2">
@@ -1105,12 +1114,13 @@ export default function SettingsPage() {
                         </p>
                     </div>
 
-                    {['qbit', 'deluge', 'nzbget'].includes(editingClient.type) && (
+                    {['qbit', 'deluge', 'transmission', 'nzbget'].includes(editingClient.type) && (
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2 border-t border-border pt-4">
-                            <div className="grid gap-2"><Label className="text-foreground font-semibold">User</Label><Input value={editingClient.user} onChange={e => updateEditingClient('user', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
-                            <div className="grid gap-2"><Label className="text-foreground font-semibold">Pass</Label><Input type="password" value={editingClient.pass} onChange={e => updateEditingClient('pass', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
+                            <div className="grid gap-2"><Label className="text-foreground font-semibold">User</Label><Input value={editingClient.user ?? ''} onChange={e => updateEditingClient('user', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
+                            <div className="grid gap-2"><Label className="text-foreground font-semibold">Pass</Label><Input type="password" value={editingClient.pass ?? ''} onChange={e => updateEditingClient('pass', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
                         </div>
                     )}
+                      {editingClient.type === 'transmission' && <p className="text-[11px] text-muted-foreground">Username and password are only needed when RPC authentication is enabled in Transmission. Omnibus applies per-torrent seed ratio limits when provided; Transmission has no equivalent for a total seeding-time limit.</p>}
                     {['sab'].includes(editingClient.type) && (
                         <div className="grid gap-2 mt-2 border-t border-border pt-4"><Label className="text-foreground font-semibold">API Key</Label><Input value={editingClient.apiKey || ""} onChange={e => updateEditingClient('apiKey', e.target.value)} className="h-12 sm:h-10 bg-muted/20 border-border text-foreground" /></div>
                     )}
