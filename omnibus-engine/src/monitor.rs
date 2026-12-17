@@ -1223,8 +1223,6 @@ pub async fn run_series_monitor(db: Db) -> Result<MonitorOutput> {
         }
     }
 
-    }
-
     // Last, so it never races the skeleton upserts above. Not awaited: rate-limited syncs can take far longer
     // than the job should; the gap backfill requests what they find from the next run.
     let unsynced = unsynced_series(&db).await;
