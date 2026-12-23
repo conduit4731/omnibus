@@ -42,7 +42,8 @@ export async function GET(request: Request) {
 
         return NextResponse.json({ volumeId: volId, year });
     } catch (error: unknown) {
+        // Not "no such volume": the caller must not file the request without a series (ComicVine's 420 rate limit, a timeout).
         Logger.log(`[Lookup Volume API] Error: ${getErrorMessage(error)}`, 'error');
-        return NextResponse.json({ volumeId: 0, year: null });
+        return NextResponse.json({ error: 'The metadata provider did not answer.' }, { status: 503 });
     }
 }

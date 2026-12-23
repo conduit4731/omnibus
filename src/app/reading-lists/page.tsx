@@ -640,6 +640,7 @@ function ReadingListsContent() {
           return true;
           
       } catch (error: unknown) {
+          toast({ title: "Request failed", description: `${item.title}: ${getErrorMessage(error)}`, variant: "destructive" });
           return false;
       } finally {
           setRequestingIds(prev => {

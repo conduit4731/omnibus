@@ -36,4 +36,10 @@ describe('API: reading-lists lookup-volume', () => {
 
         expect(await (await lookup('1')).json()).toEqual({ volumeId: 0, year: null });
     });
+
+    it('answers 503, not "no volume", when ComicVine refuses (420 rate limit)', async () => {
+        mocks.cachedCvGet.mockRejectedValue(new Error('Request failed with status code 420'));
+
+        expect((await lookup('1')).status).toBe(503);
+    });
 });

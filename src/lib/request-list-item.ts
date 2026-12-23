@@ -1,8 +1,17 @@
 // Request one reading-list entry that isn't in the library: its ComicVine / Metron volume (from the linked
 // series, else looked up by the entry's issue id), the issue number from the title, and a manual GetComics
 // fallback request when the normal request is refused. Shared by the reading list page and the events timeline (fork).
-import { Logger } from '@/lib/logger';
-import { getErrorMessage } from '@/lib/utils/error';
+const seriesVolumes = new Map<string, number>(); // provider|"Series (year)" -> volume id, until the page is reloaded
+
+// Throws when the provider still doesn't answer after a pause: a request without its series is never matched.
+async function lookupVolume(issueId: number | string, provider: string): Promise<{ volumeId: number, year: string | null }> {
+    for (let attempt = 0; ; attempt++) {
+        const res = await fetch(`/api/reading-lists/lookup-volume?issueId=${issueId}&provider=${provider}`).catch(() => null);
+        if (res?.ok) return res.json();
+        if (attempt === 1) throw new Error('ComicVine / Metron is not answering (rate limit?). Try again later.');
+        await new Promise(resolve => setTimeout(resolve, 60_000));
+    }
+}
 
 export async function requestListItem(item: any, coverUrl: string | null = null, directSource?: 'getcomics'): Promise<void> {
     let volumeId = 0;
@@ -14,14 +23,20 @@ export async function requestListItem(item: any, coverUrl: string | null = null,
         volumeId = Number(item.issue.series.metadataId) || 0;
         if (item.issue.series.year) year = String(item.issue.series.year);
     } else if (item.cvIssueId) {
-        try {
-            const lookupRes = await fetch(`/api/reading-lists/lookup-volume?issueId=${item.cvIssueId}&provider=${provider}`);
-            if (lookupRes.ok) {
-                const data = await lookupRes.json();
-                if (data.volumeId) volumeId = data.volumeId;
-                if (data.year) year = data.year;
-            }
-        } catch (e) { Logger.log(`Lookup failed: ${getErrorMessage(e)}`, 'error'); }
+        // "Ultimate Comics X-Men (2011) #24": title and start year name the series, so one lookup serves all its issues.
+        // ComicVine allows about 200 lookups an hour; one per issue of a big event ran into its 420.
+        const series = item.title.match(/^(.+\((\d{4})\))\s*#/);
+        const seriesKey = series && `${provider}|${series[1]}`;
+        const known = seriesKey && seriesVolumes.get(seriesKey);
+        if (known) {
+            volumeId = known;
+            year = series[2];
+        } else {
+            const data = await lookupVolume(item.cvIssueId, provider);
+            if (data.volumeId) volumeId = data.volumeId;
+            if (data.year) year = data.year;
+            if (seriesKey && volumeId) seriesVolumes.set(seriesKey, volumeId);
+        }
     }
 
     const match = item.title.match(/(?:#|issue\s*#?|ch(?:apter)?\s*\.?)\s*0*(\d+(?:\.\d+)?)/i);
