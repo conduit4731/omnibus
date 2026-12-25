@@ -4,13 +4,13 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { ArrowLeft, Loader2, Plus, Search, Star, User } from "lucide-react"
+import { ArrowLeft, Loader2, Plus, RefreshCw, Search, Star, User } from "lucide-react"
 import { useSession } from "next-auth/react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Chip, type ListSummary } from "@/components/list-cards"
-import { EventTimeline } from "@/components/event-timeline"
+import { Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
+import { byEra, EventTimeline } from "@/components/event-timeline"
 
 type Character = { key: string, name: string, publisher: string, lists: ListSummary[], issues: number, owned: number, read: number }
 
@@ -105,6 +105,41 @@ function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void 
     )
 }
 
+// Starts the server's background job for a character and waits for its result
+async function runCharacterJob(body: { name: string, publisher: string, cvCharacterId?: number }): Promise<{ total?: number, error?: string }> {
+    const res = await fetch('/api/batcave/character', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => null)
+    if (!res?.ok) return { error: (await res?.json().catch(() => null))?.error || "Omnibus is not answering right now." }
+    for (let misses = 0; misses < 5;) {
+        await new Promise(r => setTimeout(r, 3000))
+        const job = await fetch(`/api/batcave/character?name=${encodeURIComponent(body.name)}&publisher=${encodeURIComponent(body.publisher)}`).then(r => r.ok ? r.json() : null).catch(() => null)
+        if (!job) { misses++; continue }
+        misses = 0
+        if (job.state === 'running') continue
+        return job.state === 'done' ? { total: job.total } : { error: job.error || "Omnibus was restarted. Please try again." }
+    }
+    return { error: "Omnibus is not answering. Check the Characters page in a few minutes." }
+}
+
+// Admin: look for new issues now instead of waiting for the weekly check
+function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void }) {
+    const [busy, setBusy] = useState(false)
+    const [message, setMessage] = useState<string | null>(null)
+    const run = async () => {
+        setBusy(true); setMessage("Asking ComicVine. This can take a few minutes.")
+        const { total, error } = await runCharacterJob({ name: c.name, publisher: c.publisher })
+        setBusy(false); setMessage(error || (total ? `${total} new issues listed.` : "Already up to date."))
+        if (!error) onUpdated()
+    }
+    return (
+        <>
+            <Button variant="outline" size="sm" className="font-bold" disabled={busy} onClick={run} title="Runs by itself once a week">
+                {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} Check for new issues
+            </Button>
+            {message && <span role="status" className="text-sm text-muted-foreground">{message}</span>}
+        </>
+    )
+}
+
 // Admin: a character the catalog lacks. ComicVine search → a list of every issue it appears in, built in the background
 function AddCharacter({ onAdded }: { onAdded: () => void }) {
     const [open, setOpen] = useState(false)
@@ -119,20 +154,9 @@ function AddCharacter({ onAdded }: { onAdded: () => void }) {
     }
     const add = async (k: Candidate) => {
         setBusy(true); setMessage(`Adding ${k.name}: reading ${k.appearances || 'all'} appearances from ComicVine. This can take a few minutes; you can close this window.`)
-        const fail = (error?: string) => { setBusy(false); setMessage(error || "Could not add the character.") }
-        const res = await fetch('/api/batcave/character', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: k.name, publisher: k.publisher, cvCharacterId: k.id }) }).catch(() => null)
-        if (!res?.ok) return fail((await res?.json().catch(() => null))?.error)
-        for (let misses = 0; misses < 5;) {
-            await new Promise(r => setTimeout(r, 3000))
-            const job = await fetch(`/api/batcave/character?name=${encodeURIComponent(k.name)}&publisher=${encodeURIComponent(k.publisher || '')}`).then(r => r.ok ? r.json() : null).catch(() => null)
-            if (!job) { misses++; continue }
-            misses = 0
-            if (job.state === 'running') continue
-            if (job.state !== 'done') return fail(job.error)
-            setBusy(false); setMessage(`${k.name} added with ${job.total} issues.`); onAdded()
-            return
-        }
-        fail("Omnibus is not answering. Check the Characters page in a few minutes.")
+        const { total, error } = await runCharacterJob({ name: k.name, publisher: k.publisher || '', cvCharacterId: k.id })
+        setBusy(false); setMessage(error || `${k.name} added with ${total} issues.`)
+        if (!error) onAdded()
     }
     return (
         <>
@@ -170,7 +194,7 @@ function FavoriteCharacter({ c }: { c: Character }) {
     const [busy, setBusy] = useState(false)
     useEffect(() => { fetch('/api/reading-lists/favorites').then(r => r.ok ? r.json() : { listIds: [] }).then(d => setIds(d.listIds || [])).catch(() => setIds([])) }, [])
     if (ids === null) return null
-    const on = c.lists.every(l => ids.includes(l.id))
+    const on = c.lists.some(l => ids.includes(l.id))  // some: a new list (new issues) must not switch the star off
     const toggle = async () => {
         setBusy(true)
         let next = ids
@@ -191,9 +215,12 @@ function FavoriteCharacter({ c }: { c: Character }) {
     )
 }
 
+const VIEWS = ["list", "cards"] as const
+
 function CharactersContent() {
     const { data: session } = useSession()
     const isAdmin = (session?.user as any)?.role === 'ADMIN'
+    const [view, pickView] = useStoredView("omnibus-character-view", VIEWS)
     const [portraitVersion, setPortraitVersion] = useState(0)
     const params = useSearchParams()
     const selected = params.get("c")
@@ -237,6 +264,7 @@ function CharactersContent() {
                         <div className="flex flex-wrap items-center gap-3">
                             <h1 className="text-4xl font-black">{current.name}</h1>
                             <FavoriteCharacter c={current} />
+                            {isAdmin && <UpdateCharacter key={current.key} c={current} onUpdated={loadLists} />}
                         </div>
                         <div className="flex flex-wrap gap-6 text-sm">
                             <div><p className="text-xs uppercase text-muted-foreground">Reading orders</p><p className="font-bold">{current.lists.length}</p></div>
@@ -247,7 +275,13 @@ function CharactersContent() {
                     </div>
                 </div>
                 {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
-                <EventTimeline events={current.lists} />
+                <div className="flex justify-end"><ViewToggle views={VIEWS} view={view} onPick={pickView} /></div>
+                {view === "list" ? <EventTimeline events={current.lists} /> : byEra(current.lists).map(g => (
+                    <section key={g.era} className="space-y-3">
+                        <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading order{g.rows.length === 1 ? '' : 's'}</span></h2>
+                        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-8">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+                    </section>
+                ))}
             </div>
         )
     }

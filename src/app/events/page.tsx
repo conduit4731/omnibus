@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { Loader2, Search, Zap } from "lucide-react"
 import { Input } from "@/components/ui/input"
-import { Chip, ListCard, type ListSummary } from "@/components/list-cards"
+import { Chip, ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
 import { EventTimeline } from "@/components/event-timeline"
 
 // Batcave's buckets: how long reading the whole event takes
@@ -15,6 +15,8 @@ const LENGTHS = [
     { label: "The big ones", test: (n: number) => n > 150 },
 ]
 
+const VIEWS = ["cards", "timeline"] as const
+
 export default function EventsPage() {
     const [lists, setLists] = useState<ListSummary[] | null>(null)
     const [length, setLength] = useState<string | null>(null)
@@ -23,9 +25,7 @@ export default function EventsPage() {
     const [sort, setSort] = useState<"size" | "era" | "name">("size")
     const [query, setQuery] = useState("")
     // Cards or the chronological timeline; remembered per browser
-    const [view, setView] = useState<"cards" | "timeline">("cards")
-    useEffect(() => { try { if (localStorage.getItem("omnibus-events-view") === "timeline") setView("timeline") } catch { /* private mode */ } }, [])
-    const pickView = (v: "cards" | "timeline") => { setView(v); try { localStorage.setItem("omnibus-events-view", v) } catch { /* private mode */ } }
+    const [view, pickView] = useStoredView("omnibus-events-view", VIEWS)
 
     // Era chips on series pages link here with ?publisher=DC&era=New%2052
     useEffect(() => {
@@ -69,11 +69,7 @@ export default function EventsPage() {
                 <Chip active={publisher === "All"} onClick={() => { setPublisher("All"); setEra("All") }} label="All" count={events.length} />
                 {byPublisher.map(([p, n]) => <Chip key={p} active={publisher === p} onClick={() => { setPublisher(p); setEra("All") }} label={p} count={n} />)}
                 <div className="flex-1" />
-                <div className="flex gap-1 bg-background p-1 rounded-full border border-border">
-                    {(["cards", "timeline"] as const).map(v => (
-                        <button key={v} onClick={() => pickView(v)} className={`h-7 px-3 rounded-full text-xs font-bold capitalize ${view === v ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>{v}</button>
-                    ))}
-                </div>
+                <ViewToggle views={VIEWS} view={view} onPick={pickView} />
                 <select value={era} onChange={e => setEra(e.target.value)} className="h-9 rounded-full border border-border bg-background px-3 text-sm font-bold">
                     <option value="All">All eras</option>
                     {eras.map(e => <option key={e} value={e}>{e}</option>)}

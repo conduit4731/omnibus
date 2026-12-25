@@ -24,6 +24,7 @@ import { processPageSweepChunk } from '@/lib/pages/page-sweep';
 import { SCHEDULE_SEED_KEY, newScheduleSeed, scheduleOffsetMs } from '@/lib/schedule-jitter';
 import { SCHEDULE_KEYS, scheduleValue } from '@/lib/schedule-defaults';
 import { closeDeliveredRequests, queueAwaitingForBatcave } from '@/lib/batcave-queue';
+import { refreshCharacters } from '@/lib/character-lists';
 import { comicInfoWritesEnabled } from '@/lib/comicinfo-writes';
 
 function isNewerVersion(latest: string, current: string): boolean {
@@ -1108,6 +1109,9 @@ export function initWorker() {
                     } catch (e) {
                         details += `[BATCAVE] Failed: ${getErrorMessage(e)}\n`; // never fail the monitor over it
                     }
+
+                    // Fork: new issues for the Characters page; minutes of ComicVine calls, so the monitor does not wait for it
+                    void refreshCharacters().catch(e => Logger.log(`[Characters] ${getErrorMessage(e)}`, 'error'));
 
                     // Phase 3b -- dead-request re-search sweep. Parked states are re-searched on a slow,
                     // release-friendly cadence (awaiting_retry_days, default 7) — instead of the tight

@@ -4,6 +4,7 @@
 // dialog) or admin API key (the userscript on comicbookreadingorders.com):
 //   POST { name, publisher, entries: [{ title: "Fantastic Four #5", year: 1962 }, …] }   a reading order
 //   POST { name, publisher, cvCharacterId }                                              every appearance on ComicVine
+//   POST { name, publisher }                                                             new issues of a known character, else as above by name
 //   GET  ?name=&publisher=   → { state: 'running' | 'done' | 'error' | null, linked, total, error }
 // Looking the issues up takes minutes (one ComicVine call per 100), longer than the proxy waits: POST answers 202 at once.
 import { NextRequest, NextResponse } from 'next/server';
@@ -11,7 +12,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { validateApiKey } from '@/lib/api-auth';
 import { Logger } from '@/lib/logger';
-import { appearances, resolveEntries, saveCharacterList, type OrderEntry } from '@/lib/character-lists';
+import { appearances, resolveEntries, saveCharacterList, updateOrAdd, type OrderEntry } from '@/lib/character-lists';
 import { normalizePublisher } from '@/lib/reading-list-groups';
 
 export const dynamic = 'force-dynamic';
@@ -44,13 +45,18 @@ export async function POST(req: NextRequest) {
     const entries: OrderEntry[] = (Array.isArray(body?.entries) ? body.entries : []).slice(0, 5000)
         .filter((e: any) => typeof e?.title === 'string' && e.title.trim())
         .map((e: any) => ({ title: e.title.trim().slice(0, 200), year: Number.isInteger(e.year) ? e.year : null }));
-    if (!name || !publisher || (!cvCharacterId && !entries.length)) return NextResponse.json({ error: 'name, publisher and entries or cvCharacterId required' }, { status: 400 });
+    if (!name || !publisher) return NextResponse.json({ error: 'name and publisher required' }, { status: 400 });
 
     const key = jobKey(publisher, name);
     if (jobs.get(key)?.state === 'running') return NextResponse.json({ error: `${name} wird schon angelegt` }, { status: 409 });
     jobs.set(key, { state: 'running' });
     void (async () => {
         try {
+            if (!cvCharacterId && !entries.length) {
+                const total = await updateOrAdd(publisher, name);
+                jobs.set(key, { state: 'done', linked: total, total });
+                return;
+            }
             const rows = cvCharacterId ? await appearances(cvCharacterId, publisher) : await resolveEntries(entries, publisher);
             await saveCharacterList(publisher, name, cvCharacterId ? 'ComicVine' : 'CBRO', rows);
             const linked = rows.filter(r => r.cvIssueId).length;

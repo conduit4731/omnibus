@@ -106,6 +106,23 @@ export function ListCard({ list }: { list: ListSummary }) {
     )
 }
 
+/** Which view a page shows (first = default), remembered per browser. */
+export function useStoredView<T extends string>(key: string, views: readonly T[]) {
+    const [view, setView] = useState<T>(views[0])
+    useEffect(() => { try { const v = localStorage.getItem(key) as T; if (views.includes(v)) setView(v) } catch { /* private mode */ } }, [key, views])
+    return [view, (v: T) => { setView(v); try { localStorage.setItem(key, v) } catch { /* private mode */ } }] as const
+}
+
+export function ViewToggle<T extends string>({ views, view, onPick }: { views: readonly T[], view: T, onPick: (v: T) => void }) {
+    return (
+        <div className="flex gap-1 bg-background p-1 rounded-full border border-border">
+            {views.map(v => (
+                <button key={v} aria-pressed={view === v} onClick={() => onPick(v)} className={`h-7 px-3 rounded-full text-xs font-bold capitalize ${view === v ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground"}`}>{v}</button>
+            ))}
+        </div>
+    )
+}
+
 /** Toggle chip with a count, like Batcave's filter bar. */
 export function Chip({ active, onClick, label, count }: { active: boolean, onClick: () => void, label: string, count?: number }) {
     return (

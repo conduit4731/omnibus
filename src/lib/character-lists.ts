@@ -3,13 +3,16 @@
 // Fork only: adds a character to the Characters page that the nightly CBL catalog (Unraid repo, comics-ro/omnibus-lists.sh)
 // lacks. The page is built from reading lists described "comics-ro: <publisher>/Characters/<name>/…" (subjectOf), so a new
 // character is one more such list. The nightly script only touches paths it knows from its own catalog, never these.
-// Two sources: a reading order read by the userscript from comicbookreadingorders.com, or every appearance on ComicVine.
+// The catalog's own lists often end years ago: refreshCharacters gives every character one more list, "new issues", with
+// what ComicVine credits the character in since then.
+// Two sources for an added character: a reading order read by the userscript from comicbookreadingorders.com, or every appearance on ComicVine.
 import { prisma } from '@/lib/db';
 import { Logger } from '@/lib/logger';
 import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import { cvKey } from '@/lib/batcave-queue';
 import { normIssueNumber, normSeriesName } from '@/lib/batcave';
-import { normalizePublisher } from '@/lib/reading-list-groups';
+import { classifyList, normalizePublisher, subjectOf } from '@/lib/reading-list-groups';
+import { isCvRateLimited } from '@/lib/metadata-fetcher';
 
 export type OrderEntry = { title: string; year: number | null };   // "Fantastic Four Vol. 6 #32", 2021
 type Row = { title: string; year: number | null; cvIssueId: number | null };
@@ -59,9 +62,9 @@ async function knownIssues(names: Set<string>): Promise<Known[]> {
     ];
 }
 
-async function cv(path: string, params: Record<string, string | number>) {
+async function cv(path: string, params: Record<string, string | number>, timeout = 20000) {
     const res = await cachedCvGet(`https://comicvine.gamespot.com/api/${path}/`, {
-        params: { api_key: await cvKey(), format: 'json', ...params }, headers: { 'User-Agent': 'Omnibus/1.0' }, timeout: 20000,
+        params: { api_key: await cvKey(), format: 'json', ...params }, headers: { 'User-Agent': 'Omnibus/1.0' }, timeout,
     });
     if (res.data?.status_code && res.data.status_code !== 1) throw new Error(`ComicVine: ${res.data.error}`);
     return res.data;
@@ -107,28 +110,41 @@ export async function resolveEntries(entries: OrderEntry[], publisher: string): 
 
 /** Every issue ComicVine credits the character in, by cover date; other publishers' volumes (foreign reprints) left out. */
 export async function appearances(characterId: number, publisher: string): Promise<Row[]> {
-    const c = (await cv(`character/4005-${characterId}`, { field_list: 'id,issue_credits' })).results;
-    const ids: number[] = (c?.issue_credits || []).map((i: any) => i.id);
+    const ids = await credits(`character/4005-${characterId}`);
     if (!ids.length) throw new Error('ComicVine nennt keine Hefte für diesen Charakter');
+    return (await publishedIssues(ids, publisher)).map(toRow);
+}
+
+/** Ids of every issue a character or team is credited in; path "character/4005-1699" or "team/4060-…". */
+const credits = async (path: string): Promise<number[]> =>
+    ((await cv(path, { field_list: 'id,issue_credits' }, 90000)).results?.issue_credits || []).map((i: any) => i.id);  // Batman: 25,000 entries, slow
+
+const volumeTitle = (i: any) => `${i.volume.name} (${i.vol.start_year})`;
+const toRow = (i: any): Row => ({ title: `${volumeTitle(i)} #${i.issue_number}`, year: yearOf(i.cover_date), cvIssueId: i.id });
+
+/** Those issues with their volume (vol), by cover date; only the publisher's own. */
+async function publishedIssues(ids: number[], publisher: string): Promise<any[]> {
     if (ids.length > MAX_APPEARANCES) throw new Error(`${ids.length} Auftritte bei ComicVine, das sind zu viele (Grenze ${MAX_APPEARANCES})`);
     const byIds = async (path: string, all: number[], field_list: string) => {
         const out: any[] = [];
         for (let i = 0; i < all.length; i += 100) out.push(...((await cv(path, { filter: `id:${all.slice(i, i + 100).join('|')}`, field_list, limit: 100 })).results || []));
         return out;
     };
-    const issues = (await byIds('issues', ids, 'id,issue_number,cover_date,volume')).filter(i => i.volume?.id);
-    const volumes = new Map((await byIds('volumes', [...new Set(issues.map(i => i.volume.id as number))], 'id,start_year,publisher')).map(v => [v.id, v]));
-    return issues.filter(i => samePublisher(volumes.get(i.volume.id)?.publisher?.name, publisher))
-        .sort((a, b) => (a.cover_date || '9999').localeCompare(b.cover_date || '9999') || a.id - b.id)
-        .map(i => ({ title: `${i.volume.name} (${volumes.get(i.volume.id).start_year}) #${i.issue_number}`, year: yearOf(i.cover_date), cvIssueId: i.id }));
+    const issues = (await byIds('issues', ids, 'id,name,issue_number,cover_date,volume')).filter(i => i.volume?.id);
+    const volumes = new Map((await byIds('volumes', [...new Set(issues.map(i => i.volume.id as number))], 'id,start_year,publisher,count_of_issues')).map(v => [v.id, v]));
+    return issues.map(i => ({ ...i, vol: volumes.get(i.volume.id) })).filter(i => samePublisher(i.vol?.publisher?.name, publisher))
+        .sort((a, b) => (a.cover_date || '9999').localeCompare(b.cover_date || '9999') || a.id - b.id);
 }
 
 const clean = (s: string) => s.replace(/[/\\]/g, '-').trim();
 /** Path of an added character's list; the segments are what classifyList and subjectOf read. */
 export const characterPath = (publisher: string, name: string, source: string) => `comics-ro: ${clean(publisher)}/Characters/${clean(name)}/${source}`;
 
+/** Last path segment of a character's "new issues" list. */
+const UPDATES = 'Updates';
+
 /** Creates the character's list, or refills it when it was added before. Read marks hang on the issue, not the entry, and stay. */
-export async function saveCharacterList(publisher: string, name: string, source: 'CBRO' | 'ComicVine', rows: Row[]) {
+export async function saveCharacterList(publisher: string, name: string, source: 'CBRO' | 'ComicVine' | typeof UPDATES, rows: Row[], title = `${name} (${source})`) {
     if (!rows.length) throw new Error('Keine Hefte gefunden');
     const description = characterPath(publisher, name, source);
     const have = new Map<string, string>();
@@ -140,11 +156,128 @@ export async function saveCharacterList(publisher: string, name: string, source:
     const owner = await prisma.user.findFirst({ where: { role: 'ADMIN' }, orderBy: { createdAt: 'asc' }, select: { id: true } });
     return prisma.$transaction(async tx => {
         const old = await tx.readingList.findFirst({ where: { description }, select: { id: true } });
-        const data = { name: `${name} (${source})`, description, updatedAt: new Date() }; // updatedAt: listMeta's cache key
+        const data = { name: title, description, updatedAt: new Date() }; // updatedAt: listMeta's cache key
         const list = old ? await tx.readingList.update({ where: { id: old.id }, data }) : await tx.readingList.create({ data: { ...data, userId: owner?.id } });
         await tx.readingListItem.deleteMany({ where: { listId: list.id } });
         await tx.readingListItem.createMany({ data: rows.map((r, order) => ({ ...r, listId: list.id, order, metadataSource: 'COMICVINE', issueId: have.get(String(r.cvIssueId)) || null })) });
         await tx.systemSetting.deleteMany({ where: { key: `list_covers:${list.id}` } });
         return list.id;
     }, { timeout: 30000 });
+}
+
+type Subject = { publisher: string; name: string; listIds: string[]; updatesId?: string };
+
+/** Every character of the Characters page with its lists; the "new issues" list kept apart. */
+async function characters(): Promise<Subject[]> {
+    const lists = await prisma.readingList.findMany({ where: { description: { contains: '/Characters/' } }, select: { id: true, name: true, description: true } });
+    const out = new Map<string, Subject>();
+    for (const l of lists) {
+        const name = subjectOf(l.description), { publisher } = classifyList(l, []);
+        if (!name) continue;
+        const s = out.get(`${publisher}:${name}`) || { publisher, name, listIds: [] };
+        if (l.description === characterPath(publisher, name, UPDATES)) s.updatesId = l.id; else s.listIds.push(l.id);
+        out.set(`${publisher}:${name}`, s);
+    }
+    return [...out.values()].filter(s => s.listIds.length);
+}
+
+/** ComicVine paths ("character/4005-1699") of characters and teams by that name, exact names first. */
+async function candidates(name: string, publisher: string): Promise<string[]> {
+    const bare = (n?: string) => (n || '').toLowerCase().replace(/^the\s+/, '').trim();
+    const hits: any[] = (await cv('search', { query: name, resources: 'character,team', limit: 20, field_list: 'id,name,publisher,api_detail_url' })).results || [];
+    return hits.filter(h => !h.publisher?.name || samePublisher(h.publisher.name, publisher))
+        .sort((a, b) => Number(bare(b.name) === bare(name)) - Number(bare(a.name) === bare(name)))
+        .flatMap(h => h.api_detail_url?.match(/(?:character|team)\/\d{4}-\d+/)?.[0] ?? []).slice(0, 4);
+}
+
+const stateKey = (s: { publisher: string; name: string }) => `character_update:${s.publisher}:${s.name}`.slice(0, 190);
+type State = { at: number; cv?: string };
+async function states(): Promise<Map<string, State>> {
+    const rows = await prisma.systemSetting.findMany({ where: { key: { startsWith: 'character_update:' } } });
+    return new Map(rows.map(r => [r.key, JSON.parse(r.value) as State]));
+}
+async function setState(s: Subject, state: State) {
+    const value = JSON.stringify(state);
+    await prisma.systemSetting.upsert({ where: { key: stateKey(s) }, update: { value }, create: { key: stateKey(s), value } });
+}
+
+// ComicVine has no "collected edition" field, only issue names such as "TPB", "HC", "Volume One"
+const COLLECTED = /^(?:vol(?:ume|\.)|sc\b|gn\b)|\b(?:tpb|hc|hardcover|softcover|trade paperback|omnibus|compendium)\b/i;
+
+/** The credited issues that carry the lists on: series the lists already follow, and new ones that are mostly about the
+ *  character (credited in at least half of the issues). Guest spots elsewhere and collected editions stay out. */
+export function mainIssues(issues: any[], listed: Set<string>): any[] {
+    const perVolume = new Map<number, number>();
+    for (const i of issues) perVolume.set(i.volume.id, (perVolume.get(i.volume.id) || 0) + 1);
+    return issues.filter(i => !COLLECTED.test(i.name || '')
+        && (listed.has(volumeTitle(i).toLowerCase()) || perVolume.get(i.volume.id)! * 2 >= (Number(i.vol.count_of_issues) || 1)));
+}
+
+/** Rebuilds a character's "new issues" list from scratch: once the catalog catches up, its issues leave this list again. */
+async function updateSubject(s: Subject, state?: State): Promise<number> {
+    const items = await prisma.readingListItem.findMany({ where: { listId: { in: s.listIds }, cvIssueId: { not: null } }, select: { title: true, year: true, cvIssueId: true } });
+    const have = new Set(items.map(i => i.cvIssueId!));
+    const newest = Math.max(...items.map(i => i.year ?? 0));
+    if (newest <= 0) throw new Error('keine Hefte mit Jahr in den Listen');
+    let path = state?.cv, ids = path ? await credits(path) : [];
+    if (!path) {
+        // Names are ambiguous ("Flash", "Titans"): the right one is credited in the issues the lists already have
+        let best = 0.3;
+        for (const c of await candidates(s.name, s.publisher)) {
+            const found = await credits(c), share = found.filter(i => have.has(i)).length / have.size;
+            if (share > best) { best = share; path = c; ids = found; }
+            if (share > 0.7) break;
+        }
+        if (!path) throw new Error('bei ComicVine nicht eindeutig gefunden');
+    }
+    // ComicVine numbers issues as they are entered: only what came after the lists' newest issue can be new
+    const last = Math.max(...items.filter(i => i.year === newest).map(i => i.cvIssueId!));
+    const fresh = ids.filter(i => i > last && !have.has(i));
+    if (fresh.length > MAX_APPEARANCES) throw new Error(`${fresh.length} neue Auftritte, das sind zu viele`);
+    const listed = new Set(items.map(i => i.title.replace(/\s*#\s*\S+$/, '').toLowerCase()));
+    const rows = mainIssues((await publishedIssues(fresh, s.publisher)).filter(i => (yearOf(i.cover_date) ?? 0) >= newest), listed).map(toRow);
+    if (rows.length) await saveCharacterList(s.publisher, s.name, UPDATES, rows, `${s.name}: New issues since ${newest}`);
+    else if (s.updatesId) await prisma.readingList.delete({ where: { id: s.updatesId } });
+    await setState(s, { at: Date.now(), cv: path });
+    return rows.length;
+}
+
+/** By name alone (the page's button, the userscript on Batcave): brings a known character up to date, adds an unknown one. */
+export async function updateOrAdd(publisher: string, name: string): Promise<number> {
+    const s = (await characters()).find(c => c.publisher.toLowerCase() === publisher.toLowerCase() && c.name.toLowerCase() === name.toLowerCase());
+    if (s) return updateSubject(s, (await states()).get(stateKey(s)));
+    const found = (await candidates(name, publisher)).find(c => c.startsWith('character/'));
+    if (!found) throw new Error('bei ComicVine nicht gefunden');
+    const rows = await appearances(Number(found.split('-')[1]), publisher);
+    await saveCharacterList(publisher, name, 'ComicVine', rows);
+    return rows.length;
+}
+
+const RECHECK_MS = 6 * 24 * 60 * 60 * 1000;
+let refreshing = false;
+/** Daily, after the series monitor: the characters checked longest ago. 30 a day reach all ~80 in three days, then weekly,
+ *  and stay far below ComicVine's 200 calls an hour. */
+export async function refreshCharacters(max = 30, pauseMs = 5000): Promise<void> {
+    if (refreshing) return;
+    refreshing = true;
+    try {
+        const state = await states(), at = (s: Subject) => state.get(stateKey(s))?.at ?? 0;
+        const due = (await characters()).filter(s => at(s) < Date.now() - RECHECK_MS).sort((a, b) => at(a) - at(b)).slice(0, max);
+        let issues = 0;
+        const failed: string[] = [];
+        for (const s of due) {
+            const old = state.get(stateKey(s));
+            try {
+                issues += await updateSubject(s, old);
+            } catch (e: any) {
+                if (isCvRateLimited(e?.response?.status) || /rate limit/i.test(e?.message)) { failed.push('ComicVine-Limit erreicht, Rest beim nächsten Lauf'); break; }
+                failed.push(`${s.name}: ${e instanceof Error ? e.message : e}`);
+                await setState(s, { ...old, at: Date.now() });  // next week again, so it never blocks the others
+            }
+            await new Promise(r => setTimeout(r, pauseMs));
+        }
+        if (due.length) Logger.log(`[Characters] ${due.length} checked, ${issues} new issues listed${failed.length ? `; ${failed.join('; ')}` : ''}`, failed.length ? 'warn' : 'info');
+    } finally {
+        refreshing = false;
+    }
 }
