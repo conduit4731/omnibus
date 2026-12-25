@@ -251,6 +251,7 @@ function CharactersContent() {
 
     const current = selected ? characters.find(c => c.key === selected) : null
     const info = useCharacterInfo(current?.name, current?.publisher, lists)
+    const facts = info.facts || info.collections?.guide  // ComicVine, until then (or without it) what the userscript brought from Batcave
     const [tab, setTab] = useState(params.get("tab") || "description")
 
     if (lists === null) return <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
@@ -273,8 +274,8 @@ function CharactersContent() {
                             <FavoriteCharacter key={`F:${current.key}`} c={current} />
                             {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
                         </div>
-                        <CharacterFactsRow facts={info.facts} fallback={[["Read", `${current.read} of ${current.issues}`]]} />
-                        {!!info.facts?.powers.length && <div className="flex flex-wrap gap-1.5">{info.facts.powers.slice(0, 12).map(p => <Tag key={p}>{p}</Tag>)}</div>}
+                        <CharacterFactsRow facts={facts} fallback={[["Read", `${current.read} of ${current.issues}`]]} />
+                        {!!facts?.powers.length && <div className="flex flex-wrap gap-1.5">{facts.powers.slice(0, 12).map(p => <Tag key={p}>{p}</Tag>)}</div>}
                         <div className="flex flex-wrap items-center gap-4">
                             <Button className="rounded-full font-bold" onClick={() => setTab("lists")}>{current.lists.length} reading order{current.lists.length === 1 ? "" : "s"}</Button>
                             <span className="text-sm text-muted-foreground">{current.owned} issues ready to read</span>

@@ -1,10 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-const m = vi.hoisted(() => ({ find: vi.fn(), upsert: vi.fn(), cv: vi.fn(), candidates: vi.fn() }));
-vi.mock('@/lib/db', () => ({ prisma: { systemSetting: { findUnique: m.find, upsert: m.upsert } } }));
-vi.mock('@/lib/character-lists', () => ({ cv: m.cv, candidates: m.candidates, characters: vi.fn(), stateKey: () => 'state' }));
+const m = vi.hoisted(() => ({ find: vi.fn(), upsert: vi.fn(), cv: vi.fn(), candidates: vi.fn(), characters: vi.fn(), many: vi.fn() }));
+vi.mock('@/lib/db', () => ({ prisma: { systemSetting: { findMany: m.many, findUnique: m.find, upsert: m.upsert } } }));
+vi.mock('@/lib/character-lists', () => ({ cv: m.cv, candidates: m.candidates, characters: m.characters, stateKey: () => 'state' }));
 
-import { characterFacts, groupSeries } from '@/lib/character-info';
+import { characterFacts, groupSeries, saveCharacterGuide, wantedCharacters } from '@/lib/character-info';
 
 describe('character page data (fork)', () => {
     beforeEach(() => { vi.clearAllMocks(); m.find.mockResolvedValue(null); });
@@ -41,5 +41,21 @@ describe('character page data (fork)', () => {
         m.cv.mockRejectedValue(new Error('420'));
         expect(await characterFacts('DC', 'Flash')).toEqual({ realName: 'Saved' });
         expect(m.cv.mock.calls[0][0]).toBe('character/4005-2');
+    });
+
+    it('Batcave descriptions: matches names and publishers, skips fresh ones, renews old ones', async () => {
+        m.characters.mockResolvedValue([['DC', 'The Flash'], ['DC', 'Batman'], ['DC', 'Superman'], ['Marvel', 'RoboCop']].map(([publisher, name]) => ({ publisher, name })));
+        m.many.mockResolvedValue([['Batman', Date.now()], ['Superman', 1]].map(([n, at]) => ({ key: `character_guide:DC:${n}`, value: JSON.stringify({ at }) })));
+        const cards = [{ name: 'Superman', publisher: 'DC Comics' }, { name: 'Batman', publisher: 'DC Comics' }, { name: 'Barry Allen', publisher: 'DC Comics' }, { name: 'RoboCop', publisher: 'Dark Horse Comics' }];
+        expect(await wantedCharacters(cards)).toEqual({ wanted: [{ index: 2, name: 'The Flash', publisher: 'DC' }, { index: 0, name: 'Superman', publisher: 'DC' }], open: 1 });
+    });
+
+    it('Batcave descriptions: stored without scripts, only for characters that exist here', async () => {
+        m.characters.mockResolvedValue([{ publisher: 'DC', name: 'Batman' }]);
+        expect(await saveCharacterGuide('DC', 'Nobody', { html: '<p>x</p>' })).toBe(false);
+        expect(await saveCharacterGuide('DC', 'Batman', { html: '<script>x</script>' })).toBe(false);
+        expect(m.upsert).not.toHaveBeenCalled();
+        expect(await saveCharacterGuide('DC', 'Batman', { html: '<p onclick="x()">Hi</p><script>x</script>', realName: ' Bruce Wayne ', powers: ['Agility', 5] })).toBe(true);
+        expect(JSON.parse(m.upsert.mock.calls[0][0].create.value)).toMatchObject({ description: '<p>Hi</p>', realName: 'Bruce Wayne', firstAppearance: null, powers: ['Agility'] });
     });
 });

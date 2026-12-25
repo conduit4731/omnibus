@@ -37,8 +37,8 @@ function requestCovers(id: string): Promise<string[]> {
 }
 
 /** Library covers of the list, topped up from ComicVine once the card is on screen. */
-export function useListCovers(list: { id: string, covers: string[] }) {
-    const ref = useRef<HTMLAnchorElement>(null)
+export function useListCovers<T extends HTMLElement = HTMLAnchorElement>(list: { id: string, covers: string[] }) {
+    const ref = useRef<T>(null)
     const [covers, setCovers] = useState(list.covers)
     useEffect(() => {
         if (list.covers.length >= 3 || !ref.current) return

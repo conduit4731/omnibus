@@ -6,13 +6,16 @@
 import { prisma } from '@/lib/db';
 import { candidates, characters, cv, stateKey } from '@/lib/character-lists';
 import { sanitizeDescription } from '@/lib/utils/sanitize';
-import { displayListName } from '@/lib/reading-list-groups';
+import { displayListName, normalizePublisher } from '@/lib/reading-list-groups';
+import { normSeriesName } from '@/lib/batcave';
 import type { Prisma } from '@prisma/client';
 
 export type CharacterFacts = {
     realName: string | null, aliases: string[], deck: string | null, description: string, firstAppearance: string | null, appearances: number,
     powers: string[], teams: string[], creators: string[], related: { name: string, image: string | null }[],
 };
+/** What the userscript read from the character's page on Batcave; shown before ComicVine's facts. */
+export type CharacterGuide = { at: number, description: string, realName: string | null, firstAppearance: string | null, powers: string[] };
 export type CharacterSeries = { name: string, total: number, owned: number, folderPath: string | null, status: string | null, missingIds: string[] };
 
 const INFO_MS = 30 * 24 * 60 * 60 * 1000;
@@ -91,5 +94,40 @@ export async function characterCollections(publisher: string, name: string, user
         select: { id: true, name: true, items: { where: { cvIssueId: { not: null } }, select: { cvIssueId: true } } },
     })).map(e => ({ id: e.id, name: displayListName(e.name), shared: e.items.filter(i => mine.has(i.cvIssueId)).length }))
         .filter(e => e.shared > 0).sort((a, b) => b.shared - a.shared);
-    return { series: groupSeries(items), events };
+    const guide = await prisma.systemSetting.findUnique({ where: { key: guideKey(s) } });
+    return { series: groupSeries(items), events, guide: guide ? JSON.parse(guide.value) as CharacterGuide : null };
+}
+
+const guideKey = (c: { publisher: string, name: string }) => `character_guide:${c.publisher}:${c.name}`.slice(0, 190);
+// Batcave lists heroes under the person's name where ComicVine does
+const BATCAVE_NAMES: Record<string, string> = {
+    flash: 'barryallen', greenlantern: 'haljordan', nightwing: 'dickgrayson', batgirl: 'barbaragordon', constantine: 'johnconstantine', batmanbeyond: 'terrymcginnis',
+    shazam: 'billybatson', incrediblehulk: 'hulk', submariner: 'namor', msmarvel: 'kamalakhan', superboy: 'connerkent', spidergwen: 'gwenstacy',
+};
+
+/** Which characters here still want the description of one of these Batcave cards (missing, or older than 30 days), and how
+ *  many wait for a later page. Batcave lists the best known first, so the first card that fits is the right namesake. */
+export async function wantedCharacters(cards: { name: string, publisher: string }[]) {
+    const [all, saved] = await Promise.all([characters(), prisma.systemSetting.findMany({ where: { key: { startsWith: 'character_guide:' } } })]);
+    const fresh = new Set(saved.filter(r => (JSON.parse(r.value) as CharacterGuide).at > Date.now() - INFO_MS).map(r => r.key));
+    const open = all.filter(c => !fresh.has(guideKey(c)));
+    const wanted = open.flatMap(c => {
+        const key = normSeriesName(c.name);
+        const index = cards.findIndex(b => [key, BATCAVE_NAMES[key]].includes(normSeriesName(b.name)) && normalizePublisher(b.publisher) === c.publisher);
+        return index < 0 ? [] : [{ index, name: c.name, publisher: c.publisher }];
+    });
+    return { wanted, open: open.length - wanted.length };
+}
+
+export async function saveCharacterGuide(publisher: string, name: string, page: { html?: unknown, realName?: unknown, firstAppearance?: unknown, powers?: unknown }): Promise<boolean> {
+    const description = sanitizeDescription(typeof page.html === 'string' ? page.html.slice(0, 200_000) : '', 'https://batcave.biz').trim();
+    if (!description || !(await characters()).some(c => c.publisher === publisher && c.name === name)) return false;
+    const text = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim().slice(0, 200) : null;
+    const guide: CharacterGuide = {
+        at: Date.now(), description, realName: text(page.realName), firstAppearance: text(page.firstAppearance),
+        powers: (Array.isArray(page.powers) ? page.powers : []).map(text).filter((p): p is string => !!p).slice(0, 30),
+    };
+    const key = guideKey({ publisher, name }), value = JSON.stringify(guide);
+    await prisma.systemSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
+    return true;
 }

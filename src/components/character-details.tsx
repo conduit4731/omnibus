@@ -7,9 +7,9 @@ import { Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { BatcaveButton } from "@/components/batcave-button"
 import { SeriesLink } from "@/components/series-link"
-import type { CharacterFacts, CharacterSeries } from "@/lib/character-info"
+import type { CharacterFacts, CharacterGuide, CharacterSeries } from "@/lib/character-info"
 
-type Collections = { series: CharacterSeries[], events: { id: string, name: string, shared: number }[] }
+type Collections = { series: CharacterSeries[], events: { id: string, name: string, shared: number }[], guide: CharacterGuide | null }
 export type CharacterInfo = { facts: CharacterFacts | null | undefined, factsError: string | null, collections: Collections | null }
 
 /** Own data at once, ComicVine's facts when they arrive; facts undefined = still loading. */
@@ -21,7 +21,7 @@ export function useCharacterInfo(name: string | undefined, publisher: string | u
         const url = `/api/characters/info?name=${encodeURIComponent(name)}&publisher=${encodeURIComponent(publisher)}`
         const set = (part: Partial<CharacterInfo>) => { if (current) setInfo(i => ({ ...i, ...part })) }
         set({ facts: undefined, factsError: null, collections: null })
-        fetch(url).then(r => r.ok ? r.json() : null).catch(() => null).then(d => set({ collections: d || { series: [], events: [] } }))
+        fetch(url).then(r => r.ok ? r.json() : null).catch(() => null).then(d => set({ collections: d || { series: [], events: [], guide: null } }))
         fetch(`${url}&facts=1`).then(r => r.json()).catch(() => ({ error: "Omnibus is not answering right now." })).then(d => set({ facts: d.facts ?? null, factsError: d.error || null }))
         return () => { current = false }
     }, [name, publisher, version])
@@ -34,7 +34,7 @@ function Heading({ children }: { children: React.ReactNode }) {
     return <h2 className="text-sm font-bold uppercase tracking-wide text-muted-foreground border-b border-border pb-3">{children}</h2>
 }
 
-export function CharacterFactsRow({ facts, fallback }: { facts: CharacterFacts | null | undefined, fallback: [string, React.ReactNode][] }) {
+export function CharacterFactsRow({ facts, fallback }: { facts: Pick<CharacterFacts, 'realName' | 'firstAppearance'> & { appearances?: number } | null | undefined, fallback: [string, React.ReactNode][] }) {
     const rows: [string, React.ReactNode][] = [
         ...(facts?.realName ? [["Real name", facts.realName] as [string, string]] : []),
         ...(facts?.firstAppearance ? [["First appearance", facts.firstAppearance] as [string, string]] : []),
@@ -53,9 +53,11 @@ export function CharacterDescription({ info, publisher, known }: { info: Charact
     const [allEvents, setAllEvents] = useState(false)
     const { facts, factsError, collections } = info
     const events = collections?.events || []
+    const guide = collections?.guide
     return (
         <>
-            {facts === undefined ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="w-4 h-4 animate-spin" /> Loading the biography from ComicVine…</p>
+            {guide && <div className="prose prose-sm dark:prose-invert max-w-4xl" dangerouslySetInnerHTML={{ __html: guide.description }} />}
+            {guide ? null : facts === undefined ? <p className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="w-4 h-4 animate-spin" /> Loading the biography from ComicVine…</p>
                 : facts?.description || facts?.deck ? (
                     <div className="space-y-3 max-w-4xl">
                         {facts.deck && <p className="leading-relaxed">{facts.deck}</p>}
