@@ -44,7 +44,7 @@ function requestIssue(r: { issueNumber: string | null; activeDownloadName: strin
     return normIssueNumber(issueNumberOf(r) || '');
 }
 
-async function cvKey(): Promise<string> {
+export async function cvKey(): Promise<string> {
     const key = (await prisma.systemSetting.findUnique({ where: { key: 'cv_api_key' } }))?.value;
     if (!key) throw new Error('No ComicVine API key in Omnibus');
     return key;

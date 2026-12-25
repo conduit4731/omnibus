@@ -4,7 +4,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { ArrowLeft, Loader2, Search, Star, User } from "lucide-react"
+import { ArrowLeft, Loader2, Plus, Search, Star, User } from "lucide-react"
 import { useSession } from "next-auth/react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
@@ -51,7 +51,7 @@ function Portrait({ c, className }: { c: Character, className: string }) {
 }
 
 // Admin: pick one of ComicVine's matches, paste an image URL, or go back to the automatic pick
-type Candidate = { name: string, publisher: string | null, deck: string | null, url: string }
+type Candidate = { id: number, appearances: number, name: string, publisher: string | null, deck: string | null, url: string }
 function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void }) {
     const [open, setOpen] = useState(false)
     const [candidates, setCandidates] = useState<Candidate[] | null>(null)
@@ -105,6 +105,65 @@ function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void 
     )
 }
 
+// Admin: a character the catalog lacks. ComicVine search → a list of every issue it appears in, built in the background
+function AddCharacter({ onAdded }: { onAdded: () => void }) {
+    const [open, setOpen] = useState(false)
+    const [name, setName] = useState("")
+    const [candidates, setCandidates] = useState<Candidate[] | null>(null)
+    const [busy, setBusy] = useState(false)
+    const [message, setMessage] = useState<string | null>(null)
+    const search = async () => {
+        setBusy(true); setMessage(null); setCandidates(null)
+        const d = await fetch(`/api/characters/portrait?name=${encodeURIComponent(name.trim())}&candidates=1`).then(r => r.json()).catch(() => ({ error: "ComicVine is not answering right now." }))
+        setBusy(false); setCandidates(d.candidates || null); setMessage(d.error || null)
+    }
+    const add = async (k: Candidate) => {
+        setBusy(true); setMessage(`Adding ${k.name}: reading ${k.appearances || 'all'} appearances from ComicVine. This can take a few minutes; you can close this window.`)
+        const fail = (error?: string) => { setBusy(false); setMessage(error || "Could not add the character.") }
+        const res = await fetch('/api/batcave/character', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: k.name, publisher: k.publisher, cvCharacterId: k.id }) }).catch(() => null)
+        if (!res?.ok) return fail((await res?.json().catch(() => null))?.error)
+        for (let misses = 0; misses < 5;) {
+            await new Promise(r => setTimeout(r, 3000))
+            const job = await fetch(`/api/batcave/character?name=${encodeURIComponent(k.name)}&publisher=${encodeURIComponent(k.publisher || '')}`).then(r => r.ok ? r.json() : null).catch(() => null)
+            if (!job) { misses++; continue }
+            misses = 0
+            if (job.state === 'running') continue
+            if (job.state !== 'done') return fail(job.error)
+            setBusy(false); setMessage(`${k.name} added with ${job.total} issues.`); onAdded()
+            return
+        }
+        fail("Omnibus is not answering. Check the Characters page in a few minutes.")
+    }
+    return (
+        <>
+            <Button size="sm" className="font-bold" onClick={() => setOpen(true)}><Plus className="w-4 h-4 mr-1.5" /> Add character</Button>
+            <Dialog open={open} onOpenChange={setOpen}>
+                <DialogContent className="sm:max-w-2xl w-[95%] max-h-[85vh] overflow-y-auto bg-background border-border">
+                    <DialogHeader>
+                        <DialogTitle>Add a character</DialogTitle>
+                        <DialogDescription>Lists every issue ComicVine names the character in, cameos and collected editions included. For a curated order, use the userscript&apos;s button on comicbookreadingorders.com.</DialogDescription>
+                    </DialogHeader>
+                    <form className="flex gap-2" onSubmit={e => { e.preventDefault(); if (name.trim() && !busy) search() }}>
+                        <Input autoFocus aria-label="Character name" placeholder="Doctor Doom" value={name} onChange={e => setName(e.target.value)} />
+                        <Button type="submit" disabled={busy || !name.trim()}>{busy ? <Loader2 className="w-4 h-4 animate-spin" /> : "Search"}</Button>
+                    </form>
+                    {message && <p role="status" className="text-sm">{message}</p>}
+                    {candidates?.length === 0 && <p className="text-sm text-muted-foreground">ComicVine has no character by this name.</p>}
+                    <div className="grid grid-cols-3 sm:grid-cols-5 gap-3">
+                        {candidates?.map(k => (
+                            <button key={k.id} disabled={busy || !k.publisher} onClick={() => add(k)} className="text-left space-y-1 group disabled:opacity-50" title={k.deck || k.name}>
+                                <img src={k.url} alt="" className="w-full aspect-[2/3] object-cover object-top rounded-md border border-border group-hover:ring-2 group-hover:ring-primary" />
+                                <p className="text-[11px] font-bold leading-tight line-clamp-2">{k.name}</p>
+                                <p className="text-[10px] text-muted-foreground line-clamp-1">{k.publisher || 'no publisher'} · {k.appearances} issues</p>
+                            </button>
+                        ))}
+                    </div>
+                </DialogContent>
+            </Dialog>
+        </>
+    )
+}
+
 // Star a character: all of its reading lists become favorites and show on the home screen under "Characters"
 function FavoriteCharacter({ c }: { c: Character }) {
     const [ids, setIds] = useState<string[] | null>(null)
@@ -147,9 +206,8 @@ function CharactersContent() {
     const [favOnly, setFavOnly] = useState(false)
     useEffect(() => { fetch('/api/reading-lists/favorites').then(r => r.ok ? r.json() : { listIds: [] }).then(d => setFavoriteIds(d.listIds || [])).catch(() => {}) }, [selected])
 
-    useEffect(() => {
-        fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(all.filter(l => l.category === 'Characters' && l.subject)))
-    }, [])
+    const loadLists = () => fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(all.filter(l => l.category === 'Characters' && l.subject)))
+    useEffect(() => { loadLists() }, [])
 
     const characters = useMemo(() => {
         const m = new Map<string, Character>()
@@ -219,6 +277,7 @@ function CharactersContent() {
                 <Chip active={publisher === "All"} onClick={() => setPublisher("All")} label="All" count={characters.length} />
                 {publishers.map(p => <Chip key={p} active={publisher === p} onClick={() => setPublisher(p)} label={p} count={characters.filter(c => c.publisher === p).length} />)}
                 <div className="flex-1" />
+                {isAdmin && <AddCharacter onAdded={loadLists} />}
                 <div className="relative w-full sm:w-60">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                     <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search characters…" className="pl-9 rounded-full h-9" />

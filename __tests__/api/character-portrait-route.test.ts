@@ -35,7 +35,7 @@ describe('character portrait route (fork)', () => {
             { id: 2, name: 'Flash', image: null, publisher: { name: 'DC Comics' } },
         ] } });
         const body = await (await get('name=Flash&publisher=DC&candidates=1')).json();
-        expect(body.candidates).toEqual([{ name: 'Flash', publisher: 'DC Comics', deck: 'Barry Allen', url: 'https://cv/barry.jpg' }]);
+        expect(body.candidates).toEqual([{ id: 1, appearances: 0, name: 'Flash', publisher: 'DC Comics', deck: 'Barry Allen', url: 'https://cv/barry.jpg' }]);
     });
 
     it('admins set a portrait by hand and reset it; others may not', async () => {

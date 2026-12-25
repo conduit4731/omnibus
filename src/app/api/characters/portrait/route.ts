@@ -51,7 +51,7 @@ export async function GET(request: Request) {
         try {
             const found = await searchCharacters(cvKey, name, 20);
             return NextResponse.json({ candidates: found.filter(r => r.image).map(r => ({
-                name: r.name, publisher: r.publisher?.name || null, deck: r.deck || null, url: r.image.medium_url || r.image.original_url,
+                id: r.id, appearances: Number(r.count_of_issue_appearances) || 0, name: r.name, publisher: r.publisher?.name || null, deck: r.deck || null, url: r.image.medium_url || r.image.original_url,
             })) });
         } catch {
             return NextResponse.json({ error: 'ComicVine is not answering right now.' }, { status: 503 });
