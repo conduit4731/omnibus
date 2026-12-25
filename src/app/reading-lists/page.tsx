@@ -34,6 +34,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ReadingListPicker } from "@/components/reading-list-picker"
 import { nextInList } from "@/lib/reading-list-next"
 import { SeriesLink } from "@/components/series-link"
+import { SIDE_BUTTON, SideFacts, SideProgress } from "@/components/side-column"
 import { Chip, useListCovers } from "@/components/list-cards"
 import { classifyList, displayListName, subjectOf } from "@/lib/reading-list-groups"
 
@@ -42,8 +43,6 @@ const kindOf = (item: any): 'issue' | 'annual' | 'collected' => item.kind
     || (item.issue?.isAnnual || /\bannual\b/i.test(item.title || '') ? 'annual' : COLLECTED_TITLE.test(item.title || '') ? 'collected' : 'issue')
 const COLLECTED_TITLE = /\b(?:omnibus|tpb|hardcover|compendium)\b/i
 const KINDS = [['all', 'All'], ['issue', 'Issues'], ['annual', 'Annuals'], ['collected', 'Omnibus & collected']] as const
-
-const SIDE_BUTTON = "w-full h-11 rounded-xl font-bold"
 
 /** The list's cover: its own or its first issue's, else one from ComicVine (as on the cards). */
 function ListPoster({ id, covers, own }: { id: string, covers: string[], own?: string | null }) {
@@ -832,11 +831,7 @@ function ReadingListsContent() {
               <div className="grid gap-6 lg:grid-cols-[300px_minmax(0,1fr)] items-start">
                   <aside className="rounded-2xl border border-border bg-card p-4 space-y-3">
                       <ListPoster key={activeList.id} id={activeList.id} covers={activeSummary?.covers || []} own={activeList.coverUrl || activeList.items.find((i: any) => i.issue?.coverUrl)?.issue.coverUrl} />
-                      <div className="rounded-xl border border-border p-3 space-y-2 text-center">
-                          <p className="text-2xl font-black">{activeList.items.length ? Math.round(100 * readCount / activeList.items.length) : 0}%</p>
-                          <div className="h-1.5 rounded-full bg-muted overflow-hidden"><div className="h-full bg-primary transition-all" style={{ width: `${activeList.items.length ? (100 * readCount / activeList.items.length) : 0}%` }} /></div>
-                          <p className="text-[11px] uppercase text-muted-foreground">{readCount} of {activeList.items.length} read</p>
-                      </div>
+                      <SideProgress read={readCount} total={activeList.items.length} />
                       <div className="grid grid-cols-2 lg:grid-cols-1 gap-3">
                       {nextUp && skippedMissing.length === 0 && (
                           <Button asChild className={SIDE_BUTTON} title={`${nextUp.issue.series.name} #${nextUp.issue.number}`}>
@@ -870,14 +865,12 @@ function ReadingListsContent() {
                           </Button>
                       )}
                       </div>
-                      <dl className="hidden lg:block rounded-xl bg-muted/60 p-4 space-y-2 text-sm">
-                          {([
-                              ["Publisher", activeSummary?.publisher], ["Era", activeSummary?.era],
-                              ["Years", activeSummary?.from && (activeSummary.to !== activeSummary.from ? `${activeSummary.from}–${activeSummary.to}` : activeSummary.from)],
-                              ["Issues", activeList.items.length], ["Owned", activeList.items.length - missingItems.length],
-                              ["Shared by", activeList.isGlobal && (activeList.user?.username || "Unknown")],
-                          ] as const).map(([label, value]) => (value || value === 0) && <div key={label}><dt className="text-xs text-muted-foreground">{label}:</dt><dd className="font-medium">{value}</dd></div>)}
-                      </dl>
+                      <SideFacts className="hidden lg:block" facts={[
+                          ["Publisher", activeSummary?.publisher], ["Era", activeSummary?.era],
+                          ["Years", activeSummary?.from && (activeSummary.to !== activeSummary.from ? `${activeSummary.from}–${activeSummary.to}` : activeSummary.from)],
+                          ["Issues", activeList.items.length], ["Owned", activeList.items.length - missingItems.length],
+                          ["Shared by", activeList.isGlobal && (activeList.user?.username || "Unknown")],
+                      ]} />
                   </aside>
 
                   <div className="min-w-0 space-y-6">

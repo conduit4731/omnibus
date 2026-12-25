@@ -9,7 +9,7 @@ import { BatcaveButton } from "@/components/batcave-button"
 import { SeriesLink } from "@/components/series-link"
 import type { CharacterFacts, CharacterGuide, CharacterSeries } from "@/lib/character-info"
 
-type Collections = { series: CharacterSeries[], events: { id: string, name: string, shared: number }[], guide: CharacterGuide | null }
+type Collections = { series: CharacterSeries[], events: { id: string, name: string, shared: number }[], guide: CharacterGuide | null, read: number }
 export type CharacterInfo = { facts: CharacterFacts | null | undefined, factsError: string | null, collections: Collections | null }
 
 /** Own data at once, ComicVine's facts when they arrive; facts undefined = still loading. */
@@ -21,31 +21,17 @@ export function useCharacterInfo(name: string | undefined, publisher: string | u
         const url = `/api/characters/info?name=${encodeURIComponent(name)}&publisher=${encodeURIComponent(publisher)}`
         const set = (part: Partial<CharacterInfo>) => { if (current) setInfo(i => ({ ...i, ...part })) }
         set({ facts: undefined, factsError: null, collections: null })
-        fetch(url).then(r => r.ok ? r.json() : null).catch(() => null).then(d => set({ collections: d || { series: [], events: [], guide: null } }))
+        fetch(url).then(r => r.ok ? r.json() : null).catch(() => null).then(d => set({ collections: d || { series: [], events: [], guide: null, read: 0 } }))
         fetch(`${url}&facts=1`).then(r => r.json()).catch(() => ({ error: "Omnibus is not answering right now." })).then(d => set({ facts: d.facts ?? null, factsError: d.error || null }))
         return () => { current = false }
     }, [name, publisher, version])
     return info
 }
 
-export const Tag = ({ children }: { children: React.ReactNode }) => <span className="inline-block text-xs px-3 py-1 rounded-full bg-muted/60 border border-border">{children}</span>
+const Tag = ({ children }: { children: React.ReactNode }) => <span className="inline-block text-xs px-3 py-1 rounded-full bg-muted/60 border border-border">{children}</span>
 
 function Heading({ children }: { children: React.ReactNode }) {
     return <h2 className="text-sm font-bold uppercase tracking-wide text-muted-foreground border-b border-border pb-3">{children}</h2>
-}
-
-export function CharacterFactsRow({ facts, fallback }: { facts: Pick<CharacterFacts, 'realName' | 'firstAppearance'> & { appearances?: number } | null | undefined, fallback: [string, React.ReactNode][] }) {
-    const rows: [string, React.ReactNode][] = [
-        ...(facts?.realName ? [["Real name", facts.realName] as [string, string]] : []),
-        ...(facts?.firstAppearance ? [["First appearance", facts.firstAppearance] as [string, string]] : []),
-        ...(facts?.appearances ? [["Appearances", facts.appearances.toLocaleString("en")] as [string, string]] : []),
-        ...fallback,
-    ]
-    return (
-        <dl className="flex flex-wrap gap-x-6 gap-y-3 text-sm">
-            {rows.map(([label, value]) => <div key={label}><dt className="text-xs uppercase text-muted-foreground">{label}</dt><dd className="font-bold">{value}</dd></div>)}
-        </dl>
-    )
 }
 
 export function CharacterDescription({ info, publisher, known }: { info: CharacterInfo, publisher: string, known: Set<string> }) {
@@ -67,6 +53,7 @@ export function CharacterDescription({ info, publisher, known }: { info: Charact
                         </>}
                     </div>
                 ) : <p className="italic text-sm text-muted-foreground">{factsError || "ComicVine has no description of this character."}</p>}
+            {!!(facts || guide)?.powers.length && <div className="flex flex-wrap gap-2 border-y border-border py-4">{(facts || guide)!.powers.map(p => <Tag key={p}>{p}</Tag>)}</div>}
             {!!facts?.related.length && (
                 <section className="space-y-4">
                     <Heading>Characters</Heading>

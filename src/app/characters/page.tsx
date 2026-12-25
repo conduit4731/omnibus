@@ -4,15 +4,17 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { ArrowLeft, Loader2, Plus, RefreshCw, Search, Star, User } from "lucide-react"
+import { Loader2, Plus, RefreshCw, Search, Star, User } from "lucide-react"
 import { useSession } from "next-auth/react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
 import { PageTabs } from "@/components/page-tabs"
-import { CharacterDescription, CharacterFactsRow, CharacterMetadata, Tag, useCharacterInfo } from "@/components/character-details"
-import { byEra, EventTimeline } from "@/components/event-timeline"
+import { AllSources, BatcaveButton } from "@/components/batcave-button"
+import { SIDE_BUTTON, SideFacts, SideProgress } from "@/components/side-column"
+import { CharacterDescription, CharacterMetadata, useCharacterInfo } from "@/components/character-details"
+import { byEra, chronological, EventTimeline, ReadButton, RequestMissingButton } from "@/components/event-timeline"
 
 type Character = { key: string, name: string, publisher: string, lists: ListSummary[], issues: number, owned: number, read: number }
 
@@ -76,7 +78,7 @@ function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void 
     }
     return (
         <>
-            <Button variant="outline" size="sm" className="w-40 sm:w-48 font-bold" onClick={() => setOpen(true)}>Change portrait</Button>
+            <Button variant="secondary" className={SIDE_BUTTON} onClick={() => setOpen(true)}><User className="w-4 h-4 mr-2" /> Change portrait</Button>
             <Dialog open={open} onOpenChange={setOpen}>
                 <DialogContent className="sm:max-w-2xl w-[95%] max-h-[85vh] overflow-y-auto bg-background border-border">
                     <DialogHeader>
@@ -134,10 +136,10 @@ function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void
     }
     return (
         <>
-            <Button variant="outline" size="sm" className="font-bold" disabled={busy} onClick={run} title="Runs by itself once a week">
+            <Button variant="secondary" className={SIDE_BUTTON} disabled={busy} onClick={run} title="Runs by itself once a week">
                 {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} Check for new issues
             </Button>
-            {message && <span role="status" className="text-sm text-muted-foreground">{message}</span>}
+            {message && <p role="status" className="text-xs text-center text-muted-foreground">{message}</p>}
         </>
     )
 }
@@ -209,10 +211,10 @@ function FavoriteCharacter({ c }: { c: Character }) {
         setBusy(false)
     }
     return (
-        <Button variant={on ? "default" : "outline"} size="sm" className="font-bold" disabled={busy} onClick={toggle}
+        <Button variant="secondary" className={SIDE_BUTTON} aria-pressed={on} disabled={busy} onClick={toggle}
             title={on ? "Von der Startseite nehmen" : "Auf der Startseite unter „Characters“ zeigen"}>
             {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Star className={`w-4 h-4 mr-1.5 ${on ? 'fill-amber-400 text-amber-400' : ''}`} />}
-            {on ? "Auf der Startseite" : "Auf die Startseite"}
+            {on ? "On the home screen" : "Add to home screen"}
         </Button>
     )
 }
@@ -223,6 +225,7 @@ function CharactersContent() {
     const { data: session } = useSession()
     const isAdmin = (session?.user as any)?.role === 'ADMIN'
     const [view, pickView] = useStoredView("omnibus-character-view", VIEWS)
+    const canRequest = isAdmin || !!(session?.user as any)?.canRequest
     const [portraitVersion, setPortraitVersion] = useState(0)
     const params = useSearchParams()
     const selected = params.get("c")
@@ -252,50 +255,62 @@ function CharactersContent() {
     const current = selected ? characters.find(c => c.key === selected) : null
     const info = useCharacterInfo(current?.name, current?.publisher, lists)
     const facts = info.facts || info.collections?.guide  // ComicVine, until then (or without it) what the userscript brought from Batcave
-    const [tab, setTab] = useState(params.get("tab") || "description")
+    const [tab, setTab] = useState(params.get("tab") || "lists")
 
     if (lists === null) return <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
 
     if (current) {
+        // Each issue once: the lists of a character overlap
+        const series = info.collections?.series || []
+        const total = info.collections ? series.reduce((n, x) => n + x.total, 0) : current.issues
+        const missing = series.flatMap(x => x.missingIds)
+        const ordered = chronological(current.lists).filter(l => l.ownedCount > l.readCount)
+        const readNext = ordered.find(l => l.readCount > 0) || ordered[0]
         return (
             <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-8">
-                <Link href="/characters" className="inline-flex items-center gap-2 text-sm font-bold text-muted-foreground hover:text-foreground"><ArrowLeft className="w-4 h-4" /> Characters</Link>
-                <div className="flex flex-col sm:flex-row gap-6 rounded-2xl border border-border bg-card p-6">
-                    <div className="space-y-2 shrink-0">
-                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-40 sm:w-[200px] aspect-[200/313] rounded-xl shadow-lg" />
-                        {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
-                    </div>
-                    <div className="space-y-4 min-w-0">
-                        <div>
-                            <p className="text-[15px] font-bold uppercase tracking-wide text-primary">{current.publisher}</p>
-                            <h1 className="text-[32px] leading-tight font-bold">{current.name}</h1>
-                        </div>
-                        <div className="flex flex-wrap items-center gap-3">
+                <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/characters" className="text-foreground hover:text-primary">Characters</Link> » <span aria-current="page">{current.name}</span></nav>
+                {/* Same layout as a reading list's page: portrait, buttons and facts beside the tabs */}
+                <div className="grid gap-6 lg:grid-cols-[300px_minmax(0,1fr)] items-start">
+                    <aside className="rounded-2xl border border-border bg-card p-4 space-y-3">
+                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-40 lg:w-full mx-auto aspect-[2/3] rounded-xl" />
+                        <SideProgress read={info.collections?.read ?? current.read} total={total} />
+                        <div className="grid grid-cols-2 lg:grid-cols-1 gap-3">
+                            {readNext && <ReadButton l={readNext} className={`${SIDE_BUTTON} text-sm`} suffix=" Reading" />}
                             <FavoriteCharacter key={`F:${current.key}`} c={current} />
                             {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
+                            {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
                         </div>
-                        <CharacterFactsRow facts={facts} fallback={[["Read", `${current.read} of ${current.issues}`]]} />
-                        {!!facts?.powers.length && <div className="flex flex-wrap gap-1.5">{facts.powers.slice(0, 12).map(p => <Tag key={p}>{p}</Tag>)}</div>}
-                        <div className="flex flex-wrap items-center gap-4">
-                            <Button className="rounded-full font-bold" onClick={() => setTab("lists")}>{current.lists.length} reading order{current.lists.length === 1 ? "" : "s"}</Button>
-                            <span className="text-sm text-muted-foreground">{current.owned} issues ready to read</span>
-                        </div>
+                        <SideFacts className="hidden lg:block" facts={[
+                            ["Publisher", current.publisher], ["Real name", facts?.realName], ["First appearance", facts?.firstAppearance],
+                            ["Appearances", info.facts?.appearances.toLocaleString("en")], ["Reading lists", current.lists.length], ["Issues", total], ["Owned", total - missing.length],
+                        ]} />
+                    </aside>
+                    <div className="min-w-0 space-y-6">
+                        <h1 className="text-2xl sm:text-3xl font-bold leading-tight break-words">{current.name}</h1>
+                        <PageTabs value={tab} onValueChange={setTab} tabs={[
+                            { value: "description", label: "Description", content: <CharacterDescription key={current.key} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} /> },
+                            { value: "metadata", label: "Metadata", content: <CharacterMetadata key={current.key} info={info} /> },
+                            { value: "lists", label: `Reading lists (${current.lists.length})`, content: <>
+                                <div className="flex flex-wrap items-center justify-end gap-3">
+                                    <ViewToggle views={VIEWS} view={view} onPick={pickView} />
+                                    {missing.length > 0 && (
+                                        <AllSources label="Download all">
+                                            {canRequest && <RequestMissingButton key={current.key} lists={current.lists} only={missing} title={current.name} />}
+                                            <BatcaveButton title={`Die ${missing.length} fehlenden über Batcave`} body={{ listItemIds: missing }} />
+                                        </AllSources>
+                                    )}
+                                </div>
+                                {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
+                                {view === "list" ? <EventTimeline events={current.lists} noun="reading list" /> : byEra(current.lists).map(g => (
+                                    <section key={g.era} className="space-y-3">
+                                        <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading list{g.rows.length === 1 ? '' : 's'}</span></h2>
+                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-8 gap-y-8 px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+                                    </section>
+                                ))}
+                            </> },
+                        ]} />
                     </div>
                 </div>
-                <PageTabs value={tab} onValueChange={setTab} tabs={[
-                    { value: "description", label: "Description", content: <CharacterDescription key={current.key} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} /> },
-                    { value: "metadata", label: "Metadata", content: <CharacterMetadata key={current.key} info={info} /> },
-                    { value: "lists", label: `Reading orders (${current.lists.length})`, content: <>
-                        <div className="flex justify-end"><ViewToggle views={VIEWS} view={view} onPick={pickView} /></div>
-                        {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
-                        {view === "list" ? <EventTimeline events={current.lists} /> : byEra(current.lists).map(g => (
-                            <section key={g.era} className="space-y-3">
-                                <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading order{g.rows.length === 1 ? '' : 's'}</span></h2>
-                                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-8">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
-                            </section>
-                        ))}
-                    </> },
-                ]} />
             </div>
         )
     }

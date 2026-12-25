@@ -86,7 +86,7 @@ export async function characterCollections(publisher: string, name: string, user
     const listId = { in: [...s.listIds, ...Object.values(s.ownIds)] };
     const items = await prisma.readingListItem.findMany({
         where: { listId, list: visible, ...access }, orderBy: { order: 'asc' },
-        select: { id: true, title: true, cvIssueId: true, issue: { select: { filePath: true, series: { select: { name: true, year: true, folderPath: true, status: true } } } } },
+        select: { id: true, title: true, cvIssueId: true, issueId: true, issue: { select: { filePath: true, series: { select: { name: true, year: true, folderPath: true, status: true } } } } },
     });
     const mine = new Set(items.map(i => i.cvIssueId).filter(Boolean));
     const events = (await prisma.readingList.findMany({
@@ -94,8 +94,10 @@ export async function characterCollections(publisher: string, name: string, user
         select: { id: true, name: true, items: { where: { cvIssueId: { not: null } }, select: { cvIssueId: true } } },
     })).map(e => ({ id: e.id, name: displayListName(e.name), shared: e.items.filter(i => mine.has(i.cvIssueId)).length }))
         .filter(e => e.shared > 0).sort((a, b) => b.shared - a.shared);
+    const done = new Set((await prisma.readProgress.findMany({ where: { userId, isCompleted: true }, select: { issueId: true } })).map(p => p.issueId));
+    const read = new Set(items.flatMap(i => i.issueId && done.has(i.issueId) ? [i.issueId] : [])).size;
     const guide = await prisma.systemSetting.findUnique({ where: { key: guideKey(s) } });
-    return { series: groupSeries(items), events, guide: guide ? JSON.parse(guide.value) as CharacterGuide : null };
+    return { series: groupSeries(items), events, read, guide: guide ? JSON.parse(guide.value) as CharacterGuide : null };
 }
 
 const guideKey = (c: { publisher: string, name: string }) => `character_guide:${c.publisher}:${c.name}`.slice(0, 190);
