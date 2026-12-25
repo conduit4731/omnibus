@@ -34,6 +34,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { ReadingListPicker } from "@/components/reading-list-picker"
 import { nextInList } from "@/lib/reading-list-next"
 import { SeriesLink } from "@/components/series-link"
+import { Chip } from "@/components/list-cards"
+import { classifyList, subjectOf } from "@/lib/reading-list-groups"
+
+// Fork: which filter of a character's list an entry belongs to
+const kindOf = (item: any): 'issue' | 'annual' | 'collected' => item.kind
+    || (item.issue?.isAnnual || /\bannual\b/i.test(item.title || '') ? 'annual' : COLLECTED_TITLE.test(item.title || '') ? 'collected' : 'issue')
+const COLLECTED_TITLE = /\b(?:omnibus|tpb|hardcover|compendium)\b/i
+const KINDS = [['all', 'All'], ['issue', 'Issues'], ['annual', 'Annuals'], ['collected', 'Omnibus & collected']] as const
 
 type ListSeries = { id: string; name: string; folderPath: string | null; metadataId: string | null; metadataSource: string | null }
 
@@ -208,6 +216,7 @@ function ReadingListsContent() {
   const [isMounted, setIsMounted] = useState(false)
 
   // Fork: compact table in reading order (default) or the drag & drop list for reordering
+  const [kind, setKind] = useState<typeof KINDS[number][0]>('all')
   const [viewMode, setViewMode] = useState<'table' | 'flat'>('table')
 
   // #270: the list on screen, as the ?id= effect below needs it without re-running on it.
@@ -707,6 +716,8 @@ function ReadingListsContent() {
 
   const activeList = activeDetail?.id === activeListId ? activeDetail : null;
   // Linked to a library issue that has no file yet (e.g. WANTED) counts as missing, not readable
+  // Fork: a character's list also shows annuals and collected editions beside the reading order (src/lib/character-extras.ts)
+  const tableRows: any[] = !activeList ? [] : activeList.description?.endsWith('/Collected') ? activeList.items.map((i: any) => ({ ...i, kind: 'collected' })) : [...activeList.items, ...(activeList.extras || [])];
   const missingItems = activeList ? activeList.items.filter((i: any) => !i.issue?.filePath) : [];
   const readCount = activeList ? activeList.items.filter((i: any) => i.progress?.isCompleted).length : 0;
   const { item: nextUp, skipped: skippedMissing } = nextInList<any>(activeList?.items || []);
@@ -888,7 +899,7 @@ function ReadingListsContent() {
                       </CardHeader>
                   </Card>
 
-                  <PageTabs defaultValue="issues" tabs={[{ value: 'metadata', label: 'Metadata', content: (<>
+                  <PageTabs defaultValue="issues" tabs={([{ value: 'metadata', label: 'Metadata', content: (<>
                   {seriesSummary.length > 1 && (
                       <Card className="border-border bg-background/80">
                           <CardHeader className="pb-2">
@@ -947,6 +958,16 @@ function ReadingListsContent() {
                           {!activeList.description && !activeList.guide && <p className="italic text-muted-foreground">No description yet. Open the event on Batcave with the userscript to bring its guide over.</p>}
                       </div>
                   ) }, { value: 'issues', label: `Issues (${activeList.items.length})`, content: (<>
+                  {/* Fork: a character's list: description and metadata are on the character's page, here only its issues, annuals and omnibus */}
+                  {subjectOf(activeList.description) && viewMode === 'table' && (
+                      <div className="flex flex-wrap items-center gap-2">
+                          <Link href={`/characters?c=${encodeURIComponent(`${classifyList(activeList, []).publisher}:${subjectOf(activeList.description)}`)}&tab=lists`} className="inline-flex items-center gap-2 text-sm font-bold text-muted-foreground hover:text-foreground mr-3"><ArrowLeft className="w-4 h-4" /> {subjectOf(activeList.description)}</Link>
+                          {KINDS.map(([k, label]) => {
+                              const n = tableRows.filter((i: any) => k === 'all' || kindOf(i) === k).length
+                              return <Chip key={k} active={kind === k} onClick={() => setKind(k)} label={label} count={n} />
+                          })}
+                      </div>
+                  )}
                   {activeList.items.length === 0 ? (
                     <div className="text-center py-20 border-2 border-dashed rounded-xl border-border bg-muted/30">
                         <BookOpen className="w-12 h-12 mx-auto text-muted-foreground/50 mb-3" />
@@ -958,17 +979,19 @@ function ReadingListsContent() {
                       <div className="rounded-xl border border-border bg-background/80 overflow-hidden mb-20">
                           <table className="w-full table-fixed">
                               <tbody>
-                                  {activeList.items.map((item: any, index: number) => {
+                                  {tableRows.map((item: any, index: number) => {
+                                      const extra = index >= activeList.items.length;  // not part of the reading order
+                                      if (subjectOf(activeList.description) && kind !== 'all' && kindOf(item) !== kind) return null;
                                       if (hideRead && item.progress?.isCompleted) return null;
                                       const issue = item.issue;
                                       const owned = !!issue?.filePath;
-                                      const seriesName = seriesOfItem(item);
+                                      const seriesName = issue?.attachedVolume?.name || seriesOfItem(item);
                                       const number = issue?.number ?? (item.title.match(/#\s*([^\s#]+)\s*$/)?.[1] || '');
                                       const isRequesting = requestingIds.has(item.id);
                                       const isAlreadyRequested = requestedIds.has(item.id);
                                       return (
                                           <tr key={item.id} className={`border-b border-border text-sm hover:bg-muted/40 ${item.progress?.isCompleted ? 'opacity-55' : ''} ${item === nextUp ? 'bg-primary/10' : ''}`}>
-                                              <td className="w-12 pl-3 py-1.5 font-mono text-xs text-muted-foreground">{index + 1}</td>
+                                              <td className="w-12 pl-3 py-1.5 font-mono text-xs text-muted-foreground">{extra ? '+' : index + 1}</td>
                                               <td className="px-2 py-1.5 truncate">
                                                   <SeriesLink series={issue?.series} className={`font-medium ${owned ? 'text-foreground' : 'text-muted-foreground'}`}>{seriesName}</SeriesLink>
                                                   <span className="ml-2 font-bold">#{number}</span>
@@ -990,7 +1013,7 @@ function ReadingListsContent() {
                                                   )}
                                                   {!isAlreadyRequested && !item.issue?.filePath && <GetComicsButton disabled={isRequesting} onClick={() => handleRequestMissing(item, null, 'getcomics')} />}
                                                   {!isAlreadyRequested && !item.issue?.filePath && <BatcaveButton body={{ listItemIds: [item.id] }} />}
-                                                  {(isAdmin || activeList.userId === session?.user?.id) && (
+                                                  {!extra && (isAdmin || activeList.userId === session?.user?.id) && (
                                                       <Button variant="ghost" size="icon" className="h-8 w-8 text-red-500 hover:text-red-700 hidden sm:inline-flex" title="Remove from list" onClick={() => handleRemoveItem(item.id)}>
                                                           <Minus className="w-3.5 h-3.5" />
                                                       </Button>
@@ -1113,7 +1136,7 @@ function ReadingListsContent() {
                           </Droppable>
                       </DragDropContext>
                   )}
-                  </>) }]} />
+                  </>) }]).filter(t => t.value === 'issues' || !subjectOf(activeList.description))} />
               </div>
           ) : activeListId ? (
               <div className="flex justify-center py-32"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>

@@ -10,6 +10,8 @@ import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
+import { PageTabs } from "@/components/page-tabs"
+import { CharacterDescription, CharacterFactsRow, CharacterMetadata, Tag, useCharacterInfo } from "@/components/character-details"
 import { byEra, EventTimeline } from "@/components/event-timeline"
 
 type Character = { key: string, name: string, publisher: string, lists: ListSummary[], issues: number, owned: number, read: number }
@@ -247,41 +249,52 @@ function CharactersContent() {
         return [...m.values()].sort((a, b) => b.lists.length - a.lists.length || b.issues - a.issues)
     }, [lists])
 
+    const current = selected ? characters.find(c => c.key === selected) : null
+    const info = useCharacterInfo(current?.name, current?.publisher, lists)
+    const [tab, setTab] = useState(params.get("tab") || "description")
+
     if (lists === null) return <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
 
-    const current = selected ? characters.find(c => c.key === selected) : null
     if (current) {
         return (
             <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-8">
                 <Link href="/characters" className="inline-flex items-center gap-2 text-sm font-bold text-muted-foreground hover:text-foreground"><ArrowLeft className="w-4 h-4" /> Characters</Link>
-                <div className="flex flex-col sm:flex-row gap-6 rounded-2xl border border-border bg-card/60 p-6">
+                <div className="flex flex-col sm:flex-row gap-6 rounded-2xl border border-border bg-card p-6">
                     <div className="space-y-2 shrink-0">
-                        <Portrait key={portraitVersion} c={current} className="w-40 sm:w-48 aspect-[2/3] rounded-xl" />
+                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-40 sm:w-[200px] aspect-[200/313] rounded-xl shadow-lg" />
                         {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
                     </div>
-                    <div className="space-y-3">
-                        <p className="text-sm font-black uppercase tracking-widest text-primary">{current.publisher}</p>
-                        <div className="flex flex-wrap items-center gap-3">
-                            <h1 className="text-4xl font-black">{current.name}</h1>
-                            <FavoriteCharacter c={current} />
-                            {isAdmin && <UpdateCharacter key={current.key} c={current} onUpdated={loadLists} />}
+                    <div className="space-y-4 min-w-0">
+                        <div>
+                            <p className="text-[15px] font-bold uppercase tracking-wide text-primary">{current.publisher}</p>
+                            <h1 className="text-[32px] leading-tight font-bold">{current.name}</h1>
                         </div>
-                        <div className="flex flex-wrap gap-6 text-sm">
-                            <div><p className="text-xs uppercase text-muted-foreground">Reading orders</p><p className="font-bold">{current.lists.length}</p></div>
-                            <div><p className="text-xs uppercase text-muted-foreground">Issues</p><p className="font-bold">{current.issues}</p></div>
-                            <div><p className="text-xs uppercase text-muted-foreground">Owned</p><p className="font-bold">{current.owned}</p></div>
-                            <div><p className="text-xs uppercase text-muted-foreground">Read</p><p className="font-bold">{current.read}</p></div>
+                        <div className="flex flex-wrap items-center gap-3">
+                            <FavoriteCharacter key={`F:${current.key}`} c={current} />
+                            {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
+                        </div>
+                        <CharacterFactsRow facts={info.facts} fallback={[["Read", `${current.read} of ${current.issues}`]]} />
+                        {!!info.facts?.powers.length && <div className="flex flex-wrap gap-1.5">{info.facts.powers.slice(0, 12).map(p => <Tag key={p}>{p}</Tag>)}</div>}
+                        <div className="flex flex-wrap items-center gap-4">
+                            <Button className="rounded-full font-bold" onClick={() => setTab("lists")}>{current.lists.length} reading order{current.lists.length === 1 ? "" : "s"}</Button>
+                            <span className="text-sm text-muted-foreground">{current.owned} issues ready to read</span>
                         </div>
                     </div>
                 </div>
-                {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
-                <div className="flex justify-end"><ViewToggle views={VIEWS} view={view} onPick={pickView} /></div>
-                {view === "list" ? <EventTimeline events={current.lists} /> : byEra(current.lists).map(g => (
-                    <section key={g.era} className="space-y-3">
-                        <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading order{g.rows.length === 1 ? '' : 's'}</span></h2>
-                        <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-8">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
-                    </section>
-                ))}
+                <PageTabs value={tab} onValueChange={setTab} tabs={[
+                    { value: "description", label: "Description", content: <CharacterDescription key={current.key} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} /> },
+                    { value: "metadata", label: "Metadata", content: <CharacterMetadata key={current.key} info={info} /> },
+                    { value: "lists", label: `Reading orders (${current.lists.length})`, content: <>
+                        <div className="flex justify-end"><ViewToggle views={VIEWS} view={view} onPick={pickView} /></div>
+                        {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
+                        {view === "list" ? <EventTimeline events={current.lists} /> : byEra(current.lists).map(g => (
+                            <section key={g.era} className="space-y-3">
+                                <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading order{g.rows.length === 1 ? '' : 's'}</span></h2>
+                                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-8">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+                            </section>
+                        ))}
+                    </> },
+                ]} />
             </div>
         )
     }

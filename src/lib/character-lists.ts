@@ -62,7 +62,7 @@ async function knownIssues(names: Set<string>): Promise<Known[]> {
     ];
 }
 
-async function cv(path: string, params: Record<string, string | number>, timeout = 20000) {
+export async function cv(path: string, params: Record<string, string | number>, timeout = 20000) {
     const res = await cachedCvGet(`https://comicvine.gamespot.com/api/${path}/`, {
         params: { api_key: await cvKey(), format: 'json', ...params }, headers: { 'User-Agent': 'Omnibus/1.0' }, timeout,
     });
@@ -142,9 +142,11 @@ export const characterPath = (publisher: string, name: string, source: string) =
 
 /** Last path segment of a character's "new issues" list. */
 const UPDATES = 'Updates';
+/** … and of its list of new omnibus editions, trade paperbacks and hardcovers. */
+const COLLECTED_LIST = 'Collected';
 
 /** Creates the character's list, or refills it when it was added before. Read marks hang on the issue, not the entry, and stay. */
-export async function saveCharacterList(publisher: string, name: string, source: 'CBRO' | 'ComicVine' | typeof UPDATES, rows: Row[], title = `${name} (${source})`) {
+export async function saveCharacterList(publisher: string, name: string, source: 'CBRO' | 'ComicVine' | typeof UPDATES | typeof COLLECTED_LIST, rows: Row[], title = `${name} (${source})`) {
     if (!rows.length) throw new Error('Keine Hefte gefunden');
     const description = characterPath(publisher, name, source);
     const have = new Map<string, string>();
@@ -165,24 +167,25 @@ export async function saveCharacterList(publisher: string, name: string, source:
     }, { timeout: 30000 });
 }
 
-type Subject = { publisher: string; name: string; listIds: string[]; updatesId?: string };
+type Subject = { publisher: string; name: string; listIds: string[]; ownIds: Record<string, string> };
 
-/** Every character of the Characters page with its lists; the "new issues" list kept apart. */
-async function characters(): Promise<Subject[]> {
+/** Every character of the Characters page with its lists; the two lists written here (ownIds) kept apart. */
+export async function characters(): Promise<Subject[]> {
     const lists = await prisma.readingList.findMany({ where: { description: { contains: '/Characters/' } }, select: { id: true, name: true, description: true } });
     const out = new Map<string, Subject>();
     for (const l of lists) {
         const name = subjectOf(l.description), { publisher } = classifyList(l, []);
         if (!name) continue;
-        const s = out.get(`${publisher}:${name}`) || { publisher, name, listIds: [] };
-        if (l.description === characterPath(publisher, name, UPDATES)) s.updatesId = l.id; else s.listIds.push(l.id);
+        const s = out.get(`${publisher}:${name}`) || { publisher, name, listIds: [], ownIds: {} };
+        const own = [UPDATES, COLLECTED_LIST].find(x => l.description === characterPath(publisher, name, x));
+        if (own) s.ownIds[own] = l.id; else s.listIds.push(l.id);
         out.set(`${publisher}:${name}`, s);
     }
     return [...out.values()].filter(s => s.listIds.length);
 }
 
 /** ComicVine paths ("character/4005-1699") of characters and teams by that name, exact names first. */
-async function candidates(name: string, publisher: string): Promise<string[]> {
+export async function candidates(name: string, publisher: string): Promise<string[]> {
     const bare = (n?: string) => (n || '').toLowerCase().replace(/^the\s+/, '').trim();
     const hits: any[] = (await cv('search', { query: name, resources: 'character,team', limit: 20, field_list: 'id,name,publisher,api_detail_url' })).results || [];
     return hits.filter(h => !h.publisher?.name || samePublisher(h.publisher.name, publisher))
@@ -190,7 +193,7 @@ async function candidates(name: string, publisher: string): Promise<string[]> {
         .flatMap(h => h.api_detail_url?.match(/(?:character|team)\/\d{4}-\d+/)?.[0] ?? []).slice(0, 4);
 }
 
-const stateKey = (s: { publisher: string; name: string }) => `character_update:${s.publisher}:${s.name}`.slice(0, 190);
+export const stateKey = (s: { publisher: string; name: string }) => `character_update:${s.publisher}:${s.name}`.slice(0, 190);
 type State = { at: number; cv?: string };
 async function states(): Promise<Map<string, State>> {
     const rows = await prisma.systemSetting.findMany({ where: { key: { startsWith: 'character_update:' } } });
@@ -202,15 +205,14 @@ async function setState(s: Subject, state: State) {
 }
 
 // ComicVine has no "collected edition" field, only issue names such as "TPB", "HC", "Volume One"
-const COLLECTED = /^(?:vol(?:ume|\.)|sc\b|gn\b)|\b(?:tpb|hc|hardcover|softcover|trade paperback|omnibus|compendium)\b/i;
+export const COLLECTED = /^(?:vol(?:ume|\.)|sc\b|gn\b)|\b(?:tpb|hc|hardcover|softcover|trade paperback|omnibus|compendium)\b/i;
 
 /** The credited issues that carry the lists on: series the lists already follow, and new ones that are mostly about the
- *  character (credited in at least half of the issues). Guest spots elsewhere and collected editions stay out. */
+ *  character (credited in at least half of the issues). Guest spots elsewhere stay out. */
 export function mainIssues(issues: any[], listed: Set<string>): any[] {
     const perVolume = new Map<number, number>();
     for (const i of issues) perVolume.set(i.volume.id, (perVolume.get(i.volume.id) || 0) + 1);
-    return issues.filter(i => !COLLECTED.test(i.name || '')
-        && (listed.has(volumeTitle(i).toLowerCase()) || perVolume.get(i.volume.id)! * 2 >= (Number(i.vol.count_of_issues) || 1)));
+    return issues.filter(i => listed.has(volumeTitle(i).toLowerCase()) || perVolume.get(i.volume.id)! * 2 >= (Number(i.vol.count_of_issues) || 1));
 }
 
 /** Rebuilds a character's "new issues" list from scratch: once the catalog catches up, its issues leave this list again. */
@@ -235,9 +237,14 @@ async function updateSubject(s: Subject, state?: State): Promise<number> {
     const fresh = ids.filter(i => i > last && !have.has(i));
     if (fresh.length > MAX_APPEARANCES) throw new Error(`${fresh.length} neue Auftritte, das sind zu viele`);
     const listed = new Set(items.map(i => i.title.replace(/\s*#\s*\S+$/, '').toLowerCase()));
-    const rows = mainIssues((await publishedIssues(fresh, s.publisher)).filter(i => (yearOf(i.cover_date) ?? 0) >= newest), listed).map(toRow);
-    if (rows.length) await saveCharacterList(s.publisher, s.name, UPDATES, rows, `${s.name}: New issues since ${newest}`);
-    else if (s.updatesId) await prisma.readingList.delete({ where: { id: s.updatesId } });
+    const rows = mainIssues((await publishedIssues(fresh, s.publisher)).filter(i => (yearOf(i.cover_date) ?? 0) >= newest), listed);
+    const isCollected = (i: any) => COLLECTED.test(i.name || '') || COLLECTED.test(i.volume.name);
+    for (const [kind, label, part] of [
+        [UPDATES, 'New issues', rows.filter(i => !isCollected(i))], [COLLECTED_LIST, 'New omnibus & collected editions', rows.filter(isCollected)],
+    ] as const) {
+        if (part.length) await saveCharacterList(s.publisher, s.name, kind, part.map(toRow), `${s.name}: ${label} since ${newest}`);
+        else if (s.ownIds[kind]) await prisma.readingList.delete({ where: { id: s.ownIds[kind] } });
+    }
     await setState(s, { at: Date.now(), cv: path });
     return rows.length;
 }

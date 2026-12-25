@@ -64,10 +64,10 @@ describe('character lists (fork)', () => {
         expect(subjectOf(characterPath('Marvel', 'AC/DC', 'CBRO'))).toBe('AC-DC');
     });
 
-    it('new issues: followed series and series mostly about the character, no guest spots or collected editions', () => {
+    it('new issues: followed series and series mostly about the character, no guest spots', () => {
         const i = (id: number, volume: string, count: number, name = '') => ({ id, name, volume: { id: volume.length, name: volume }, vol: { start_year: '2016', count_of_issues: count } });
         const issues = [i(1, 'Batman', 160), i(2, 'Superman', 100), i(3, 'Joker War', 2), i(4, 'Dark Patterns', 1, 'TPB')];
-        expect(mainIssues(issues, new Set(['batman (2016)'])).map(x => x.id)).toEqual([1, 3]);
+        expect(mainIssues(issues, new Set(['batman (2016)'])).map(x => x.id)).toEqual([1, 3, 4]);
     });
 
     it('refresh: finds the right namesake by its issues, lists only what is newer, one failure does not stop the rest', async () => {
@@ -82,13 +82,15 @@ describe('character lists (fork)', () => {
         m.cv.mockImplementation(async (url: string, { params }: any) => ({ data: { status_code: 1, results:
             url.includes('/search/') ? [{ name: 'Flash', publisher: { name: 'DC Comics' }, api_detail_url: detail('character/4005-1') }, { name: 'Barry Allen', publisher: { name: 'DC Comics' }, api_detail_url: detail('character/4005-2') }]
             : url.includes('4005-1/') ? { issue_credits: [{ id: 300 }] }
-            : url.includes('4005-2/') ? { issue_credits: [{ id: 50 }, { id: 100 }, { id: 200 }, { id: 301 }, { id: 302 }] }
-            : url.includes('/issues/') ? params.filter.slice(3).split('|').map((id: string) => ({ id: Number(id), issue_number: id, cover_date: id === '302' ? '2012-01-01' : '2026-02-01', volume: { id: 9, name: 'The Flash' } }))
+            : url.includes('4005-2/') ? { issue_credits: [{ id: 50 }, { id: 100 }, { id: 200 }, { id: 301 }, { id: 302 }, { id: 303 }] }
+            : url.includes('/issues/') ? params.filter.slice(3).split('|').map((id: string) => ({ id: Number(id), issue_number: id, name: id === '303' ? 'TPB' : null, cover_date: id === '302' ? '2012-01-01' : '2026-02-01', volume: { id: 9, name: 'The Flash' } }))
             : [{ id: 9, start_year: '2016', publisher: { name: 'DC Comics' }, count_of_issues: 90 }] } }));
         await refreshCharacters(10, 0);
         const list = m.create.mock.calls[0][0], rows = m.create.mock.calls[1][0];
         expect(list).toMatchObject({ name: 'The Flash: New issues since 2020', description: 'comics-ro: DC/Characters/The Flash/Updates' });
         expect(rows.map((r: any) => r.cvIssueId)).toEqual([301]);   // 50, 302: older; 300: the namesake's
+        expect(m.create.mock.calls[2][0].description).toBe('comics-ro: DC/Characters/The Flash/Collected');
+        expect(m.create.mock.calls[3][0].map((r: any) => r.cvIssueId)).toEqual([303]);
         expect(m.items.mock.calls.every(c => !c[0].where.listId.in.includes('u'))).toBe(true);
         const saved = m.upsert.mock.calls.map(c => [c[0].where.key, JSON.parse(c[0].create.value)]);
         expect(saved).toMatchObject([['character_update:DC:Nobody', {}], ['character_update:DC:The Flash', { cv: 'character/4005-2' }]]);

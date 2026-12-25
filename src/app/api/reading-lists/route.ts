@@ -7,6 +7,8 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { Logger } from '@/lib/logger';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
 import { listMeta } from '@/lib/reading-list-meta';
+import { characterExtras } from '@/lib/character-extras';
+import { subjectOf } from '@/lib/reading-list-groups';
 import type { Prisma } from '@prisma/client';
 
 export const dynamic = 'force-dynamic';
@@ -123,7 +125,8 @@ export async function GET(request: Request) {
         return NextResponse.json({
             ...list,
             items: list.items.map(item => ({ ...item, progress: (item.issueId && progressByIssue.get(item.issueId)) || null })),
-            seriesStats
+            seriesStats,
+            ...(subjectOf(list.description) ? { extras: await characterExtras(list, userId, itemAccessWhere) } : {}),
         });
     } catch (error: unknown) {
         Logger.log(`[Reading Lists API] Error: ${getErrorMessage(error)}`, 'error');
