@@ -54,8 +54,9 @@ export async function GET(request: Request) {
             ]);
             // Publisher, era and covers for the picker / Events / Characters pages (fork)
             const meta = await listMeta(lists);
+            // Without the guide: 750 KB of event descriptions no overview shows
             return NextResponse.json(lists.map(l => ({
-                ...l, itemCount: items.get(l.id) || 0, ownedCount: owned.get(l.id) || 0, readCount: read.get(l.id) || 0, ...meta.get(l.id),
+                ...l, guide: undefined, itemCount: items.get(l.id) || 0, ownedCount: owned.get(l.id) || 0, readCount: read.get(l.id) || 0, ...meta.get(l.id),
             })));
         }
 

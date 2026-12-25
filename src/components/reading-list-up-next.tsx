@@ -26,8 +26,8 @@ function ListTile({ list }: { list: any }) {
     const open = (item: any) => router.push(`/reader?path=${encodeURIComponent(item.issue.filePath)}&series=${encodeURIComponent(item.issue.series.folderPath)}&list=${encodeURIComponent(list.id)}`);
     return (
         <div className="flex-none w-[88%] sm:w-[calc(50%-0.5rem)] lg:w-[calc(33.333%-0.667rem)] 2xl:w-[calc(25%-0.75rem)] snap-start rounded-xl border border-border bg-card/60 p-3 flex gap-3">
-            <button className="w-40 shrink-0 py-1" onClick={() => next && open(next)} title={next ? `Read ${label(next)}` : undefined}>
-                <FannedCovers covers={stack.map(cover)} className="h-36" />
+            <button className="w-32 sm:w-40 shrink-0 py-1" onClick={() => next && open(next)} title={next ? `Read ${label(next)}` : undefined}>
+                <FannedCovers covers={stack.map(cover)} className="h-24 sm:h-36" />
             </button>
             <div className="min-w-0 flex-1 flex flex-col gap-1.5">
                 <Link href={`/reading-lists?id=${list.id}`} className="font-black leading-tight line-clamp-2 hover:text-primary">{displayName(list.name)}</Link>
@@ -60,8 +60,8 @@ export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<str
 
     useEffect(() => {
         fetch('/api/reading-lists/favorites')
-            .then(res => res.ok ? res.json() : { listIds: [] })
-            .then(({ listIds, categories }) => { setCategories(categories || {}); return Promise.all((listIds || []).map((id: string) =>
+            .then(res => res.ok ? res.json() : { home: [] })
+            .then(({ home, categories }) => { setCategories(categories || {}); return Promise.all((home || []).map((id: string) =>
                 fetch(`/api/reading-lists?id=${encodeURIComponent(id)}`).then(r => r.ok ? r.json() : null).catch(() => null))) })
             .then(found => {
                 const ok = found.filter((d: any) => d?.items);

@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { Loader2, Search, Zap } from "lucide-react"
 import { Input } from "@/components/ui/input"
-import { Chip, ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
+import { CHIP_ROW, Chip, ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
 import { EventTimeline } from "@/components/event-timeline"
 
 // Batcave's buckets: how long reading the whole event takes
@@ -59,22 +59,24 @@ export default function EventsPage() {
     return (
         <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-6">
             <div className="space-y-2">
-                <h1 className="text-3xl font-bold flex items-center gap-2"><Zap className="w-7 h-7 text-primary" /> Comic Events</h1>
-                <p className="text-muted-foreground max-w-2xl">Crossovers jump between series. Here they are in reading order. Pick one, press Start, and Omnibus keeps track of what comes next.</p>
+                <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-2"><Zap className="w-7 h-7 text-primary" /> Comic Events</h1>
+                <p className="hidden sm:block text-muted-foreground max-w-2xl">Crossovers jump between series. Here they are in reading order. Pick one, press Start, and Omnibus keeps track of what comes next.</p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+                <div className={CHIP_ROW}>
                 {LENGTHS.map(b => <Chip key={b.label} active={length === b.label} onClick={() => setLength(length === b.label ? null : b.label)} label={b.label} count={events.filter(l => b.test(l.itemCount)).length} />)}
-                <div className="w-px h-6 bg-border mx-1" />
+                <div className="w-px h-6 bg-border mx-1 shrink-0" />
                 <Chip active={publisher === "All"} onClick={() => { setPublisher("All"); setEra("All") }} label="All" count={events.length} />
                 {byPublisher.map(([p, n]) => <Chip key={p} active={publisher === p} onClick={() => { setPublisher(p); setEra("All") }} label={p} count={n} />)}
-                <div className="flex-1" />
+                </div>
+                <div className="hidden sm:block flex-1" />
                 <ViewToggle views={VIEWS} view={view} onPick={pickView} />
-                <select value={era} onChange={e => setEra(e.target.value)} className="h-9 rounded-full border border-border bg-background px-3 text-sm font-bold">
+                <select value={era} onChange={e => setEra(e.target.value)} className="h-9 min-w-0 max-sm:flex-1 rounded-full border border-border bg-background px-3 text-xs sm:text-sm font-bold">
                     <option value="All">All eras</option>
                     {eras.map(e => <option key={e} value={e}>{e}</option>)}
                 </select>
-                {view === "cards" && <select value={sort} onChange={e => setSort(e.target.value as typeof sort)} className="h-9 rounded-full border border-border bg-background px-3 text-sm font-bold">
+                {view === "cards" && <select value={sort} onChange={e => setSort(e.target.value as typeof sort)} className="h-9 min-w-0 max-sm:flex-1 rounded-full border border-border bg-background px-3 text-xs sm:text-sm font-bold">
                     <option value="size">Biggest first</option>
                     <option value="era">Chronological</option>
                     <option value="name">A–Z</option>
@@ -92,7 +94,7 @@ export default function EventsPage() {
             ) : view === "timeline" ? (
                 <EventTimeline events={shown} />
             ) : (
-                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-4 gap-y-8">
+                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-3 sm:gap-x-4 gap-y-6 sm:gap-y-8">
                     {shown.map(l => <ListCard key={l.id} list={l} />)}
                 </div>
             )}

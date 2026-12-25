@@ -388,6 +388,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                                   return isReleased && relIssueStatus !== 'ISSUE_OWNED' && relIssueStatus !== 'ISSUE_COVERED';
                               });
                               const isAllAvailableOwned = isVolOwned && relatedIssues.length > 0 && missingAvailableIssues.length === 0;
+                              const offersSeries = !selectedComic.isVolume && !!selectedComic.volumeId && canRequest && !loadingRelated && missingAvailableIssues.length > 0;
 
                               return (
                                 <div className="flex flex-col gap-2.5 sm:gap-3 w-full max-w-[300px] mx-auto md:max-w-none mt-2">
@@ -437,7 +438,8 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                                           </Button>
                                       ) : null}
                                       
-                                      {selectedComic.volumeId && !(selectedComic.isVolume ? (isAllAvailableOwned && volStatus === 'LIBRARY_MONITORED') : isIssueOwned) && (
+                                      {/* one row of download icons: the whole series when issues are missing (single ones are in the list beside it), else this issue */}
+                                      {!loadingRelated && !offersSeries && selectedComic.volumeId && !(selectedComic.isVolume ? (isAllAvailableOwned && volStatus === 'LIBRARY_MONITORED') : isIssueOwned) && (
                                         <AllSources className="justify-center" label={selectedComic.isVolume ? "All" : null}>
                                         {canRequest && (selectedComic.isVolume ? !isAllAvailableOwned : (issueStatus !== 'PENDING_APPROVAL' && issueStatus !== 'REQUESTED' && issueStatus !== 'UNRELEASED')) && (
                                           <RequestIconButton title={selectedComic.isVolume ? "Alle fehlenden anfragen (Usenet)" : "Heft anfragen (Usenet)"} srText={selectedComic.isVolume ? (isVolOwned ? "Request Missing" : "Request Series") : "Request Issue"}
@@ -453,7 +455,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
                                         </AllSources>
                                       )}
                                       {/* Fork: an issue's dialog also offers the whole series' missing issues */}
-                                      {!selectedComic.isVolume && selectedComic.volumeId && canRequest && !loadingRelated && missingAvailableIssues.length > 0 && (
+                                      {offersSeries && (
                                         <AllSources className="justify-center" label={`All ${missingAvailableIssues.length} missing`}>
                                           <RequestIconButton title="Alle fehlenden anfragen (Usenet)" srText="Request Missing" busy={requestingTarget === `vol-${selectedComic.volumeId}`}
                                             onClick={() => setMonitorPrompt({ id: selectedComic.volumeId, name: seriesBaseName, image: selectedComic.image, year: selectedComic.year, publisher: selectedComic.publisher || 'Unknown', directSource: undefined, metadataSource: (selectedComic as any).metadataSource || 'COMICVINE' })} />

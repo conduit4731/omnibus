@@ -106,8 +106,8 @@ export function CharacterMetadata({ info }: { info: CharacterInfo }) {
                             <SeriesLink folderPath={s.folderPath} className="font-medium truncate flex-1 min-w-0">{s.name}</SeriesLink>
                             {s.status && <span className="hidden md:inline text-[10px] uppercase font-bold text-muted-foreground">{/ended|completed|cancel/i.test(s.status) ? "Ended" : "Ongoing"}</span>}
                             <div className="hidden sm:block h-1.5 w-28 rounded-full bg-muted overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: `${Math.round(100 * s.owned / s.total)}%` }} /></div>
-                            <span className="text-xs text-muted-foreground w-24 text-right">{s.owned} of {s.total} owned</span>
-                            <span className="w-10 flex justify-end">{s.owned < s.total && <BatcaveButton title={`Die ${s.total - s.owned} fehlenden über Batcave`} body={{ listItemIds: s.missingIds }} />}</span>
+                            <span className="text-xs text-muted-foreground sm:w-24 text-right whitespace-nowrap">{s.owned}<span className="hidden sm:inline"> of </span><span className="sm:hidden">/</span>{s.total}<span className="hidden sm:inline"> owned</span></span>
+                            <span className="w-10 hidden lg:flex justify-end">{s.owned < s.total && <BatcaveButton title={`Die ${s.total - s.owned} fehlenden über Batcave`} body={{ listItemIds: s.missingIds }} />}</span>
                         </li>
                     ))}
                 </ul>

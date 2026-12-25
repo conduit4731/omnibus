@@ -72,7 +72,7 @@ function StatusRing({ requests, active, onSelect }: { requests: any[], active: s
   const R = 70, C = 2 * Math.PI * R;
   let offset = 0;
   return (
-    <Card className="border-border bg-background/80">
+    <Card className="hidden sm:block border-border bg-background/80">{/* phones: the tabs below show the same numbers */}
       <CardContent className="p-5 flex flex-col sm:flex-row items-center gap-8">
         <svg viewBox="0 0 180 180" className="w-44 h-44 shrink-0 -rotate-90">
           <circle cx="90" cy="90" r={R} fill="none" stroke="currentColor" strokeWidth="22" className="text-muted" />
@@ -122,25 +122,25 @@ function RequestRow({ req, onCancel, onRetry, isAdmin, isSelectionMode, isSelect
     <tr className={`border-b border-border text-sm ${isSelected && isSelectionMode ? 'bg-primary/10' : needsAction(req) ? 'bg-amber-500/10 hover:bg-amber-500/15' : 'hover:bg-muted/40'} ${isSelectionMode && cancellable ? 'cursor-pointer' : ''}`}
         onClick={() => { if (isSelectionMode && cancellable) onToggleSelect(req.id); }}>
       {isSelectionMode && <td className="pl-3 w-8">{cancellable ? (isSelected ? <CheckSquare className="w-4 h-4 text-primary" /> : <Square className="w-4 h-4 text-muted-foreground" />) : null}</td>}
-      <td className={`px-3 py-2 w-32 ${needsAction(req) ? 'border-l-4 border-amber-500' : ''}`}>
+      <td className={`px-2 sm:px-3 py-2 w-28 sm:w-32 ${needsAction(req) ? 'border-l-4 border-amber-500' : ''}`}>
         <Badge variant="outline" className={`${requestStatusClass(req.status)} text-[10px] font-bold uppercase tracking-wider whitespace-nowrap`}>{statusLabel(req.status)}</Badge>
         {needsAction(req) && <p className="text-[9px] font-black uppercase text-amber-500 mt-0.5">Action needed</p>}
       </td>
-      <td className="px-3 py-2 max-w-0 w-full"><p className="truncate font-medium" title={name}><SeriesLink folderPath={req.seriesPath}>{name}</SeriesLink>{sameLink.length > 0 && <span className="ml-2 text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-500" title={`${sameLink.length + 1} requests share this download`}>×{sameLink.length + 1}</span>}</p></td>
-      <td className="px-3 py-2 hidden md:table-cell text-xs text-muted-foreground whitespace-nowrap max-w-48 truncate">{providerOf(req)}</td>
-      <td className="px-3 py-2 hidden sm:table-cell text-xs text-muted-foreground whitespace-nowrap">{new Date(req.createdAt).toLocaleDateString()}</td>
-      <td className="px-3 py-2 w-14 text-xs font-mono text-primary">{req.status === 'DOWNLOADING' ? `${req.progress}%` : ''}</td>
-      <td className="px-2 py-1 whitespace-nowrap text-right" onClick={e => e.stopPropagation()}>
+      <td className="px-1 sm:px-3 py-2 sm:max-w-0 sm:w-full"><p className="sm:truncate max-sm:break-words font-medium" title={name}><SeriesLink folderPath={req.seriesPath}>{name}</SeriesLink>{sameLink.length > 0 && <span className="ml-2 text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-500" title={`${sameLink.length + 1} requests share this download`}>×{sameLink.length + 1}</span>}</p></td>
+      <td className="px-3 py-2 hidden lg:table-cell text-xs text-muted-foreground whitespace-nowrap max-w-48 truncate">{providerOf(req)}</td>
+      <td className="px-3 py-2 hidden lg:table-cell text-xs text-muted-foreground whitespace-nowrap">{new Date(req.createdAt).toLocaleDateString()}</td>
+      <td className="px-3 py-2 w-14 hidden sm:table-cell text-xs font-mono text-primary">{req.status === 'DOWNLOADING' ? `${req.progress}%` : ''}</td>
+      <td className="px-2 py-1 max-sm:w-12 whitespace-nowrap text-right" onClick={e => e.stopPropagation()}>
         {needsAction(req) ? (
           <div className="inline-flex gap-1.5">
             <GetComicsButton title="GetComics erneut versuchen" onClick={() => [req, ...sameLink].forEach(x => onRetry(x.id))} />
-            <BatcaveButton body={batcaveBody} />
+            <BatcaveButton className="hidden sm:inline-flex" body={batcaveBody} />
           </div>
         ) : (<>
-        {(WAITING_STATUSES as readonly string[]).includes(req.status) && <BatcaveButton body={batcaveBody} className="h-7 w-7 min-h-7 min-w-7 mr-1 align-middle" />}
-        {req.seriesPath && <Button size="icon" variant="ghost" asChild className="h-7 w-7" title="Go to series"><Link href={`/library/series?path=${encodeURIComponent(req.seriesPath)}`}><Library className="w-3.5 h-3.5" /></Link></Button>}
+        {(WAITING_STATUSES as readonly string[]).includes(req.status) && <BatcaveButton body={batcaveBody} className="hidden lg:inline-flex h-7 w-7 min-h-7 min-w-7 mr-1 align-middle" />}
+        {req.seriesPath && <Button size="icon" variant="ghost" asChild className="hidden lg:inline-flex h-7 w-7" title="Go to series"><Link href={`/library/series?path=${encodeURIComponent(req.seriesPath)}`}><Library className="w-3.5 h-3.5" /></Link></Button>}
         {req.volumeId && req.volumeId !== "0" && (
-          <Button size="icon" variant="ghost" asChild className="h-7 w-7" title={`View on ${req.metadataSource === 'METRON' ? 'Metron' : 'ComicVine'}`}>
+          <Button size="icon" variant="ghost" asChild className="hidden lg:inline-flex h-7 w-7" title={`View on ${req.metadataSource === 'METRON' ? 'Metron' : 'ComicVine'}`}>
             <a href={req.metadataSource === 'METRON' ? `https://metron.cloud/series/${req.volumeId}/` : `https://comicvine.gamespot.com/volume/4050-${req.volumeId}/`} target="_blank" rel="noopener noreferrer"><ExternalLink className="w-3.5 h-3.5" /></a>
           </Button>
         )}
@@ -177,7 +177,7 @@ function SeriesGroupRow({ reqs, open, onToggle, colSpan }: { reqs: any[], open: 
         <button type="button" aria-expanded={open} className="flex items-center gap-2 w-full text-left min-w-0">
           <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${open ? '' : '-rotate-90'}`} />
           <span className="font-bold truncate">{name}</span>
-          <span className="text-xs text-muted-foreground shrink-0">{reqs.length} issue{reqs.length === 1 ? '' : 's'} · {[...counts].map(([l, n]) => `${n} ${l}`).join(' · ')}</span>
+          <span className="text-xs text-muted-foreground sm:shrink-0 max-sm:truncate">{reqs.length} issue{reqs.length === 1 ? '' : 's'} · {[...counts].map(([l, n]) => `${n} ${l}`).join(' · ')}</span>
         </button>
       </td>
       <td className="px-2 py-1 whitespace-nowrap text-right" onClick={e => e.stopPropagation()}>
@@ -375,7 +375,7 @@ function RequestCard({
                 <div className="flex flex-wrap gap-2 w-full mt-1">
                      {req.seriesPath && (
                         <Button size="sm" asChild variant="secondary" className="flex-1 font-bold shadow-sm h-9" disabled={isSelectionMode}>
-                            <Link onClick={(e) => isSelectionMode && e.preventDefault()} href={`/library/series?path=${encodeURIComponent(req.seriesPath)}`}><Library className="w-4 h-4 mr-2" /> Go to Series</Link>
+                            <Link aria-disabled={isSelectionMode} onClick={(e) => isSelectionMode && e.preventDefault()} href={`/library/series?path=${encodeURIComponent(req.seriesPath)}`}><Library className="w-4 h-4 mr-2" /> Go to Series</Link>
                         </Button>
                      )}
                      

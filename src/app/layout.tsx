@@ -6,6 +6,7 @@ import { SiteFooter } from "@/components/site-footer";
 import { AuthProvider } from "@/components/AuthProvider";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { NavigationWrapper } from "@/components/navigation-wrapper";
+import { NavProgress } from "@/components/nav-progress";
 import { TitleManager } from "@/components/title-manager";
 import { Toaster } from "@/components/ui/toaster";
 import { PwaRegistry } from "@/components/pwa-registry"; // <-- IMPORT PWA REGISTRY
@@ -14,6 +15,7 @@ import { PwaRegistry } from "@/components/pwa-registry"; // <-- IMPORT PWA REGIS
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { prisma } from "@/lib/db";
+import { Suspense } from "react";
 
 // `variable` exposes Inter as --font-inter so the Tailwind theme (globals.css @theme) can bind
 // font-sans to it — the theme previously pointed at Geist variables nothing ever defined
@@ -175,6 +177,7 @@ export default async function RootLayout({
             <ThemeProvider attribute="class" defaultTheme="system" enableSystem nonce={nonce}>
               
               <TitleManager />
+              <Suspense><NavProgress /></Suspense>
               
               <NavigationWrapper>
                 <SiteHeader />

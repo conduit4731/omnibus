@@ -4,15 +4,16 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { Loader2, Plus, RefreshCw, Search, Star, User } from "lucide-react"
+import { Loader2, Plus, RefreshCw, Search, User } from "lucide-react"
 import { useSession } from "next-auth/react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
+import { CHIP_ROW, Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
 import { PageTabs } from "@/components/page-tabs"
 import { AllSources, BatcaveButton } from "@/components/batcave-button"
-import { SIDE_BUTTON, SideFacts, SideProgress } from "@/components/side-column"
+import { FollowStar, useFollowed } from "@/components/follow"
+import { SIDE_BUTTON, SIDE_BUTTONS, SIDE_CARD, SIDE_ICON, SIDE_LABEL, SIDE_PAGE, SideFacts, SideProgress } from "@/components/side-column"
 import { CharacterDescription, CharacterMetadata, useCharacterInfo } from "@/components/character-details"
 import { byEra, chronological, EventTimeline, ReadButton, RequestMissingButton } from "@/components/event-timeline"
 
@@ -48,7 +49,7 @@ function Portrait({ c, className }: { c: Character, className: string }) {
     const src = url || (url === null ? fallback : undefined)
     return (
         <div ref={ref} className={`bg-muted overflow-hidden ${className}`}>
-            {src ? <img src={src} alt={c.name} className="w-full h-full object-cover object-top" />
+            {src ? <img src={src} alt={c.name} loading="lazy" decoding="async" className="w-full h-full object-cover object-top" />
                 : <div className="w-full h-full flex items-center justify-center"><User className="w-10 h-10 text-muted-foreground/30" /></div>}
         </div>
     )
@@ -78,7 +79,7 @@ function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void 
     }
     return (
         <>
-            <Button variant="secondary" className={SIDE_BUTTON} onClick={() => setOpen(true)}><User className="w-4 h-4 mr-2" /> Change portrait</Button>
+            <Button variant="secondary" className={SIDE_ICON} title="Change portrait" onClick={() => setOpen(true)}><User className="w-4 h-4 mr-2" /> <span className={SIDE_LABEL}>Change portrait</span></Button>
             <Dialog open={open} onOpenChange={setOpen}>
                 <DialogContent className="sm:max-w-2xl w-[95%] max-h-[85vh] overflow-y-auto bg-background border-border">
                     <DialogHeader>
@@ -136,8 +137,8 @@ function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void
     }
     return (
         <>
-            <Button variant="secondary" className={SIDE_BUTTON} disabled={busy} onClick={run} title="Runs by itself once a week">
-                {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} Check for new issues
+            <Button variant="secondary" className={SIDE_ICON} disabled={busy} onClick={run} title="Runs by itself once a week">
+                {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} <span className={SIDE_LABEL}>Check for new issues</span>
             </Button>
             {message && <p role="status" className="text-xs text-center text-muted-foreground">{message}</p>}
         </>
@@ -192,33 +193,6 @@ function AddCharacter({ onAdded }: { onAdded: () => void }) {
     )
 }
 
-// Star a character: all of its reading lists become favorites and show on the home screen under "Characters"
-function FavoriteCharacter({ c }: { c: Character }) {
-    const [ids, setIds] = useState<string[] | null>(null)
-    const [busy, setBusy] = useState(false)
-    useEffect(() => { fetch('/api/reading-lists/favorites').then(r => r.ok ? r.json() : { listIds: [] }).then(d => setIds(d.listIds || [])).catch(() => setIds([])) }, [])
-    if (ids === null) return null
-    const on = c.lists.some(l => ids.includes(l.id))  // some: a new list (new issues) must not switch the star off
-    const toggle = async () => {
-        setBusy(true)
-        let next = ids
-        for (const l of c.lists) {
-            if (ids.includes(l.id) === !on) continue
-            const res = await fetch('/api/reading-lists/favorites', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ listId: l.id, favorite: !on }) })
-            if (res.ok) next = (await res.json()).listIds || next
-        }
-        setIds(next)
-        setBusy(false)
-    }
-    return (
-        <Button variant="secondary" className={SIDE_BUTTON} aria-pressed={on} disabled={busy} onClick={toggle}
-            title={on ? "Von der Startseite nehmen" : "Auf der Startseite unter „Characters“ zeigen"}>
-            {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Star className={`w-4 h-4 mr-1.5 ${on ? 'fill-amber-400 text-amber-400' : ''}`} />}
-            {on ? "On the home screen" : "Add to home screen"}
-        </Button>
-    )
-}
-
 const VIEWS = ["list", "cards"] as const
 
 function CharactersContent() {
@@ -234,9 +208,8 @@ function CharactersContent() {
     const [publisher, setPublisher] = useState("All")
     const [query, setQuery] = useState("")
     // Starred characters (any of their lists is a favorite) come first and can be shown alone
-    const [favoriteIds, setFavoriteIds] = useState<string[]>([])
+    const favoriteIds = useFollowed() || []
     const [favOnly, setFavOnly] = useState(false)
-    useEffect(() => { fetch('/api/reading-lists/favorites').then(r => r.ok ? r.json() : { listIds: [] }).then(d => setFavoriteIds(d.listIds || [])).catch(() => {}) }, [selected])
 
     const loadLists = () => fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(all.filter(l => l.category === 'Characters' && l.subject)))
     useEffect(() => { loadLists() }, [])
@@ -270,27 +243,29 @@ function CharactersContent() {
             <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-8">
                 <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/characters" className="text-foreground hover:text-primary">Characters</Link> » <span aria-current="page">{current.name}</span></nav>
                 {/* Same layout as a reading list's page: portrait, buttons and facts beside the tabs */}
-                <div className="grid gap-6 lg:grid-cols-[300px_minmax(0,1fr)] items-start">
-                    <aside className="rounded-2xl border border-border bg-card p-4 space-y-3">
-                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-40 lg:w-full mx-auto aspect-[2/3] rounded-xl" />
+                <div className={SIDE_PAGE}>
+                    <h1 className="text-xl sm:text-3xl font-bold leading-tight break-words lg:col-start-2">{current.name}</h1>
+                    <aside className={SIDE_CARD}>
+                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-full aspect-[2/3] rounded-xl" />
+                        <div className="space-y-3 min-w-0">
                         <SideProgress read={info.collections?.read ?? current.read} total={total} />
-                        <div className="grid grid-cols-2 lg:grid-cols-1 gap-3">
+                        <div className={SIDE_BUTTONS}>
                             {readNext && <ReadButton l={readNext} className={`${SIDE_BUTTON} text-sm`} suffix=" Reading" />}
-                            <FavoriteCharacter key={`F:${current.key}`} c={current} />
+                            <FollowStar listIds={current.lists.map(l => l.id)} name={current.name} label className={`${SIDE_BUTTON} max-lg:w-auto max-lg:px-4 bg-secondary text-sm`} />
                             {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
                             {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
+                        </div>
                         </div>
                         <SideFacts className="hidden lg:block" facts={[
                             ["Publisher", current.publisher], ["Real name", facts?.realName], ["First appearance", facts?.firstAppearance],
                             ["Appearances", info.facts?.appearances.toLocaleString("en")], ["Reading lists", current.lists.length], ["Issues", total], ["Owned", total - missing.length],
                         ]} />
                     </aside>
-                    <div className="min-w-0 space-y-6">
-                        <h1 className="text-2xl sm:text-3xl font-bold leading-tight break-words">{current.name}</h1>
+                    <div className="min-w-0 space-y-6 lg:col-start-2">
                         <PageTabs value={tab} onValueChange={setTab} tabs={[
                             { value: "description", label: "Description", content: <CharacterDescription key={current.key} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} /> },
                             { value: "metadata", label: "Metadata", content: <CharacterMetadata key={current.key} info={info} /> },
-                            { value: "lists", label: `Reading lists (${current.lists.length})`, content: <>
+                            { value: "lists", label: `Lists (${current.lists.length})`, content: <>
                                 <div className="flex flex-wrap items-center justify-end gap-3">
                                     <ViewToggle views={VIEWS} view={view} onPick={pickView} />
                                     {missing.length > 0 && (
@@ -304,7 +279,7 @@ function CharactersContent() {
                                 {view === "list" ? <EventTimeline events={current.lists} noun="reading list" /> : byEra(current.lists).map(g => (
                                     <section key={g.era} className="space-y-3">
                                         <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading list{g.rows.length === 1 ? '' : 's'}</span></h2>
-                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-8 gap-y-8 px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 sm:gap-x-8 gap-y-6 sm:gap-y-8 sm:px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
                                     </section>
                                 ))}
                             </> },
@@ -327,35 +302,40 @@ function CharactersContent() {
     return (
         <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-6">
             <div className="space-y-2">
-                <h1 className="text-3xl font-bold flex items-center gap-3">Characters <span className="text-sm font-bold px-2 py-0.5 rounded-md bg-muted text-muted-foreground">{characters.length}</span></h1>
-                <p className="text-muted-foreground max-w-2xl">Every hero and team with a reading order. Pick one to see all of their reading orders, from the oldest era to today.</p>
+                <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-3">Characters <span className="text-sm font-bold px-2 py-0.5 rounded-md bg-muted text-muted-foreground">{characters.length}</span></h1>
+                <p className="hidden sm:block text-muted-foreground max-w-2xl">Every hero and team with a reading order. Pick one to see all of their reading orders, from the oldest era to today.</p>
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <div className={`${CHIP_ROW} gap-1.5`}>
                 {letters.map(l => (
-                    <button key={l} onClick={() => setLetter(l)} className={`h-8 min-w-8 px-2 rounded-md text-sm font-bold ${letter === l ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'}`}>{l}</button>
+                    <button key={l} onClick={() => setLetter(l)} className={`h-8 min-w-8 shrink-0 px-2 rounded-md text-sm font-bold ${letter === l ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'}`}>{l}</button>
                 ))}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-                {favCount > 0 && <Chip active={favOnly} onClick={() => setFavOnly(v => !v)} label="★ Favoriten" count={favCount} />}
+                <div className={CHIP_ROW}>
+                {favCount > 0 && <Chip active={favOnly} onClick={() => setFavOnly(v => !v)} label="★ Following" count={favCount} />}
                 <Chip active={publisher === "All"} onClick={() => setPublisher("All")} label="All" count={characters.length} />
                 {publishers.map(p => <Chip key={p} active={publisher === p} onClick={() => setPublisher(p)} label={p} count={characters.filter(c => c.publisher === p).length} />)}
-                <div className="flex-1" />
+                </div>
+                <div className="hidden sm:block flex-1" />
                 {isAdmin && <AddCharacter onAdded={loadLists} />}
                 <div className="relative w-full sm:w-60">
                     <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
                     <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search characters…" className="pl-9 rounded-full h-9" />
                 </div>
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-4">
+            <div className="grid grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
                 {shown.map(c => (
-                    <Link key={c.key} href={`/characters?c=${encodeURIComponent(c.key)}`} className="group space-y-2">
+                    <div key={c.key} className="relative min-w-0">
+                    <FollowStar listIds={c.lists.map(l => l.id)} name={c.name} className="absolute right-1 top-1 z-10 bg-background/80" />
+                    <Link href={`/characters?c=${encodeURIComponent(c.key)}`} prefetch={false} className="group block space-y-2">
                         <Portrait c={c} className="aspect-[2/3] rounded-xl transition-transform duration-300 group-hover:scale-[1.02]" />
                         <div>
-                            <p className="font-bold leading-tight">{isFav(c) && <Star className="inline w-3.5 h-3.5 mr-1 -mt-0.5 fill-amber-400 text-amber-400" />}{c.name}</p>
+                            <p className="font-bold leading-tight max-sm:text-sm break-words">{c.name}</p>
                             <p className="text-xs text-muted-foreground">{c.publisher}</p>
-                            <p className="text-xs font-bold text-primary">{c.lists.length} reading order{c.lists.length > 1 ? 's' : ''} · {c.owned}/{c.issues} owned</p>
+                            <p className="text-xs font-bold text-primary"><span className="hidden sm:inline">{c.lists.length} list{c.lists.length > 1 ? 's' : ''} · </span>{c.owned}/{c.issues}<span className="hidden sm:inline"> owned</span></p>
                         </div>
                     </Link>
+                    </div>
                 ))}
             </div>
         </div>

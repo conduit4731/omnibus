@@ -139,4 +139,17 @@ describe('Component: ComicGrid', () => {
             }));
         });
     });
+
+    it('offers one row of download icons in the dialog: the whole series when issues are missing', async () => {
+        const base = global.fetch as unknown as (url: string) => Promise<unknown>;
+        global.fetch = vi.fn(async (url: string) => url.includes('/api/series-issues')
+            ? { ok: true, json: async () => ({ results: [{ id: 7, name: 'Superman #2', image: 'superman2.jpg', issueNumber: '2' }] }) }
+            : base(url)) as unknown as typeof fetch;
+        render(<ComicGrid title="New Releases" type="new" />);
+        fireEvent.click(await screen.findByLabelText('View details for Superman #1'));
+
+        expect(await screen.findByText('All 1 missing')).toBeInTheDocument();
+        expect(screen.getAllByTitle('Alle fehlenden über GetComics')).toHaveLength(1);
+        expect(screen.queryByTitle('Heft anfragen (Usenet)')).toBeNull();
+    });
 });

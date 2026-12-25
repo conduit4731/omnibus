@@ -292,3 +292,8 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Fork: every page keeps its desktop margins; phones give that room to the content */
+@media (max-width: 639px) {
+  main > .container { padding-inline: 0.75rem; padding-block: 1.25rem; }
+}

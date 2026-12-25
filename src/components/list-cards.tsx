@@ -4,6 +4,8 @@
 import Link from "next/link"
 import { useEffect, useRef, useState } from "react"
 import { BookOpen, ListOrdered } from "lucide-react"
+import { FollowStar } from "@/components/follow"
+import { COVER_GRID_WIDTH, coverSrc } from "@/lib/utils/cover-url"
 
 export type ListSummary = {
     id: string, name: string, itemCount: number, ownedCount: number, readCount: number,
@@ -65,10 +67,10 @@ export function FannedCovers({ covers, className = "" }: { covers: string[], cla
     const card = "absolute top-0 h-full aspect-[2/3] rounded-md overflow-hidden shadow-xl border border-black/30 bg-muted"
     return (
         <div className={`relative w-full ${className || "h-48 sm:h-56"}`}>
-            {right && <img src={right} alt="" className={`${card} left-1/2 translate-x-[-10%] rotate-[8deg] opacity-80`} />}
-            {left && <img src={left} alt="" className={`${card} left-1/2 translate-x-[-90%] -rotate-[8deg] opacity-80`} />}
+            {right && <img src={coverSrc(right, COVER_GRID_WIDTH)} alt="" loading="lazy" decoding="async" className={`${card} left-1/2 translate-x-[-10%] rotate-[8deg] opacity-80`} />}
+            {left && <img src={coverSrc(left, COVER_GRID_WIDTH)} alt="" loading="lazy" decoding="async" className={`${card} left-1/2 translate-x-[-90%] -rotate-[8deg] opacity-80`} />}
             {front ? (
-                <img src={front} alt="" className={`${card} left-1/2 -translate-x-1/2 z-10 transition-transform duration-300 group-hover:-translate-y-2`} />
+                <img src={coverSrc(front, COVER_GRID_WIDTH)} alt="" loading="lazy" decoding="async" className={`${card} left-1/2 -translate-x-1/2 z-10 transition-transform duration-300 group-hover:-translate-y-2`} />
             ) : (
                 <div className={`${card} left-1/2 -translate-x-1/2 z-10 flex items-center justify-center`}><ListOrdered className="w-10 h-10 text-muted-foreground/40" /></div>
             )}
@@ -90,11 +92,14 @@ export function ListCard({ list }: { list: ListSummary }) {
     const readPct = list.itemCount ? Math.round(100 * list.readCount / list.itemCount) : 0
     const { ref, covers } = useListCovers(list)
     return (
-        <Link ref={ref} href={`/reading-lists?id=${list.id}`} className="group flex flex-col items-center text-center gap-1.5 p-3 rounded-xl hover:bg-muted/40 transition-colors">
-            <FannedCovers covers={covers} className="h-48 sm:h-56 mb-3" />
-            <h3 className="font-bold text-base leading-tight line-clamp-2">{displayName(list.name)}</h3>
-            <p className="text-[11px] font-bold uppercase tracking-widest text-muted-foreground">{list.publisher} · {list.era}</p>
-            <p className="text-xs text-muted-foreground">{list.itemCount} issues · {readingTime(list.itemCount)}</p>
+        <div className="relative min-w-0">
+        <FollowStar listIds={[list.id]} name={displayName(list.name)} className="absolute right-0 top-0 z-20 bg-background/80" />
+        {/* no prefetch: hundreds of cards would each ask the server for their page while scrolling */}
+        <Link ref={ref} href={`/reading-lists?id=${list.id}`} prefetch={false} className="group flex flex-col items-center text-center gap-1.5 p-1 sm:p-3 rounded-xl hover:bg-muted/40 transition-colors">
+            <FannedCovers covers={covers} className="h-36 sm:h-56 mb-2 sm:mb-3" />
+            <h3 className="font-bold text-sm sm:text-base leading-tight line-clamp-2 break-words max-w-full">{displayName(list.name)}</h3>
+            <p className="hidden sm:block text-[11px] font-bold uppercase tracking-widest text-muted-foreground">{list.publisher} · {list.era}</p>
+            <p className="text-xs text-muted-foreground">{list.itemCount} issues<span className="hidden sm:inline"> · {readingTime(list.itemCount)}</span></p>
             <OwnedBadge list={list} />
             {list.readCount > 0 && (
                 <div className="flex items-center gap-2 w-32 mt-1" title={`${list.readCount} read`}>
@@ -103,6 +108,7 @@ export function ListCard({ list }: { list: ListSummary }) {
                 </div>
             )}
         </Link>
+        </div>
     )
 }
 
@@ -123,11 +129,14 @@ export function ViewToggle<T extends string>({ views, view, onPick }: { views: r
     )
 }
 
+/** A row of chips: one line to swipe on phones, wrapping from tablets up. */
+export const CHIP_ROW = "flex items-center gap-2 max-sm:overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap min-w-0 max-w-full"
+
 /** Toggle chip with a count, like Batcave's filter bar. */
 export function Chip({ active, onClick, label, count }: { active: boolean, onClick: () => void, label: string, count?: number }) {
     return (
         <button onClick={onClick}
-            className={`h-9 px-4 rounded-full border text-sm font-bold transition-colors ${active ? 'border-primary text-primary bg-primary/10' : 'border-border text-foreground hover:bg-muted'}`}>
+            className={`h-9 px-3 sm:px-4 shrink-0 whitespace-nowrap rounded-full border text-xs sm:text-sm font-bold transition-colors ${active ? 'border-primary text-primary bg-primary/10' : 'border-border text-foreground hover:bg-muted'}`}>
             {label}{count !== undefined && <span className="ml-2 text-xs opacity-60">{count}</span>}
         </button>
     )

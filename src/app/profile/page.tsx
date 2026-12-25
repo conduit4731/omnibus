@@ -1376,7 +1376,7 @@ export default function ProfilePage() {
                   )}
 
                   <div className="border border-border rounded-lg overflow-x-auto w-full">
-                      <table className="w-full text-sm text-left min-w-[500px]">
+                      <table className="w-full text-sm text-left max-md:[&_:is(th,td):nth-child(2)]:hidden max-md:[&_:is(th,td):nth-child(3)]:hidden">
                           <thead className="bg-muted border-b border-border text-muted-foreground uppercase text-xs">
                               <tr>
                                   <th className="px-4 py-3">Device / App</th>

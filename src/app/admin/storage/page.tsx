@@ -125,7 +125,7 @@ export default function StorageDeepDivePage() {
               {/* THE DEEP DIVE TABLE */}
               <div className="border border-border rounded-xl bg-background overflow-hidden shadow-sm">
                   <div className="overflow-x-auto">
-                      <table className="w-full text-sm text-left">
+                      <table className="w-full text-sm text-left max-md:[&_:is(th,td):nth-child(3)]:hidden max-md:[&_:is(th,td)]:px-3">
                           <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border font-black tracking-wider">
                               <tr>
                                   <th className="px-6 py-4">Series Name</th>

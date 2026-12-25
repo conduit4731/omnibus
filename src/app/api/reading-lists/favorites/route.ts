@@ -1,4 +1,4 @@
-// Fork only: the user's favorite reading lists (starred; the first opens by default, all show on the home screen).
+// Fork only: the lists, events and characters the user follows (starred; the home screen shows them, one list per character).
 // Stored as a SystemSetting per user (JSON array of list ids) so it follows the user across devices without a schema
 // change. Replaces the single "main list" (reading_list_main:<user>), which becomes the first favorite.
 import { NextResponse } from 'next/server';
@@ -31,23 +31,37 @@ export async function GET() {
     const listIds = await load(userId);
     const rows = await prisma.readingList.findMany({ where: { id: { in: listIds } }, select: { id: true, name: true, description: true, updatedAt: true } });
     const meta = await listMeta(rows);
-    return NextResponse.json({ listIds, categories: Object.fromEntries(rows.map(r => [r.id, meta.get(r.id)?.category || 'Lists'])) });
+    // home: every followed list, but one per character — the oldest with something owned and unread. A character is followed
+    // with all of its lists; loading Batman's 24 at once blocked the home screen.
+    const isCharacter = (id: string) => meta.get(id)?.category === 'Characters';
+    const readable = new Set((await prisma.readingListItem.findMany({
+        where: { listId: { in: listIds.filter(isCharacter) }, issue: { filePath: { not: null }, readProgresses: { none: { userId, isCompleted: true } } } },
+        distinct: ['listId'], select: { listId: true },
+    })).map(i => i.listId));
+    const perCharacter = new Map<string, string>();
+    for (const id of listIds.filter(isCharacter).sort((a, b) => Number(readable.has(b)) - Number(readable.has(a)) || (meta.get(a)!.from ?? 9999) - (meta.get(b)!.from ?? 9999))) {
+        const key = `${meta.get(id)!.publisher}:${meta.get(id)!.subject}`;
+        if (!perCharacter.has(key)) perCharacter.set(key, id);
+    }
+    const home = [...listIds.filter(id => meta.has(id) && !isCharacter(id)), ...perCharacter.values()];
+    return NextResponse.json({ listIds, home, categories: Object.fromEntries(rows.map(r => [r.id, meta.get(r.id)?.category || 'Lists'])) });
 }
 
-// { listId, favorite: true | false }
+// { listIds, favorite: true | false } — a character is followed with all of its lists
 export async function PUT(request: Request) {
     try {
         const userId = await currentUserId();
         if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-        const { listId, favorite } = await request.json();
-        if (!listId) return NextResponse.json({ error: "Missing listId" }, { status: 400 });
-        let ids = (await load(userId)).filter(id => id !== String(listId));
+        const { listIds, favorite } = await request.json();
+        if (!Array.isArray(listIds) || !listIds.length) return NextResponse.json({ error: "Missing listIds" }, { status: 400 });
+        const wanted = new Set(listIds.map(String));
+        let ids = (await load(userId)).filter(id => !wanted.has(id));
         if (favorite) {
-            const visible = await prisma.readingList.findFirst({
-                where: { id: String(listId), OR: [{ userId }, { isGlobal: true }, { userId: null }] }, select: { id: true }
+            const visible = await prisma.readingList.findMany({
+                where: { id: { in: [...wanted] }, OR: [{ userId }, { isGlobal: true }, { userId: null }] }, select: { id: true }
             });
-            if (!visible) return NextResponse.json({ error: "Not found" }, { status: 404 });
-            ids = [...ids, visible.id];
+            if (!visible.length) return NextResponse.json({ error: "Not found" }, { status: 404 });
+            ids = [...ids, ...visible.map(v => v.id)];
         }
         const value = JSON.stringify(ids);
         await prisma.systemSetting.upsert({ where: { key: keyFor(userId) }, update: { value }, create: { key: keyFor(userId), value } });

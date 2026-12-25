@@ -913,7 +913,7 @@ function LibraryContent() {
                 )}
             </div>
             
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 sm:shrink-0">
                 <Button aria-label="Browse all individual issues by release date" variant="outline" size="sm" onClick={() => router.push('/library/issues')} className="h-10 sm:h-9 border-border">
                     <CalendarDays className="w-4 h-4 mr-2" /> All Issues
                 </Button>
@@ -985,7 +985,7 @@ function LibraryContent() {
           </div>
 
           {/* Mobile: 2-up grid so the dropdowns don't stack one-per-row; sm+: original wrapped flex row */}
-          <div className="grid grid-cols-2 gap-3 sm:flex sm:flex-row sm:flex-wrap sm:items-center w-full">
+          <div className="grid grid-cols-2 gap-2 sm:gap-3 max-sm:[&>button]:w-full max-sm:[&>*]:min-w-0 sm:flex sm:flex-row sm:flex-wrap sm:items-center w-full">
               <div className="col-span-2 flex gap-2 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0 max-w-full">
                   <Button aria-label="Filter by favorite status" variant={showFavoritesOnly ? "default" : "outline"} className={cn("shrink-0 h-10 sm:h-9 font-bold shadow-sm", showFavoritesOnly ? "bg-primary hover:bg-primary/90 text-primary-foreground border-0" : "bg-background border-border text-muted-foreground hover:text-primary")} onClick={() => setShowFavoritesOnly(!showFavoritesOnly)}>
                       <Heart className={cn("w-4 h-4", showFavoritesOnly && "fill-current", "sm:mr-2")} />
@@ -1007,7 +1007,7 @@ function LibraryContent() {
 
               <div className="flex items-center gap-1 w-full sm:w-auto flex-1 sm:flex-none">
                   <Select value={activeCollection} onValueChange={setActiveCollection}>
-                      <SelectTrigger aria-label="Filter by reading list" className={cn("w-full sm:w-[150px] h-10 sm:h-9 shadow-sm", activeCollection !== "ALL" ? "bg-primary/10 text-primary border-primary/30 font-bold" : "bg-background border-border")}>
+                      <SelectTrigger aria-label="Filter by reading list" className={cn("w-full min-w-0 sm:w-[150px] h-10 sm:h-9 shadow-sm", activeCollection !== "ALL" ? "bg-primary/10 text-primary border-primary/30 font-bold" : "bg-background border-border")}>
                           <div className="flex items-center gap-2 truncate"><Layers className="w-3 h-3 shrink-0"/> <SelectValue placeholder="Reading Lists" /></div>
                       </SelectTrigger>
                       <SelectContent className="bg-popover border-border">
@@ -1302,7 +1302,7 @@ function LibraryContent() {
               context={{ isSelectionMode, selectedSeries, toggleSeriesSelection }}
               components={LIST_TABLE_COMPONENTS}
               fixedHeaderContent={() => (
-                <tr>{isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}<th className="w-16 px-4 py-3 text-center">Cover</th><th className="px-4 py-3">Series Name</th><th className="px-4 py-3 hidden md:table-cell">Publisher</th><th className="px-4 py-3 hidden sm:table-cell text-center">Year</th><th className="px-4 py-3 text-center">Issues</th><th className="px-3 py-3 text-center">Read</th><th className="px-3 py-3 text-center hidden md:table-cell">Collection</th><th className="px-3 py-3 text-center hidden md:table-cell">Status</th><th className="px-3 py-3 text-center hidden lg:table-cell">Monitored</th>{!isSelectionMode && <th className="px-4 py-3 text-right">Actions</th>}</tr>
+                <tr>{isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}<th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th><th className="px-4 py-3">Series Name</th><th className="px-4 py-3 hidden md:table-cell">Publisher</th><th className="px-4 py-3 hidden sm:table-cell text-center">Year</th><th className="px-4 py-3 text-center">Issues</th><th className="px-3 py-3 text-center hidden md:table-cell">Read</th><th className="px-3 py-3 text-center hidden md:table-cell">Collection</th><th className="px-3 py-3 text-center hidden md:table-cell">Status</th><th className="px-3 py-3 text-center hidden lg:table-cell">Monitored</th>{!isSelectionMode && <th className="px-4 py-3 text-right hidden md:table-cell">Actions</th>}</tr>
               )}
               itemContent={(_, item: LibrarySeries) => {
                   const unread = item.unreadCount !== undefined ? item.unreadCount : item.count;
@@ -1313,7 +1313,7 @@ function LibraryContent() {
                     <>
                         {isSelectionMode && (<td className="px-4 py-3 text-center">{isSelected ? <CheckSquare className="w-6 h-6 text-primary mx-auto" aria-label="Selected" /> : <Square className="w-6 h-6 text-muted-foreground mx-auto" aria-label="Not selected" />}</td>)}
                         
-                        <td className="px-4 py-2">
+                        <td className="px-4 py-2 hidden md:table-cell">
                             <div 
                                 className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border relative focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                                 role="button"
@@ -1369,7 +1369,7 @@ function LibraryContent() {
                         {/* Fork: one column per state instead of a pile of badges in "Issues" */}
                         <SeriesStateCells item={item} unread={unread} isCompleted={isCompleted} />
                         {!isSelectionMode && (
-                            <td className="px-4 py-3 text-right">
+                            <td className="px-4 py-3 text-right hidden md:table-cell">
                                 <div className="flex items-center justify-end gap-2">
                                     <FollowBell seriesId={item.id} seriesName={item.name} isFollowing={followedIds.has(item.id)} onToggled={handleFollowToggled} variant="ghost" size="icon" className="h-10 w-10 sm:h-8 sm:w-8 shadow-none hover:text-primary hover:bg-primary/10" />
                                     <Button variant="ghost" size="icon" className="h-10 w-10 sm:h-8 sm:w-8 hover:text-primary hover:bg-primary/10" title="Add to List" aria-label={`Add ${item.name} to a reading list`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); setTargetSeries(item); }}> <ListPlus className="w-5 h-5 sm:w-4 sm:h-4" /> </Button>

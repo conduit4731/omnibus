@@ -365,7 +365,7 @@ export default function LogsPage() {
 
             <div className="border border-border rounded-lg overflow-hidden bg-background shadow-sm">
                 <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
+                    <table className="w-full text-sm text-left max-md:[&_:is(th,td):nth-child(4)]:hidden max-md:[&_:is(th,td):nth-child(5)]:hidden">
                         <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                             <tr>
                                 <th className="px-4 py-3">Date & Time</th>
@@ -479,7 +479,7 @@ export default function LogsPage() {
 
             <div className="border border-border rounded-lg overflow-hidden bg-background shadow-sm">
                 <div className="overflow-x-auto">
-                    <table className="w-full text-sm text-left">
+                    <table className="w-full text-sm text-left max-md:[&_:is(th,td):nth-child(2)]:hidden max-md:[&_:is(th,td):nth-child(4)]:hidden">
                         <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                             <tr>
                                 <th className="px-4 py-3">Date & Time</th>

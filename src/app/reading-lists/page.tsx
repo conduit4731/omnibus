@@ -22,20 +22,20 @@ import { copyText } from "@/lib/utils/clipboard"
 import { ConfirmationDialog } from "@/components/ui/confirmation-dialog"
 import {
     BookOpen, Trash2, Plus, GripVertical, Loader2, 
-    ArrowLeft, ListOrdered, Minus, FolderOpen, CloudDownload,
+    ListOrdered, Minus, CloudDownload,
     Check, DownloadCloud, Sparkles, ExternalLink, Share2, Info,
-    ChevronDown, LayoutList, RefreshCw, Star, User as UserIcon
+    LayoutList, RefreshCw
 } from "lucide-react"
 import Link from "next/link"
 import { Badge } from "@/components/ui/badge"
 import { PageTabs } from "@/components/page-tabs"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { ReadingListPicker } from "@/components/reading-list-picker"
 import { nextInList } from "@/lib/reading-list-next"
 import { SeriesLink } from "@/components/series-link"
-import { SIDE_BUTTON, SideFacts, SideProgress } from "@/components/side-column"
-import { Chip, useListCovers } from "@/components/list-cards"
+import { SIDE_BUTTON, SIDE_BUTTONS, SIDE_CARD, SIDE_ICON, SIDE_LABEL, SIDE_PAGE, SideFacts, SideProgress } from "@/components/side-column"
+import { FollowStar, useFollowed } from "@/components/follow"
+import { CHIP_ROW, Chip, ListCard, useListCovers } from "@/components/list-cards"
 import { classifyList, displayListName, subjectOf } from "@/lib/reading-list-groups"
 
 // Fork: which filter of a character's list an entry belongs to
@@ -49,7 +49,7 @@ function ListPoster({ id, covers, own }: { id: string, covers: string[], own?: s
   const { ref, covers: found } = useListCovers<HTMLDivElement>({ id, covers })
   const src = own || found[0]
   return (
-    <div ref={ref} className="w-40 lg:w-full mx-auto aspect-[2/3] rounded-xl overflow-hidden bg-muted flex items-center justify-center">
+    <div ref={ref} className="w-full aspect-[2/3] rounded-xl overflow-hidden bg-muted flex items-center justify-center">
       {src ? <img src={src} alt="" className="w-full h-full object-cover" /> : <ListOrdered className="w-12 h-12 text-muted-foreground/40" />}
     </div>
   )
@@ -81,7 +81,7 @@ function MissingRelease({ item }: { item: any }) {
   return (
     <div className="leading-tight">
       <span className={`text-[10px] font-bold uppercase ${upcoming ? 'text-sky-500' : 'text-orange-500'}`}>{upcoming ? 'Not out yet' : item.issue ? 'Missing' : 'Not in library'}</span>
-      <div className={`text-[10px] ${upcoming ? 'text-sky-500 font-bold' : 'text-muted-foreground'}`}>{when ? `${upcoming ? 'Releases' : 'Released'} ${when}` : 'Release date unknown'}</div>
+      <div className={`hidden lg:block text-[10px] ${upcoming ? 'text-sky-500 font-bold' : 'text-muted-foreground'}`}>{when ? `${upcoming ? 'Releases' : 'Released'} ${when}` : 'Release date unknown'}</div>
     </div>
   )
 }
@@ -103,6 +103,31 @@ function ReadState({ progress }: { progress: { currentPage: number, totalPages: 
   return null
 }
 
+/** Every list as a card: the followed ones first, then the rest. Events and characters have pages of their own. */
+function ListOverview({ lists }: { lists: any[] }) {
+  const followed = useFollowed() || []
+  const [query, setQuery] = useState("")
+  const q = query.trim().toLowerCase()
+  const own = lists.filter(l => l.category !== 'Characters' && (!q || l.name.toLowerCase().includes(q)))
+  const sections = [
+      ["Following", own.filter(l => followed.includes(l.id))],
+      ["Lists", own.filter(l => !followed.includes(l.id) && l.category !== 'Events')],
+      ["Events", q ? own.filter(l => !followed.includes(l.id) && l.category === 'Events') : []],
+  ] as const
+  return (
+      <div className="space-y-8">
+          <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search lists and events…" aria-label="Search lists and events" className="rounded-full h-10 sm:max-w-sm" />
+          {sections.map(([title, rows]) => rows.length > 0 && (
+              <section key={title} className="space-y-3">
+                  <h2 className="text-sm font-black uppercase tracking-widest text-primary">{title} <span className="text-muted-foreground">{rows.length}</span></h2>
+                  <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-3 sm:gap-x-4 gap-y-6">{rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+              </section>
+          ))}
+          {sections.every(([, rows]) => !rows.length) && <p className="py-16 text-center text-muted-foreground">{q ? "No list matches." : <>No lists of your own yet. Tap the star on an <Link href="/events" className="font-bold text-primary hover:underline">event</Link> to follow it here.</>}</p>}
+      </div>
+  )
+}
+
 function ReadingListsContent() {
   const { data: session } = useSession()
   const isAdmin = session?.user?.role === 'ADMIN'
@@ -111,19 +136,13 @@ function ReadingListsContent() {
   const { toast } = useToast()
   
   const [lists, setLists] = useState<any[]>([])
-  const characterLists = lists.filter(l => l.category === 'Characters')
-  const plainLists = lists.filter(l => l.category !== 'Characters')
-  const [activeListId, setActiveListId] = useState<string | null>(null)
-  const isCharacterList = !!activeListId && characterLists.some(l => l.id === activeListId)
+  const [activeListId, setActiveListId] = useState<string | null>(paramId)
   // The open list with its items + the user's progress; the sidebar only has names and counts (#252)
   const [activeDetail, setActiveDetail] = useState<any | null>(null)
   const [detailNonce, setDetailNonce] = useState(0)
   const [hideRead, setHideRead] = useState(false)
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [characterPickerOpen, setCharacterPickerOpen] = useState(false)
   const [showAllSeries, setShowAllSeries] = useState(false)
   const [skipNoticeOpen, setSkipNoticeOpen] = useState(false)
-  const [favoriteIds, setFavoriteIds] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   
   // Modals
@@ -233,18 +252,20 @@ function ReadingListsContent() {
 
   // #270: the list on screen, as the ?id= effect below needs it without re-running on it.
   const activeListIdRef = useRef<string | null>(null)
+  const mountedRef = useRef(false)
 
   useEffect(() => {
     setIsMounted(true)
     // #270: an ?id= this page wrote itself, for the list already open, needs no reload.
-    if (!paramId || paramId !== activeListIdRef.current) fetchLists(paramId)
+    // No ?id= = the overview.
+    if (!mountedRef.current || paramId !== activeListIdRef.current) { setActiveListId(paramId); fetchLists(paramId) }
+    mountedRef.current = true
 
     const savedRequests = localStorage.getItem('omnibus_requested_issues');
     if (savedRequests) {
         try { setRequestedIds(new Set(JSON.parse(savedRequests))); } catch (e) {}
     }
-    // Only when ?id= changes (#270). fetchLists also reads the open list (it picks the first list
-    // only when none is open), but it's a new function every render: listing it would reload the
+    // Only when ?id= changes (#270): fetchLists is a new function every render, listing it would reload the
     // lists on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [paramId])
@@ -261,43 +282,32 @@ function ReadingListsContent() {
     if (!activeListId) { setActiveDetail(null); return; }
     let cancelled = false;
     fetch(`/api/reading-lists?id=${encodeURIComponent(activeListId)}&t=${Date.now()}`)
-      .then(res => res.ok ? res.json() : null)
-      .then(data => { if (!cancelled && data) setActiveDetail(data) })
-      .catch(() => toast({ title: "Error", description: "Failed to load the reading list.", variant: "destructive" }))
+      .then(async res => {
+          if (!res.ok && res.status !== 404) throw new Error()  // a hiccup must not look like a deleted list
+          const data = res.ok ? await res.json() : null
+          if (cancelled) return
+          if (data) return setActiveDetail(data)
+          closeList()
+          toast({ title: "Reading list not found", variant: "destructive" })
+      })
+      .catch(() => !cancelled && toast({ title: "Error", description: "Failed to load the reading list.", variant: "destructive" }))
     return () => { cancelled = true };
   }, [activeListId, detailNonce])
 
-  const handleToggleFavorite = async (id: string) => {
-    const favorite = !favoriteIds.includes(id)
-    const res = await fetch('/api/reading-lists/favorites', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ listId: id, favorite }) })
-    if (res.ok) {
-        setFavoriteIds((await res.json()).listIds || [])
-        toast({ title: favorite ? "Added to favorites" : "Removed from favorites" })
-    } else {
-        toast({ title: "Error", description: "Failed to save the favorites.", variant: "destructive" })
-    }
+  const closeList = () => {
+    activeListIdRef.current = null
+    setActiveListId(null)
+    window.history.replaceState(null, '', '/reading-lists')
   }
 
   const fetchLists = async (selectId?: string | null) => {
     try {
-      const [res, mainRes] = await Promise.all([
-        fetch(`/api/reading-lists?t=${Date.now()}`),
-        fetch(`/api/reading-lists/favorites?t=${Date.now()}`),
-      ])
-      const favorites: string[] = mainRes.ok ? (await mainRes.json()).listIds || [] : []
-      setFavoriteIds(favorites)
-      if (!selectId && !activeListId) selectId = favorites[0] || null
+      const res = await fetch(`/api/reading-lists?t=${Date.now()}`)
       if (res.ok) {
         const data: ReadingListSummary[] = await res.json()
         setLists(data)
         setDetailNonce(n => n + 1) // reload the open list too (callers refetch after changing it)
-        if (selectId && data.find((l:any) => l.id === selectId)) {
-            setActiveListId(selectId)
-        } else if (data.length > 0 && !activeListId) {
-            setActiveListId(data[0].id)
-        } else if (data.length === 0) {
-            setActiveListId(null)
-        }
+        if (selectId && data.some(l => l.id === selectId)) setActiveListId(selectId)
       }
     } catch (e) {
       toast({ title: "Error", description: "Failed to load reading lists.", variant: "destructive" })
@@ -621,7 +631,7 @@ function ReadingListsContent() {
         const res = await fetch(`/api/reading-lists?id=${activeListId}`, { method: 'DELETE' });
         if (res.ok) {
             toast({ title: "List Deleted" });
-            setActiveListId(null);
+            closeList();
             setDeleteModalOpen(false);
             fetchLists();
         }
@@ -718,7 +728,7 @@ function ReadingListsContent() {
       }
   }
 
-  if (!isMounted || loading) {
+  if (!isMounted || (loading && !activeDetail)) {
       return (
           <div className="flex justify-center py-20">
               <Loader2 className="w-8 h-8 animate-spin text-primary" />
@@ -750,47 +760,18 @@ function ReadingListsContent() {
           <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-2 text-sm font-medium text-muted-foreground">
               {(subjectOf(activeList.description) ? [["/characters", "Characters"], [`/characters?c=${encodeURIComponent(`${classifyList(activeList, []).publisher}:${subjectOf(activeList.description)}`)}&tab=lists`, subjectOf(activeList.description)]]
                   : activeSummary?.category === 'Events' ? [["/events", "Events"]] : [["/reading-lists", "Reading Lists"]]).map(([href, label]) =>
-                  <span key={href} className="flex items-center gap-2"><Link href={href!} onClick={() => { if (href === "/reading-lists") setActiveListId(null) }} className="text-foreground hover:text-primary">{label}</Link> »</span>)}
+                  <span key={href} className="flex items-center gap-2"><Link href={href!} className="text-foreground hover:text-primary">{label}</Link> »</span>)}
               <span aria-current="page">{displayListName(activeList.name)}</span>
           </nav>
       ) : (
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
-            <Button variant="ghost" size="icon" asChild className="shrink-0 text-foreground hover:bg-muted"><Link href="/profile"><ArrowLeft className="w-5 h-5" /></Link></Button>
-            <h1 className="text-3xl font-bold flex items-center gap-2 text-foreground">
-                <ListOrdered className="w-7 h-7 text-primary" />
+      <div className="flex items-center justify-between gap-4">
+            <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-2 text-foreground min-w-0">
+                <ListOrdered className="w-7 h-7 text-primary shrink-0" />
                 Reading Lists
             </h1>
-        </div>
-      </div>
-      )}
-
-      <div className="space-y-6">
-          {/* Fork: one bar with the list picker + import menu instead of a sidebar listing every list */}
-          <div className="flex flex-wrap items-center gap-2">
-              <Button variant="outline" className="h-11 font-bold border-primary/30 bg-primary/5 hover:bg-primary/10 text-primary max-w-full" onClick={() => setPickerOpen(true)}>
-                  <ListOrdered className="w-4 h-4 mr-2 shrink-0" />
-                  <span className="truncate">{plainLists.find(l => l.id === activeListId)?.name || "Choose a reading list"}</span>
-                  {activeListId && !isCharacterList && favoriteIds.includes(activeListId) && <Star className="w-3.5 h-3.5 ml-2 fill-amber-400 text-amber-400 shrink-0" />}
-                  <ChevronDown className="w-4 h-4 ml-2 shrink-0" />
-              </Button>
-              <span className="text-xs text-muted-foreground font-bold">{plainLists.length} lists</span>
-              {/* Fork: character reading orders in their own menu (and their own shelf on the home screen) */}
-              {characterLists.length > 0 && (
-                  <>
-                      <Button variant="outline" className="h-11 font-bold max-w-full" onClick={() => setCharacterPickerOpen(true)}>
-                          <UserIcon className="w-4 h-4 mr-2 shrink-0" />
-                          <span className="truncate">{isCharacterList ? characterLists.find(l => l.id === activeListId)?.name : "Choose a character"}</span>
-                          {activeListId && isCharacterList && favoriteIds.includes(activeListId) && <Star className="w-3.5 h-3.5 ml-2 fill-amber-400 text-amber-400 shrink-0" />}
-                          <ChevronDown className="w-4 h-4 ml-2 shrink-0" />
-                      </Button>
-                      <span className="text-xs text-muted-foreground font-bold">{characterLists.length} character lists</span>
-                  </>
-              )}
-              <div className="flex-1" />
               <DropdownMenu>
                   <DropdownMenuTrigger asChild>
-                      <Button className="h-11 font-bold shadow-md bg-primary hover:bg-primary/90 text-primary-foreground border-0"><Plus className="w-4 h-4 mr-2" /> New / Import</Button>
+                      <Button className="h-11 font-bold shadow-md bg-primary hover:bg-primary/90 text-primary-foreground border-0"><Plus className="w-4 h-4 mr-2" /> New<span className="hidden sm:inline">&nbsp;/ Import</span></Button>
                   </DropdownMenuTrigger>
                   <DropdownMenuContent align="end" className="w-[240px] bg-popover border-border z-[100]">
                       <DropdownMenuItem className="cursor-pointer" onClick={() => setAutoBuildModalOpen(true)}><Sparkles className="w-4 h-4 mr-2" /> Auto-Build Story Arc</DropdownMenuItem>
@@ -803,36 +784,19 @@ function ReadingListsContent() {
                       <DropdownMenuItem asChild className="cursor-pointer"><a href="https://metron.cloud/arc/" target="_blank" rel="noopener noreferrer"><ExternalLink className="w-4 h-4 mr-2" /> Metron Story Arcs</a></DropdownMenuItem>
                   </DropdownMenuContent>
               </DropdownMenu>
-          </div>
-          <ReadingListPicker
-              open={characterPickerOpen}
-              onOpenChange={setCharacterPickerOpen}
-              lists={characterLists}
-              activeId={activeListId}
-              favoriteIds={favoriteIds}
-              onSelect={setActiveListId}
-              onToggleFavorite={handleToggleFavorite}
-              bySubject
-              title="Choose a character"
-              description="Star a character's lists: they show on the home screen under Characters, apart from your reading lists."
-          />
-          <ReadingListPicker
-              open={pickerOpen}
-              onOpenChange={setPickerOpen}
-              lists={plainLists}
-              activeId={activeListId}
-              favoriteIds={favoriteIds}
-              onSelect={setActiveListId}
-              onToggleFavorite={handleToggleFavorite}
-          />
+      </div>
+      )}
 
+      <div className="space-y-6">
           {activeList ? (
               /* Fork: Batcave's comic page — poster, buttons and facts in a side column, title and issues beside it */
-              <div className="grid gap-6 lg:grid-cols-[300px_minmax(0,1fr)] items-start">
-                  <aside className="rounded-2xl border border-border bg-card p-4 space-y-3">
+              <div className={SIDE_PAGE}>
+                  <h2 className="text-xl sm:text-3xl font-bold leading-tight break-words lg:col-start-2">{displayListName(activeList.name)}</h2>
+                  <aside className={SIDE_CARD}>
                       <ListPoster key={activeList.id} id={activeList.id} covers={activeSummary?.covers || []} own={activeList.coverUrl || activeList.items.find((i: any) => i.issue?.coverUrl)?.issue.coverUrl} />
+                      <div className="space-y-3 min-w-0">
                       <SideProgress read={readCount} total={activeList.items.length} />
-                      <div className="grid grid-cols-2 lg:grid-cols-1 gap-3">
+                      <div className={SIDE_BUTTONS}>
                       {nextUp && skippedMissing.length === 0 && (
                           <Button asChild className={SIDE_BUTTON} title={`${nextUp.issue.series.name} #${nextUp.issue.number}`}>
                               <Link href={readerHref(nextUp.issue)}><BookOpen className="w-4 h-4 mr-2 shrink-0" /> {readCount > 0 || nextUp.progress ? "Continue Reading" : "Start Reading"}</Link>
@@ -844,26 +808,25 @@ function ReadingListsContent() {
                               <Info className="w-4 h-4 mr-2 shrink-0" /> Continue · {skippedMissing.length} missing
                           </Button>
                       )}
-                      <Button variant="secondary" className={SIDE_BUTTON} aria-pressed={favoriteIds.includes(activeList.id)} onClick={() => handleToggleFavorite(activeList.id)}>
-                          <Star className={`w-4 h-4 mr-2 ${favoriteIds.includes(activeList.id) ? 'fill-amber-400 text-amber-400' : ''}`} /> {favoriteIds.includes(activeList.id) ? "On the home screen" : "Add to home screen"}
-                      </Button>
-                      <Button variant="secondary" className={SIDE_BUTTON} onClick={handleRefreshList} disabled={isRefreshingList}
+                      <FollowStar listIds={[activeList.id]} name={displayListName(activeList.name)} label className={`${SIDE_BUTTON} max-lg:w-auto max-lg:px-4 bg-secondary text-sm`} />
+                      <Button variant="secondary" className={SIDE_ICON} onClick={handleRefreshList} disabled={isRefreshingList}
                           title={isAdmin ? "Re-check missing items against the library and resync metadata for every linked series" : "Re-check missing items against the library"}>
-                          {isRefreshingList ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-2" />} Refresh
+                          {isRefreshingList ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-2" />} <span className={SIDE_LABEL}>Refresh</span>
                       </Button>
-                      <Button variant="secondary" className={SIDE_BUTTON} onClick={async () => {
+                      <Button variant="secondary" className={SIDE_ICON} onClick={async () => {
                           if (!activeList.shareId) return handleShareList(activeList.id);
                           const url = `${window.location.origin}/reading-lists/shared/${activeList.shareId}`;
                           if (await copyText(url)) toast({ title: "Link Copied!" });
                           else toast({ title: "Copy failed", description: url, variant: "destructive" });
                       }}>
-                          <Share2 className="w-4 h-4 mr-2" /> {activeList.shareId ? "Copy Link" : "Share"}
+                          <Share2 className="w-4 h-4 mr-2" /> <span className={SIDE_LABEL}>{activeList.shareId ? "Copy Link" : "Share"}</span>
                       </Button>
                       {(isAdmin || activeList.userId === session?.user?.id) && (
-                          <Button variant="ghost" className={`${SIDE_BUTTON} text-red-500 hover:text-red-600 hover:bg-red-500/10`} onClick={() => setDeleteModalOpen(true)}>
-                              <Trash2 className="w-4 h-4 mr-2" /> Delete list
+                          <Button variant="ghost" className={`${SIDE_ICON} text-red-500 hover:text-red-600 hover:bg-red-500/10`} onClick={() => setDeleteModalOpen(true)}>
+                              <Trash2 className="w-4 h-4 mr-2" /> <span className={SIDE_LABEL}>Delete list</span>
                           </Button>
                       )}
+                      </div>
                       </div>
                       <SideFacts className="hidden lg:block" facts={[
                           ["Publisher", activeSummary?.publisher], ["Era", activeSummary?.era],
@@ -873,8 +836,7 @@ function ReadingListsContent() {
                       ]} />
                   </aside>
 
-                  <div className="min-w-0 space-y-6">
-                  <h2 className="text-2xl sm:text-3xl font-bold leading-tight break-words">{displayListName(activeList.name)}</h2>
+                  <div className="min-w-0 space-y-6 lg:col-start-2">
                   <PageTabs defaultValue="issues" tabs={([{ value: 'metadata', label: 'Metadata', content: (<>
                   {seriesSummary.length > 1 && (
                       <Card className="border-border bg-background/80">
@@ -909,12 +871,12 @@ function ReadingListsContent() {
                                           <div className="hidden sm:block h-1.5 w-28 rounded-full bg-muted overflow-hidden shrink-0"><div className={`h-full ${owned === items.length ? 'bg-emerald-500' : owned === 0 ? 'bg-red-500' : 'bg-amber-500'}`} style={{ width: `${Math.max(4, Math.round(100 * owned / items.length))}%` }} /></div>
                                           <OwnedState items={items} />
                                           {owned < items.length ? (
-                                              <AllSources className="shrink-0">
+                                              <AllSources className="shrink-0 hidden lg:flex">
                                                   <RequestIconButton title={`Die ${items.length - owned} fehlenden dieser Serie anfragen (Usenet)`} busy={isBulkDownloading} onClick={() => handleDownloadAllMissing(items.filter((i: any) => !i.issue?.filePath))} />
                                                   <GetComicsButton title="Fehlende dieser Serie über GetComics" disabled={isBulkDownloading} onClick={() => handleDownloadAllMissing(items.filter((i: any) => !i.issue?.filePath), 'getcomics')} />
                                                   <BatcaveButton title="Fehlende dieser Serie über Batcave" body={() => ({ listItemIds: items.filter((i: any) => !i.issue?.filePath).map((i: any) => i.id) })} />
                                               </AllSources>
-                                          ) : <span className="w-[136px] shrink-0" />}
+                                          ) : <span className="hidden lg:block w-[136px] shrink-0" />}
                                       </div>
                                   );
                               })}
@@ -935,9 +897,11 @@ function ReadingListsContent() {
                       </div>
                   ) }, { value: 'issues', label: `Issues (${activeList.items.length})`, content: (<>
                   <div className="flex flex-wrap items-center gap-2">
+                      <div className={CHIP_ROW}>
                       {/* Fork: a character's list: description and metadata are on the character's page, here only its issues, annuals and omnibus */}
                       {subjectOf(activeList.description) && viewMode === 'table' && KINDS.map(([k, label]) =>
                           <Chip key={k} active={kind === k} onClick={() => setKind(k)} label={label} count={tableRows.filter((i: any) => k === 'all' || kindOf(i) === k).length} />)}
+                      </div>
                       <div className="flex-1" />
                       {viewMode === 'table' && <Button size="sm" variant="ghost" className="text-xs" onClick={() => setHideRead(h => !h)}>{hideRead ? "Show read" : "Hide read"}</Button>}
                       <Button size="sm" variant="ghost" className="text-xs" aria-pressed={viewMode === 'flat'} onClick={() => setViewMode(v => v === 'flat' ? 'table' : 'flat')}>
@@ -974,30 +938,30 @@ function ReadingListsContent() {
                                       const isAlreadyRequested = requestedIds.has(item.id);
                                       return (
                                           <tr key={item.id} className={`border-b border-border text-sm hover:bg-muted/40 ${item.progress?.isCompleted ? 'opacity-55' : ''} ${item === nextUp ? 'bg-primary/10' : ''}`}>
-                                              <td className="w-12 pl-3 py-1.5 font-mono text-xs text-muted-foreground">{extra ? '+' : index + 1}</td>
-                                              <td className="px-2 py-1.5 truncate">
+                                              <td className="w-9 sm:w-12 pl-2 sm:pl-3 py-1.5 font-mono text-xs text-muted-foreground">{extra ? '+' : index + 1}</td>
+                                              <td className="px-2 py-1.5 sm:truncate max-sm:break-words">
                                                   <SeriesLink series={issue?.series} className={`font-medium ${owned ? 'text-foreground' : 'text-muted-foreground'}`}>{seriesName}</SeriesLink>
                                                   <span className="ml-2 font-bold">#{number}</span>
                                                   {issue?.name && <span className="hidden md:inline ml-2 text-xs text-muted-foreground">{issue.name}</span>}
                                               </td>
-                                              <td className="w-40 px-2 py-1.5 hidden sm:table-cell">
+                                              <td className="w-20 sm:w-32 lg:w-40 px-1 sm:px-2 py-1.5">
                                                   {item.progress?.isCompleted ? <span className="text-[10px] font-bold uppercase text-emerald-500 flex items-center gap-1"><Check className="w-3 h-3" /> Read</span>
                                                       : owned ? (item.progress?.currentPage > 0 ? <ReadState progress={item.progress} /> : <span className="text-[10px] font-bold uppercase text-muted-foreground">Owned</span>)
                                                       : <MissingRelease item={item} />}
                                               </td>
-                                              <td className="w-40 pr-2 py-1 text-right whitespace-nowrap">
+                                              <td className="w-12 lg:w-40 pr-2 py-1 text-right whitespace-nowrap">
                                                   <div className="inline-flex items-center justify-end gap-1">
                                                   {owned ? (
                                                       <Button size="sm" asChild className="h-8 px-2 font-bold bg-primary hover:bg-primary/90 text-primary-foreground">
-                                                          <Link href={readerHref(issue)}><BookOpen className="w-3.5 h-3.5 sm:mr-1" /><span className="hidden sm:inline">Read</span></Link>
+                                                          <Link href={readerHref(issue)}><BookOpen className="w-3.5 h-3.5 lg:mr-1" /><span className="sr-only lg:not-sr-only">Read</span></Link>
                                                       </Button>
                                                   ) : (
                                                       <RequestIconButton label={`Request ${item.title}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(item)} />
                                                   )}
-                                                  {!isAlreadyRequested && !item.issue?.filePath && <GetComicsButton disabled={isRequesting} onClick={() => handleRequestMissing(item, null, 'getcomics')} />}
-                                                  {!isAlreadyRequested && !item.issue?.filePath && <BatcaveButton body={{ listItemIds: [item.id] }} />}
+                                                  {!isAlreadyRequested && !item.issue?.filePath && <GetComicsButton className="hidden lg:inline-flex" disabled={isRequesting} onClick={() => handleRequestMissing(item, null, 'getcomics')} />}
+                                                  {!isAlreadyRequested && !item.issue?.filePath && <BatcaveButton className="hidden lg:inline-flex" body={{ listItemIds: [item.id] }} />}
                                                   {!extra && (isAdmin || activeList.userId === session?.user?.id) && (
-                                                      <Button variant="ghost" size="icon" className="h-8 w-8 text-red-500 hover:text-red-700 hidden sm:inline-flex" title="Remove from list" onClick={() => handleRemoveItem(item.id)}>
+                                                      <Button variant="ghost" size="icon" className="h-8 w-8 text-red-500 hover:text-red-700 hidden lg:inline-flex" title="Remove from list" onClick={() => handleRemoveItem(item.id)}>
                                                           <Minus className="w-3.5 h-3.5" />
                                                       </Button>
                                                   )}
@@ -1053,8 +1017,8 @@ function ReadingListsContent() {
                                                                       {refreshingItemIds.has(item.id) ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
                                                                   </Button>
                                                                   <RequestIconButton label={`Request ${item.title}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(item)} />
-                                                                  {!isAlreadyRequested && <GetComicsButton disabled={isRequesting} onClick={() => handleRequestMissing(item, null, 'getcomics')} />}
-                                                                  {!isAlreadyRequested && <BatcaveButton body={{ listItemIds: [item.id] }} />}
+                                                                  {!isAlreadyRequested && <GetComicsButton className="hidden lg:inline-flex" disabled={isRequesting} onClick={() => handleRequestMissing(item, null, 'getcomics')} />}
+                                                                  {!isAlreadyRequested && <BatcaveButton className="hidden lg:inline-flex" body={{ listItemIds: [item.id] }} />}
                                                               </div>
                                                           </div>
                                                       )}
@@ -1125,11 +1089,7 @@ function ReadingListsContent() {
           ) : activeListId ? (
               <div className="flex justify-center py-32"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
           ) : (
-              <div className="flex flex-col items-center justify-center py-32 text-center border-2 border-dashed rounded-xl border-border bg-background">
-                  <FolderOpen className="w-16 h-16 text-muted-foreground/30 mb-4" />
-                  <p className="text-lg font-bold text-muted-foreground">Select a reading list to manage.</p>
-                  <Button variant="outline" className="mt-4 font-bold" onClick={() => setPickerOpen(true)}>Choose a reading list</Button>
-              </div>
+              <ListOverview lists={lists} />
           )}
       </div>
 

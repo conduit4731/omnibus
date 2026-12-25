@@ -1305,7 +1305,7 @@ function SeriesContent() {
                       </div>
                   )}
 
-                  <div className="aspect-[2/3] w-full bg-muted rounded-2xl border border-border shadow-xl flex items-center justify-center overflow-hidden relative">
+                  <div className="aspect-[2/3] w-full max-md:w-44 max-md:mx-auto bg-muted rounded-2xl border border-border shadow-xl flex items-center justify-center overflow-hidden relative">
                       {displayCover || seriesInfo.cover ? (
                           <img src={displayCover || seriesInfo.cover || undefined} onError={coverImgError(seriesInfo.cover)} alt="Cover" className="object-cover w-full h-full transition-opacity duration-300" />
                       ) : (
@@ -2017,7 +2017,7 @@ function SeriesContent() {
                                       <div><h5 className={cn("font-bold text-base line-clamp-2 leading-tight", isRead ? 'text-muted-foreground' : 'text-foreground')}>{issue.name}</h5>{issue.parsedNum !== null && <span className="text-[10px] mt-1 font-black text-muted-foreground uppercase tracking-widest">{laneLabel(issue)} #{issue.parsedNum}</span>}<ListChips lists={seriesLists.byIssue[issue.id]} /></div>
                                       <div className="flex flex-wrap items-center gap-1.5 mt-3">
                                         <Button size="sm" variant={isSelected && !isSelectionMode ? "default" : "outline"} className="flex-1 font-bold shadow-md min-w-[70px]" asChild onClick={(e) => { if (isSelectionMode) { e.preventDefault(); } else { e.stopPropagation(); } }}>
-                                            <Link href={`/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`}>
+                                            <Link aria-disabled={isSelectionMode} href={`/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`}>
                                                 {getReadButtonLabel(issue)}
                                             </Link>
                                         </Button>
@@ -2054,7 +2054,7 @@ function SeriesContent() {
                                   <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                                       <tr>
                                           {isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}
-                                          <th className="w-16 px-4 py-3 text-center">Cover</th>
+                                          <th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
                                           <th className="px-4 py-3">Issue</th>
                                           <th className="px-3 py-3 hidden md:table-cell">Era</th>
                                           <th className="px-3 py-3 hidden md:table-cell">Events</th>
@@ -2086,7 +2086,7 @@ function SeriesContent() {
                                                           {selectedIssues.has(issue.id) ? <CheckSquare className="w-5 h-5 text-primary mx-auto" /> : <Square className="w-5 h-5 text-muted-foreground mx-auto" />}
                                                       </td>
                                                   )}
-                                                  <td className="px-4 py-2">
+                                                  <td className="px-4 py-2 hidden md:table-cell">
                                                       <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border relative">
                                                           {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           {isRead && <div className="absolute inset-0 flex items-center justify-center bg-green-500/20 z-20"><Check className="w-4 h-4 text-green-500 font-bold"/></div>}
@@ -2104,12 +2104,12 @@ function SeriesContent() {
                                                   <td className="px-4 py-3 text-right">
                                                       <div className="flex items-center justify-end gap-2">
                                                           {!isSelectionMode && (
-                                                              <Button size="icon-sm" variant="ghost" className="text-muted-foreground hover:text-foreground hover:bg-muted shrink-0" onClick={(e) => { e.stopPropagation(); handleToggleRead(issue, !isRead); }} title={isRead ? "Mark Unread" : "Mark Read"}>
+                                                              <Button size="icon-sm" variant="ghost" className="hidden md:inline-flex text-muted-foreground hover:text-foreground hover:bg-muted shrink-0" onClick={(e) => { e.stopPropagation(); handleToggleRead(issue, !isRead); }} title={isRead ? "Mark Unread" : "Mark Read"}>
                                                                   {isRead ? <EyeOff className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
                                                               </Button>
                                                           )}
                                                           <Button size="sm" variant={isSelected && !isSelectionMode ? "default" : "outline"} className="font-bold shadow-md" asChild onClick={(e) => { if (isSelectionMode) { e.preventDefault(); } else { e.stopPropagation(); } }}>
-                                                              <Link href={`/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`}>
+                                                              <Link aria-disabled={isSelectionMode} href={`/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`}>
                                                                   {getReadButtonLabel(issue)}
                                                               </Link>
                                                           </Button>
@@ -2218,7 +2218,7 @@ function SeriesContent() {
                                   <table className="w-full text-sm text-left">
                                       <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                                           <tr>
-                                              <th className="w-16 px-4 py-3 text-center">Cover</th>
+                                              <th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
                                               <th className="px-4 py-3">Issue</th>
                                               <th className="px-3 py-3 hidden md:table-cell">Era</th>
                                               <th className="px-3 py-3 hidden md:table-cell">Events</th>
@@ -2231,7 +2231,7 @@ function SeriesContent() {
                                               const isAlreadyRequested = requestedIds.has(issue.id);
                                               return (
                                                   <tr key={issue.id} onClick={() => setActiveIssue(issue)} className={cn("cursor-pointer transition-colors", requestingIds.has(issue.id) ? 'opacity-50' : 'hover:bg-muted/50')}>
-                                                      <td className="px-4 py-2">
+                                                      <td className="px-4 py-2 hidden md:table-cell">
                                                           <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border grayscale relative">
                                                               {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           </div>
@@ -2244,7 +2244,7 @@ function SeriesContent() {
                                                       <ChipCell chips={seriesLists.byIssue[issue.id]} kind="era" active={chipFilter} onPick={setChipFilter} />
                                                       <ChipCell chips={seriesLists.byIssue[issue.id]} kind="event" active={chipFilter} onPick={setChipFilter} />
                                                       <td className="px-4 py-3 text-right">
-                                                          <div className="inline-flex gap-1.5 align-middle"><RequestIconButton label={`Request ${seriesInfo.name} #${issue.number}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(issue)} /><GetComicsButton onClick={() => handleRequestMissing(issue, 'getcomics')} disabled={isRequesting || isAlreadyRequested} /><BatcaveButton body={{ seriesId: seriesInfo.id, issues: [{ number: issue.number, isAnnual: issue.isAnnual }] }} /></div>
+                                                          <div className="inline-flex gap-1.5 align-middle"><RequestIconButton label={`Request ${seriesInfo.name} #${issue.number}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(issue)} /><GetComicsButton className="hidden lg:inline-flex" onClick={() => handleRequestMissing(issue, 'getcomics')} disabled={isRequesting || isAlreadyRequested} /><BatcaveButton className="hidden lg:inline-flex" body={{ seriesId: seriesInfo.id, issues: [{ number: issue.number, isAnnual: issue.isAnnual }] }} /></div>
                                                       </td>
                                                   </tr>
                                               )

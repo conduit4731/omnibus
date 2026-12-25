@@ -29,7 +29,7 @@ export function SeriesStateCells({ item, unread, isCompleted }: { item: SeriesSt
   const missing = (item.released || 0) - item.count
   return (
     <>
-      <td className="px-3 py-3 text-center">
+      <td className="px-3 py-3 text-center hidden md:table-cell">
         {isCompleted ? <Badge className="bg-green-600 hover:bg-green-600 text-white border-0 text-[10px] font-bold uppercase tracking-wider"><Check className="w-3 h-3 mr-1" />Read</Badge>
           : unread > 0 ? <Badge className="bg-primary/20 text-primary border-0 font-bold uppercase tracking-wider text-[10px]">{unread === item.count ? 'Unread' : `${unread} Left`}</Badge>
           : none}
