@@ -2906,9 +2906,11 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
         let cover_targets = sqlx::query(
             r#"SELECT id, "folderPath" FROM "Series"
                WHERE "libraryId" = $1 AND "hasCustomCover" = false
-                 AND ("coverUrl" IS NULL OR "coverUrl" = '')"#,
+                 AND ("coverUrl" IS NULL OR "coverUrl" = '')
+                 AND ($2 = '' OR "folderPath" = $2)"#,
         )
         .bind(&library_id)
+        .bind(if specific_path.is_some() { scan_root.as_str() } else { "" })
         .fetch_all(&db.pool)
         .await
         .unwrap_or_default();
@@ -2952,6 +2954,17 @@ pub async fn scan_library(db: Db, library_path: String, library_id: String, spec
             }
             if covered > 0 { log::info!("[Cover] Backfilled {} archive cover(s).", covered); }
         }
+    }
+
+    // Fork: everything below heals the WHOLE library and takes 10-30 minutes on a big one, all the while holding
+    // the scan lock. An import that scans one folder after another had every scan but the first refused, and its
+    // issues stayed WANTED with the files on disk. The full scan (library_sync_schedule) still does the healing.
+    if specific_path.is_some() {
+        log::info!(
+            "⚡ Targeted scan complete in {:?}! Added {} Series and {} Issues.",
+            start_time.elapsed(), series_inserted, issues_inserted
+        );
+        return Ok(());
     }
 
     // ---------------------------------------------------------
@@ -4832,6 +4845,57 @@ mod tests {
     // files land in it: the run's "#001" and the edition's "Vol. 002". Each must take its OWN slot —
     // the single never repoints the trade's "Vol. 1" row (it used to: same number, same series), and
     // the trade's book never repoints the run's "#2"; the edition's new book joins its lane at once.
+    // Fork: a targeted scan indexes its own folder and leaves the library-wide healing to the full scan.
+    #[tokio::test]
+    async fn targeted_scan_indexes_its_folder_and_heals_nothing_else() {
+        let base = std::env::temp_dir().join(format!("omnibus_targeted_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cbz = |series: &str, name: &str| -> String {
+            use std::io::Write as _;
+            let dir = base.join(series);
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join(name);
+            let mut zw = zip::ZipWriter::new(File::create(&p).unwrap());
+            zw.start_file("01.jpg", zip::write::SimpleFileOptions::default()).unwrap();
+            zw.write_all(&[0xFF, 0xD8, 0xFF, 0xE0]).unwrap();
+            zw.finish().unwrap();
+            p.to_string_lossy().replace('\\', "/")
+        };
+        let other = cbz("Other (2020)", "Other 001.cbz");
+        let fresh = cbz("Yoda (2023)", "Yoda 001.cbz");
+        let root = base.to_string_lossy().replace('\\', "/");
+
+        let db_file = base.join("targeted.db");
+        File::create(&db_file).unwrap();
+        let db = crate::db::Db::connect(&format!("file:{}", db_file.to_string_lossy().replace('\\', "/")), 2).await.unwrap();
+        scan_schema(&db).await;
+        sqlx::query(r#"INSERT INTO "Library" (id, name, path) VALUES ('lib', 'Comics', $1)"#).bind(&root).execute(&db.pool).await.unwrap();
+        for (id, name, year, cv) in [("oth", "Other", 2020, "1"), ("yod", "Yoda", 2023, "2")] {
+            sqlx::query(r#"INSERT INTO "Series" (id, "folderPath", name, year, publisher, "metadataId", "metadataSource", "matchState", "libraryId")
+                           VALUES ($1, $2, $3, $4, 'Marvel', $5, 'COMICVINE', 'MATCHED', 'lib')"#)
+                .bind(id).bind(format!("{root}/{name} ({year})")).bind(name).bind(year).bind(cv).execute(&db.pool).await.unwrap();
+        }
+        for (id, series, status, file, meta) in [("o1", "oth", "DOWNLOADED", Some(other.as_str()), "11"), ("y1", "yod", "WANTED", None, "21")] {
+            sqlx::query(r#"INSERT INTO "Issue" (id, "seriesId", number, status, "filePath", "metadataId", "metadataSource", "matchState", "pageCount")
+                           VALUES ($1, $2, '1', $3, $4, $5, 'COMICVINE', 'MATCHED', 0)"#)
+                .bind(id).bind(series).bind(status).bind(file).bind(meta).execute(&db.pool).await.unwrap();
+        }
+        async fn pages(db: &Db, id: &str) -> i64 {
+            sqlx::query_scalar(r#"SELECT "pageCount" FROM "Issue" WHERE id = $1"#).bind(id).fetch_one(&db.pool).await.unwrap()
+        }
+
+        scan_library(db.clone(), root.clone(), "lib".to_string(), Some(format!("{root}/Yoda (2023)"))).await.expect("targeted scan");
+        let y = sqlx::query(r#"SELECT status, "filePath" FROM "Issue" WHERE id = 'y1'"#).fetch_one(&db.pool).await.unwrap();
+        assert_eq!(y.get::<String, _>("status"), "DOWNLOADED");
+        assert_eq!(y.get::<Option<String>, _>("filePath").as_deref(), Some(fresh.as_str()));
+        assert_eq!(pages(&db, "y1").await, 1, "the new file's pages are counted without the healing pass");
+        assert_eq!(pages(&db, "o1").await, 0, "another series is left alone");
+
+        scan_library(db.clone(), root.clone(), "lib".to_string(), None).await.expect("full scan");
+        assert_eq!(pages(&db, "o1").await, 1, "the full scan heals it");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn new_files_beside_a_collected_edition_never_repoint_each_others_rows() {
         let base = std::env::temp_dir().join(format!("omnibus_lane257_{}", std::process::id()));

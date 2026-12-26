@@ -161,11 +161,18 @@ async function listTargets(readingListId: string | undefined, listItemIds: strin
         where: listItemIds?.length ? { id: { in: listItemIds } } : { listId: readingListId },
         select: { cvIssueId: true, metadataSource: true, issue: { select: { seriesId: true, number: true, isAnnual: true, status: true } } },
     });
+    // Items without a link yet (the list page links them only when it is opened): the library may still have the issue
+    const unlinked = items.filter(it => !it.issue && it.cvIssueId && it.metadataSource === 'COMICVINE').map(it => String(it.cvIssueId));
+    const inLibrary = new Map((unlinked.length ? await prisma.issue.findMany({
+        where: { metadataSource: 'COMICVINE', metadataId: { in: unlinked } },
+        select: { metadataId: true, seriesId: true, number: true, isAnnual: true, status: true },
+    }) : []).map(i => [i.metadataId, i]));
     const targets = new Map<string, QueueIssue[]>();
     const add = (seriesId: string, i: QueueIssue) => targets.set(seriesId, [...(targets.get(seriesId) || []), i]);
     const cvIds: number[] = [];
     for (const it of items) {
-        if (it.issue) { if (it.issue.status !== 'DOWNLOADED') add(it.issue.seriesId, { number: it.issue.number, isAnnual: it.issue.isAnnual }); }
+        const issue = it.issue || (it.metadataSource === 'COMICVINE' ? inLibrary.get(String(it.cvIssueId)) : undefined);
+        if (issue) { if (issue.status !== 'DOWNLOADED') add(issue.seriesId, { number: issue.number, isAnnual: issue.isAnnual }); }
         else if (it.cvIssueId && it.metadataSource === 'COMICVINE') cvIds.push(it.cvIssueId);
     }
     const key = cvIds.length ? await cvKey() : '';
