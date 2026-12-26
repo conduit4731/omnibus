@@ -5,6 +5,7 @@ import { SeriesStateBadges, SeriesStateCells, issuesLabel } from "@/components/l
 import { LibraryInsights } from "@/components/library-insights"
 import { useState, useEffect, useCallback, useMemo, useRef, forwardRef, Suspense } from "react"
 import { TableVirtuoso, type TableComponents } from "react-virtuoso"
+import { ColumnChips, useHiddenColumns } from "@/components/table-columns"
 import { AlphaJumpBar } from "@/components/alpha-jump-bar"
 import { computeLetterBuckets, letterForName, type LetterBucket } from "@/lib/utils/alpha-buckets"
 import { useSession } from "next-auth/react"
@@ -139,6 +140,7 @@ function LibraryContent() {
   
   const [pageSize, setPageSize] = useState<number>(24);
   const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const columns = useHiddenColumns('library');
 
   const [editing, setEditing] = useState<LibrarySeries | null>(null)
   const [updating, setUpdating] = useState(false)
@@ -1291,7 +1293,9 @@ function LibraryContent() {
           })}
         </div>
       ) : (
-        <div className="border border-border rounded-lg overflow-hidden bg-background pb-0 mb-10">
+        <>
+        <ColumnChips className="hidden md:flex mb-3" {...columns} cols={[["cover", "Cover"], ["publisher", "Publisher"], ["year", "Year"], ["issues", "Issues"], ["read", "Read"], ["collection", "Collection"], ["status", "Status"], ["monitored", "Monitored", "hidden lg:inline-block"]]} />
+        <div data-hide={columns.hidden.join(" ")} className="border border-border rounded-lg overflow-hidden bg-background pb-0 mb-10">
             <TableVirtuoso
               useWindowScroll
               data={series}
@@ -1302,7 +1306,7 @@ function LibraryContent() {
               context={{ isSelectionMode, selectedSeries, toggleSeriesSelection }}
               components={LIST_TABLE_COMPONENTS}
               fixedHeaderContent={() => (
-                <tr>{isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}<th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th><th className="px-4 py-3">Series Name</th><th className="px-4 py-3 hidden md:table-cell">Publisher</th><th className="px-4 py-3 hidden sm:table-cell text-center">Year</th><th className="px-4 py-3 text-center">Issues</th><th className="px-3 py-3 text-center hidden md:table-cell">Read</th><th className="px-3 py-3 text-center hidden md:table-cell">Collection</th><th className="px-3 py-3 text-center hidden md:table-cell">Status</th><th className="px-3 py-3 text-center hidden lg:table-cell">Monitored</th>{!isSelectionMode && <th className="px-4 py-3 text-right hidden md:table-cell">Actions</th>}</tr>
+                <tr>{isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}<th data-col="cover" className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th><th className="px-4 py-3">Series Name</th><th data-col="publisher" className="px-4 py-3 hidden md:table-cell">Publisher</th><th data-col="year" className="px-4 py-3 hidden sm:table-cell text-center">Year</th><th data-col="issues" className="px-4 py-3 text-center">Issues</th><th data-col="read" className="px-3 py-3 text-center hidden md:table-cell">Read</th><th data-col="collection" className="px-3 py-3 text-center hidden md:table-cell">Collection</th><th data-col="status" className="px-3 py-3 text-center hidden md:table-cell">Status</th><th data-col="monitored" className="px-3 py-3 text-center hidden lg:table-cell">Monitored</th>{!isSelectionMode && <th className="px-4 py-3 text-right hidden md:table-cell">Actions</th>}</tr>
               )}
               itemContent={(_, item: LibrarySeries) => {
                   const unread = item.unreadCount !== undefined ? item.unreadCount : item.count;
@@ -1313,7 +1317,7 @@ function LibraryContent() {
                     <>
                         {isSelectionMode && (<td className="px-4 py-3 text-center">{isSelected ? <CheckSquare className="w-6 h-6 text-primary mx-auto" aria-label="Selected" /> : <Square className="w-6 h-6 text-muted-foreground mx-auto" aria-label="Not selected" />}</td>)}
                         
-                        <td className="px-4 py-2 hidden md:table-cell">
+                        <td data-col="cover" className="px-4 py-2 hidden md:table-cell">
                             <div 
                                 className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border relative focus-visible:ring-2 focus-visible:ring-primary focus-visible:outline-none"
                                 role="button"
@@ -1355,9 +1359,9 @@ function LibraryContent() {
                                 {!isSelectionMode && (<button aria-label={item.isFavorite ? `Remove ${item.name} from favorites` : `Add ${item.name} to favorites`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(item.id, item.isFavorite); }} className={cn("transition-colors focus:outline-none p-2 -m-2", item.isFavorite ? "text-primary" : "text-muted-foreground/50 hover:text-primary opacity-100 sm:opacity-0 sm:group-hover:opacity-100")}><Heart className={cn("w-4 h-4 sm:w-3.5 sm:h-3.5", item.isFavorite && "fill-current")} /></button>)}
                             </div>
                         </td>
-                        <td className="px-4 py-3 text-muted-foreground hidden md:table-cell" title={item.publisher || 'Unknown'}>{item.publisher || 'Unknown'}</td>
-                        <td className="px-4 py-3 text-center hidden sm:table-cell">{item.year || '????'}</td>
-                        <td className="px-4 py-3 text-center">
+                        <td data-col="publisher" className="px-4 py-3 text-muted-foreground hidden md:table-cell" title={item.publisher || 'Unknown'}>{item.publisher || 'Unknown'}</td>
+                        <td data-col="year" className="px-4 py-3 text-center hidden sm:table-cell">{item.year || '????'}</td>
+                        <td data-col="issues" className="px-4 py-3 text-center">
                             {item.isPendingReq ? (
                                 <Badge className="bg-blue-500 hover:bg-blue-600 text-white border-0 text-[9px] px-1.5 h-4 uppercase tracking-wider">Pending</Badge>
                             ) : item.matchState === 'UNMATCHED' ? (
@@ -1393,6 +1397,7 @@ function LibraryContent() {
               }}
             />
         </div>
+        </>
       )}
 
       {/* Infinite-scroll sentinel (v1.4.2): drives grid-view pagination the pre-virtualization

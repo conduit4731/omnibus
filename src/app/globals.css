@@ -297,3 +297,20 @@
 @media (max-width: 639px) {
   main > .container { padding-inline: 0.75rem; padding-block: 1.25rem; }
 }
+
+/* Fork: table columns switched off by the chips of components/table-columns.tsx; phones have no chips and show their own short set */
+@media (min-width: 48rem) {
+[data-hide~="cover"] [data-col="cover"],
+[data-hide~="publisher"] [data-col="publisher"],
+[data-hide~="year"] [data-col="year"],
+[data-hide~="issues"] [data-col="issues"],
+[data-hide~="read"] [data-col="read"],
+[data-hide~="collection"] [data-col="collection"],
+[data-hide~="status"] [data-col="status"],
+[data-hide~="monitored"] [data-col="monitored"],
+[data-hide~="era"] [data-col="era"],
+[data-hide~="event"] [data-col="event"],
+[data-hide~="progress"] [data-col="progress"],
+[data-hide~="years"] [data-col="years"],
+[data-hide~="owned"] [data-col="owned"] { display: none !important; }
+}

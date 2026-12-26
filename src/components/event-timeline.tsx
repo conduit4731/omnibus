@@ -14,6 +14,7 @@ import { useToast } from "@/components/ui/use-toast"
 import { FollowStar } from "@/components/follow"
 import { Chip, displayName, type ListSummary } from "@/components/list-cards"
 import { nextInList } from "@/lib/reading-list-next"
+import { ColumnChips, useHiddenColumns } from "@/components/table-columns"
 import { requestListItem } from "@/lib/request-list-item"
 import { cn } from "@/lib/utils"
 
@@ -110,6 +111,7 @@ export function EventTimeline({ events, noun = "event" }: { events: ListSummary[
     const canRequest = (session?.user as any)?.role === 'ADMIN' || !!(session?.user as any)?.canRequest
     const [requested, setRequested] = useState<Set<string>>(new Set())
     const [ownedOnly, setOwnedOnly] = useState(false)
+    const columns = useHiddenColumns("timeline")
     const publisher = 'All' // the events page filters by publisher; era headers name them under "All"
     const rows = useMemo(() => events.filter(e => !ownedOnly || e.ownedCount > 0), [events, ownedOnly])
     const groups = useMemo(() => byEra(rows), [rows])
@@ -121,14 +123,15 @@ export function EventTimeline({ events, noun = "event" }: { events: ListSummary[
                 <Chip active={ownedOnly} onClick={() => setOwnedOnly(o => !o)} label="Only with owned issues" count={events.filter(e => e.ownedCount > 0).length} />
                 <span className="hidden @4xl:inline text-xs text-muted-foreground">{rows.length} {noun}s · years of their issues · owned and read from your library</span>
             </div>
-            <div className="rounded-xl border border-border bg-background/80 overflow-x-auto px-2 sm:px-3">
+            <ColumnChips className="hidden @4xl:flex" {...columns} cols={[["years", "Years"], ["publisher", "Publisher", "hidden @6xl:inline-block"], ["era", "Era", "hidden @6xl:inline-block"], ["issues", "Issues"], ["owned", "Owned"], ["read", "Read"], ["status", "Status"]]} />
+            <div data-hide={columns.hidden.join(" ")} className="rounded-xl border border-border bg-background/80 overflow-x-auto px-2 sm:px-3">
                         <table className="w-full text-sm">
                             <thead className="text-xs text-muted-foreground uppercase sticky top-0 bg-background">
                                 <tr className="border-b border-border text-left">
-                                    <th className="py-2 pr-3 hidden @4xl:table-cell">Years</th><th className="py-2 pr-3">{noun}</th>
-                                    <th className="py-2 pr-3 hidden @6xl:table-cell">Publisher</th><th className="py-2 pr-3 hidden @6xl:table-cell">Era</th>
-                                    <th className="py-2 pr-3 text-right hidden @4xl:table-cell">Issues</th><th className="py-2 pr-3 w-40 hidden @4xl:table-cell">Owned</th>
-                                    <th className="py-2 pr-3 text-right hidden @4xl:table-cell">Read</th><th className="py-2 @4xl:pr-3 max-@4xl:text-right">Status</th><th className="py-2 hidden @4xl:table-cell" />
+                                    <th data-col="years" className="py-2 pr-3 hidden @4xl:table-cell">Years</th><th className="py-2 pr-3">{noun}</th>
+                                    <th data-col="publisher" className="py-2 pr-3 hidden @6xl:table-cell">Publisher</th><th data-col="era" className="py-2 pr-3 hidden @6xl:table-cell">Era</th>
+                                    <th data-col="issues" className="py-2 pr-3 text-right hidden @4xl:table-cell">Issues</th><th data-col="owned" className="py-2 pr-3 w-40 hidden @4xl:table-cell">Owned</th>
+                                    <th data-col="read" className="py-2 pr-3 text-right hidden @4xl:table-cell">Read</th><th data-col="status" className="py-2 @4xl:pr-3 max-@4xl:text-right">Status</th><th className="py-2 hidden @4xl:table-cell" />
                                 </tr>
                             </thead>
                             {groups.map(g => (
@@ -143,22 +146,22 @@ export function EventTimeline({ events, noun = "event" }: { events: ListSummary[
                                     const pct = l.itemCount ? Math.round(100 * l.ownedCount / l.itemCount) : 0
                                     return (
                                         <tr key={l.id} className="hover:bg-muted/40">
-                                            <td className="py-2 pr-3 hidden @4xl:table-cell whitespace-nowrap text-muted-foreground font-mono text-xs">{l.from ? (l.to && l.to !== l.from ? `${l.from}–${l.to}` : l.from) : '–'}</td>
+                                            <td data-col="years" className="py-2 pr-3 hidden @4xl:table-cell whitespace-nowrap text-muted-foreground font-mono text-xs">{l.from ? (l.to && l.to !== l.from ? `${l.from}–${l.to}` : l.from) : '–'}</td>
                                             <td className="py-1 pr-3 font-bold"><div className="flex items-center gap-1">
                                                 <FollowStar listIds={[l.id]} name={displayName(l.name)} className="-ml-2" />
                                                 <Link href={`/reading-lists?id=${l.id}`} prefetch={false} className="hover:text-primary py-2 min-w-0 break-words">{displayName(l.name)}</Link>
                                             </div></td>
-                                            <td className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.publisher}</td>
-                                            <td className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.era}</td>
-                                            <td className="py-2 pr-3 text-right hidden @4xl:table-cell">{l.itemCount}</td>
-                                            <td className="py-2 pr-3 hidden @4xl:table-cell">
+                                            <td data-col="publisher" className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.publisher}</td>
+                                            <td data-col="era" className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.era}</td>
+                                            <td data-col="issues" className="py-2 pr-3 text-right hidden @4xl:table-cell">{l.itemCount}</td>
+                                            <td data-col="owned" className="py-2 pr-3 hidden @4xl:table-cell">
                                                 <div className="flex items-center gap-2">
                                                     <div className="flex-1 h-1.5 rounded-full bg-muted overflow-hidden"><div className="h-full bg-emerald-500" style={{ width: `${pct}%` }} /></div>
                                                     <span className="text-xs text-muted-foreground w-16 text-right">{l.ownedCount}/{l.itemCount}</span>
                                                 </div>
                                             </td>
-                                            <td className="py-2 pr-3 text-right hidden @4xl:table-cell">{l.readCount > 0 ? <span className="inline-flex items-center gap-1"><BookOpen className="w-3 h-3" />{l.readCount}</span> : '–'}</td>
-                                            <td className="py-2 @4xl:pr-3 max-@4xl:text-right whitespace-nowrap"><span className="@4xl:hidden mr-2 text-xs text-muted-foreground">{l.ownedCount}/{l.itemCount}</span><span className={cn("text-[10px] font-black uppercase tracking-wider text-white px-1.5 py-0.5 rounded", STATUS_STYLE[st])}>{st}</span></td>
+                                            <td data-col="read" className="py-2 pr-3 text-right hidden @4xl:table-cell">{l.readCount > 0 ? <span className="inline-flex items-center gap-1"><BookOpen className="w-3 h-3" />{l.readCount}</span> : '–'}</td>
+                                            <td data-col="status" className="py-2 @4xl:pr-3 max-@4xl:text-right whitespace-nowrap"><span className="@4xl:hidden mr-2 text-xs text-muted-foreground">{l.ownedCount}/{l.itemCount}</span><span className={cn("text-[10px] font-black uppercase tracking-wider text-white px-1.5 py-0.5 rounded", STATUS_STYLE[st])}>{st}</span></td>
                                             <td className="py-2 text-right whitespace-nowrap hidden @4xl:table-cell">
                                                 <div className="inline-flex items-center gap-3">
                                                     {l.ownedCount < l.itemCount && (

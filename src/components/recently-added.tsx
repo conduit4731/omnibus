@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Eye, Image as ImageIcon, ArrowRight } from "lucide-react";
+import { Image as ImageIcon, ArrowRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
 import { FollowBell } from "@/components/follow-bell";
@@ -89,7 +89,7 @@ export function RecentlyAdded({ refreshSignal = 0 }: { refreshSignal?: number })
                               router.push(`/library/series?path=${encodeURIComponent(item.path)}`);
                           }}
                       >
-                          <Eye className="w-3 h-3 shrink-0" /> <span>View</span>
+                          <span>Details</span>
                       </Button>
                       <FollowBell seriesId={item.id} seriesName={item.name} isFollowing={followedIds.has(item.id)} onToggled={handleFollowToggled} className="h-8 w-8 shrink-0" size="icon-sm" />
                   </div>

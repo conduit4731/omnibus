@@ -54,6 +54,7 @@ describe('reading list favorites (fork)', () => {
         await put('a', true);
         expect((await (await put('c1940,c1986,c2011,secret', true)).json()).listIds).toEqual(['a', 'c1940', 'c1986', 'c2011']);
         expect((await (await GET()).json()).home).toEqual(['a', 'c1986']);
+        expect(Object.keys((await (await GET()).json()).characters)).toEqual(['c1986']);   // the shelf names it by its character
         expect((await (await put('c1940,c1986,c2011', false)).json()).listIds).toEqual(['a']);
     });
 

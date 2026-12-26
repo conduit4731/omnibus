@@ -10,28 +10,13 @@ import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { CHIP_ROW, Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
-import { PageTabs } from "@/components/page-tabs"
+import { portrait, portraits } from "@/components/character-portrait"
 import { AllSources, BatcaveButton } from "@/components/batcave-button"
 import { FollowStar, useFollowed } from "@/components/follow"
-import { SIDE_BUTTON, SIDE_BUTTONS, SIDE_CARD, SIDE_ICON, SIDE_LABEL, SIDE_PAGE, SideFacts, SideProgress } from "@/components/side-column"
-import { CharacterDescription, CharacterMetadata, useCharacterInfo } from "@/components/character-details"
+import { CharacterBio, CharacterMore, CharacterSeriesGrid, Tag, useCharacterInfo } from "@/components/character-details"
 import { byEra, chronological, EventTimeline, ReadButton, RequestMissingButton } from "@/components/event-timeline"
 
 type Character = { key: string, name: string, publisher: string, lists: ListSummary[], issues: number, owned: number, read: number }
-
-// ComicVine allows ~200 requests an hour: fetch portraits one at a time, only for cards on screen
-let queue: Promise<unknown> = Promise.resolve()
-const portraits = new Map<string, Promise<string | null>>()
-function portrait(name: string, publisher: string) {
-    const key = `${publisher}:${name}`
-    if (!portraits.has(key)) {
-        const p = queue.then(() => fetch(`/api/characters/portrait?name=${encodeURIComponent(name)}&publisher=${encodeURIComponent(publisher)}`)
-            .then(r => r.ok ? r.json() : { url: null }).then(d => d.url as string | null).catch(() => null))
-        queue = p
-        portraits.set(key, p)
-    }
-    return portraits.get(key)!
-}
 
 function Portrait({ c, className }: { c: Character, className: string }) {
     const ref = useRef<HTMLDivElement>(null)
@@ -79,7 +64,7 @@ function PortraitEditor({ c, onChanged }: { c: Character, onChanged: () => void 
     }
     return (
         <>
-            <Button variant="secondary" className={SIDE_ICON} title="Change portrait" onClick={() => setOpen(true)}><User className="w-4 h-4 mr-2" /> <span className={SIDE_LABEL}>Change portrait</span></Button>
+            <Button size="icon" variant="ghost" className="text-muted-foreground" title="Change portrait" aria-label="Change portrait" onClick={() => setOpen(true)}><User className="w-4 h-4" /></Button>
             <Dialog open={open} onOpenChange={setOpen}>
                 <DialogContent className="sm:max-w-2xl w-[95%] max-h-[85vh] overflow-y-auto bg-background border-border">
                     <DialogHeader>
@@ -137,10 +122,10 @@ function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void
     }
     return (
         <>
-            <Button variant="secondary" className={SIDE_ICON} disabled={busy} onClick={run} title="Runs by itself once a week">
-                {busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <RefreshCw className="w-4 h-4 mr-1.5" />} <span className={SIDE_LABEL}>Check for new issues</span>
+            <Button size="icon" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={run} title="Check for new issues (runs by itself once a week)" aria-label="Check for new issues">
+                {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
             </Button>
-            {message && <p role="status" className="text-xs text-center text-muted-foreground">{message}</p>}
+            {message && <p role="status" className="text-xs text-muted-foreground">{message}</p>}
         </>
     )
 }
@@ -228,64 +213,66 @@ function CharactersContent() {
     const current = selected ? characters.find(c => c.key === selected) : null
     const info = useCharacterInfo(current?.name, current?.publisher, lists)
     const facts = info.facts || info.collections?.guide  // ComicVine, until then (or without it) what the userscript brought from Batcave
-    const [tab, setTab] = useState(params.get("tab") || "lists")
 
     if (lists === null) return <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>
 
     if (current) {
         // Each issue once: the lists of a character overlap
         const series = info.collections?.series || []
-        const total = info.collections ? series.reduce((n, x) => n + x.total, 0) : current.issues
         const missing = series.flatMap(x => x.missingIds)
+        const ready = info.collections ? series.reduce((n, x) => n + x.owned, 0) - info.collections.read : current.owned - current.read
         const ordered = chronological(current.lists).filter(l => l.ownedCount > l.readCount)
         const readNext = ordered.find(l => l.readCount > 0) || ordered[0]
+        const heroFacts = [["Real name", facts?.realName], ["First appearance", facts?.firstAppearance], ["Appearances", info.facts?.appearances.toLocaleString("en")]].filter(f => f[1])
+        const powers = (info.facts || info.collections?.guide)?.powers || []
         return (
-            <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-8">
-                <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/characters" className="text-foreground hover:text-primary">Characters</Link> » <span aria-current="page">{current.name}</span></nav>
-                {/* Same layout as a reading list's page: portrait, buttons and facts beside the tabs */}
-                <div className={SIDE_PAGE}>
-                    <h1 className="text-xl sm:text-3xl font-bold leading-tight break-words lg:col-start-2">{current.name}</h1>
-                    <aside className={SIDE_CARD}>
-                        <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-full aspect-[2/3] rounded-xl" />
-                        <div className="space-y-3 min-w-0">
-                        <SideProgress read={info.collections?.read ?? current.read} total={total} />
-                        <div className={SIDE_BUTTONS}>
-                            {readNext && <ReadButton l={readNext} className={`${SIDE_BUTTON} text-sm`} suffix=" Reading" />}
-                            <FollowStar listIds={current.lists.map(l => l.id)} name={current.name} label className={`${SIDE_BUTTON} max-lg:w-auto max-lg:px-4 bg-secondary text-sm`} />
+            <div className="container mx-auto py-10 px-6 max-w-[1100px] space-y-8 lg:space-y-10">
+                <div className="space-y-5">
+                <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/" className="text-foreground hover:text-primary">Home</Link> » <Link href="/characters" className="text-foreground hover:text-primary">Characters</Link> » <span aria-current="page">{current.name}</span></nav>
+                {/* Batcave's hero card */}
+                <header className="flex gap-4 sm:gap-6 rounded-2xl border border-border bg-card bg-[radial-gradient(circle_at_60%_0%,rgba(70,90,140,0.28),transparent_55%)] p-3 sm:p-6">
+                    <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-28 sm:w-[200px] shrink-0 self-start aspect-[2/3] rounded-xl shadow-xl" />
+                    <div className="min-w-0 flex-1 space-y-3 sm:space-y-4">
+                        <div>
+                            <p className="text-sm sm:text-base font-bold uppercase text-primary">{current.publisher}</p>
+                            <h1 className="text-2xl sm:text-4xl font-bold leading-tight break-words">{current.name}</h1>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <FollowStar listIds={current.lists.map(l => l.id)} name={current.name} label className="h-10 w-auto px-5 rounded-full border border-primary text-primary text-sm font-bold uppercase" />
                             {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
                             {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
                         </div>
+                        {heroFacts.length > 0 && <dl className="flex flex-wrap gap-x-6 gap-y-2">{heroFacts.map(([label, value]) => <div key={label}><dt className="text-[11px] uppercase text-muted-foreground">{label}</dt><dd className="text-sm font-bold">{value}</dd></div>)}</dl>}
+                        {powers.length > 0 && <div className="hidden sm:flex flex-wrap gap-2">{powers.slice(0, 12).map(x => <Tag key={x}>{x}</Tag>)}</div>}
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                            {readNext && <ReadButton l={readNext} className="h-11 px-6 rounded-full text-sm" suffix=" reading" />}
+                            <span className="text-sm text-muted-foreground">{ready} issues ready to read</span>
                         </div>
-                        <SideFacts className="hidden lg:block" facts={[
-                            ["Publisher", current.publisher], ["Real name", facts?.realName], ["First appearance", facts?.firstAppearance],
-                            ["Appearances", info.facts?.appearances.toLocaleString("en")], ["Reading lists", current.lists.length], ["Issues", total], ["Owned", total - missing.length],
-                        ]} />
-                    </aside>
-                    <div className="min-w-0 space-y-6 lg:col-start-2">
-                        <PageTabs value={tab} onValueChange={setTab} tabs={[
-                            { value: "description", label: "Description", content: <CharacterDescription key={current.key} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} /> },
-                            { value: "metadata", label: "Metadata", content: <CharacterMetadata key={current.key} info={info} /> },
-                            { value: "lists", label: `Lists (${current.lists.length})`, content: <>
-                                <div className="flex flex-wrap items-center justify-end gap-3">
-                                    <ViewToggle views={VIEWS} view={view} onPick={pickView} />
-                                    {missing.length > 0 && (
-                                        <AllSources label="Download all">
-                                            {canRequest && <RequestMissingButton key={current.key} lists={current.lists} only={missing} title={current.name} />}
-                                            <BatcaveButton title={`Die ${missing.length} fehlenden über Batcave`} body={{ listItemIds: missing }} />
-                                        </AllSources>
-                                    )}
-                                </div>
-                                {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
-                                {view === "list" ? <EventTimeline events={current.lists} noun="reading list" /> : byEra(current.lists).map(g => (
-                                    <section key={g.era} className="space-y-3">
-                                        <h2 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading list{g.rows.length === 1 ? '' : 's'}</span></h2>
-                                        <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 sm:gap-x-8 gap-y-6 sm:gap-y-8 sm:px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
-                                    </section>
-                                ))}
-                            </> },
-                        ]} />
                     </div>
+                </header>
                 </div>
+                <CharacterBio key={`B:${current.key}`} info={info} />
+                <CharacterSeriesGrid key={`S:${current.key}`} info={info} />
+                <section className="space-y-4">
+                    <div className="flex flex-wrap items-center gap-3">
+                        <h2 className="text-xl font-bold flex items-center gap-3 mr-auto">Reading orders <span className="text-sm px-2.5 py-0.5 rounded-full bg-muted text-muted-foreground">{current.lists.length}</span></h2>
+                        <ViewToggle views={VIEWS} view={view} onPick={pickView} />
+                        {missing.length > 0 && (
+                            <AllSources label="Download all">
+                                {canRequest && <RequestMissingButton key={current.key} lists={current.lists} only={missing} title={current.name} />}
+                                <BatcaveButton title={`Die ${missing.length} fehlenden über Batcave`} body={{ listItemIds: missing }} />
+                            </AllSources>
+                        )}
+                    </div>
+                    {/* Chronologisch unter Ära-Überschriften, mit Request / GetComics / Batcave pro Leseliste (wie Events → Timeline) */}
+                    {view === "list" ? <EventTimeline events={current.lists} noun="reading list" /> : byEra(current.lists).map(g => (
+                        <section key={g.era} className="space-y-3">
+                            <h3 className="text-sm font-black uppercase tracking-widest text-primary">{g.era} <span className="text-muted-foreground font-bold normal-case tracking-normal">· {g.rows.length} reading list{g.rows.length === 1 ? '' : 's'}</span></h3>
+                            <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 sm:gap-x-8 gap-y-6 sm:gap-y-8 sm:px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
+                        </section>
+                    ))}
+                </section>
+                <CharacterMore key={`M:${current.key}`} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} />
             </div>
         )
     }

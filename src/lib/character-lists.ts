@@ -15,7 +15,7 @@ import { classifyList, normalizePublisher, subjectOf } from '@/lib/reading-list-
 import { isCvRateLimited } from '@/lib/metadata-fetcher';
 
 export type OrderEntry = { title: string; year: number | null };   // "Fantastic Four Vol. 6 #32", 2021
-type Row = { title: string; year: number | null; cvIssueId: number | null };
+export type Row = { title: string; year: number | null; cvIssueId: number | null };
 type Known = { name: string; number: string; year: number | null; cvIssueId: number };
 
 /** ComicVine allows about 200 calls an hour per resource, 100 issues each; Spider-Man's 17,000 appearances would use it up. */
@@ -40,8 +40,8 @@ export function pickIssue(known: Known[], name: string, number: string, year: nu
     return ids.size === 1 ? [...ids][0] : null;
 }
 
-const samePublisher = (a: string | null | undefined, b: string) => normalizePublisher(a)?.toLowerCase() === b.toLowerCase();  // "Idw" from a URL is "IDW"
-const yearOf = (date?: string | null) => parseInt(date?.slice(0, 4) || '', 10) || null;
+export const samePublisher = (a: string | null | undefined, b: string) => normalizePublisher(a)?.toLowerCase() === b.toLowerCase();  // "Idw" from a URL is "IDW"
+export const yearOf = (date?: string | null) => parseInt(date?.slice(0, 4) || '', 10) || null;
 
 /** What this server already knows: every entry of the imported reading lists (90k+) and every ComicVine issue in the library. */
 async function knownIssues(names: Set<string>): Promise<Known[]> {
@@ -70,6 +70,17 @@ export async function cv(path: string, params: Record<string, string | number>, 
     return res.data;
 }
 
+/** Every issue of a ComicVine volume, 100 per call. */
+export async function volumeIssues(volumeId: number): Promise<Omit<Known, 'name'>[]> {
+    const found: Omit<Known, 'name'>[] = [];
+    for (let offset = 0, total = 1; offset < total; offset += 100) {
+        const page = await cv('issues', { filter: `volume:${volumeId}`, field_list: 'id,issue_number,cover_date', sort: 'issue_number:asc', limit: 100, offset });
+        total = Number(page.number_of_total_results) || 0;
+        for (const i of page.results || []) found.push({ number: normIssueNumber(i.issue_number), year: yearOf(i.cover_date), cvIssueId: i.id });
+    }
+    return found;
+}
+
 /** Issues of the volumes ComicVine has under that name (the publisher's own, largest first), until every wanted entry is found. */
 async function lookUpSeries(series: string, publisher: string, wanted: { number: string; year: number | null }[]): Promise<Known[]> {
     const name = normSeriesName(series), latest = Math.max(...wanted.map(w => w.year ?? 0));
@@ -78,11 +89,7 @@ async function lookUpSeries(series: string, publisher: string, wanted: { number:
         .sort((a, b) => (b.count_of_issues || 0) - (a.count_of_issues || 0)).slice(0, VOLUMES_PER_NAME);
     const found: Known[] = [];
     for (const v of volumes) {
-        for (let offset = 0, total = 1; offset < total; offset += 100) {
-            const page = await cv('issues', { filter: `volume:${v.id}`, field_list: 'id,issue_number,cover_date', sort: 'issue_number:asc', limit: 100, offset });
-            total = Number(page.number_of_total_results) || 0;
-            for (const i of page.results || []) found.push({ name, number: normIssueNumber(i.issue_number), year: yearOf(i.cover_date), cvIssueId: i.id });
-        }
+        found.push(...(await volumeIssues(v.id)).map(i => ({ name, ...i })));
         if (wanted.every(w => pickIssue(found, name, w.number, w.year))) break;
     }
     return found;
@@ -136,7 +143,7 @@ async function publishedIssues(ids: number[], publisher: string): Promise<any[]>
         .sort((a, b) => (a.cover_date || '9999').localeCompare(b.cover_date || '9999') || a.id - b.id);
 }
 
-const clean = (s: string) => s.replace(/[/\\]/g, '-').trim();
+export const clean = (s: string) => s.replace(/[/\\]/g, '-').trim();
 /** Path of an added character's list; the segments are what classifyList and subjectOf read. */
 export const characterPath = (publisher: string, name: string, source: string) => `comics-ro: ${clean(publisher)}/Characters/${clean(name)}/${source}`;
 
@@ -147,8 +154,12 @@ const COLLECTED_LIST = 'Collected';
 
 /** Creates the character's list, or refills it when it was added before. Read marks hang on the issue, not the entry, and stay. */
 export async function saveCharacterList(publisher: string, name: string, source: 'CBRO' | 'ComicVine' | typeof UPDATES | typeof COLLECTED_LIST, rows: Row[], title = `${name} (${source})`) {
+    return saveList(characterPath(publisher, name, source), title, rows);
+}
+
+/** Creates or refills the list with that path (its description). */
+export async function saveList(description: string, title: string, rows: Row[]) {
     if (!rows.length) throw new Error('Keine Hefte gefunden');
-    const description = characterPath(publisher, name, source);
     const have = new Map<string, string>();
     const ids = [...new Set(rows.flatMap(r => r.cvIssueId ? [String(r.cvIssueId)] : []))];
     for (let i = 0; i < ids.length; i += 500) {

@@ -17,8 +17,18 @@ export function normSeriesName(name: string): string {
 
 /** A Batcave event and an Omnibus reading list: "[DC] Knight Terrors (2023)" and "Knight Terrors Reading Order" → "knightterrors". */
 export function eventKey(name: string): string {
-    return normSeriesName(String(name || '').replace(/^\s*\[[^\]]*\]\s*/, '').replace(/\(\d{4}(-\d{0,4})?\)/g, '').replace(/reading order\s*$/i, ''));
+    const key = normSeriesName(String(name || '').replace(/^\s*\[[^\]]*\]\s*/, '').replace(/[({](?:WEB-)?(?:CBRO|LoCG)\)/gi, '')
+        .replace(/\(\d{4}([-–]\d{0,4})?\)/g, '').replace(/reading order\s*$/i, ''));
+    return EVENT_ALIASES[key] ?? key;
 }
+
+/** Batcave's names for events the catalog calls something else. Listed, not guessed: "Spider-Man: Identity Crisis" is not "Identity Crisis". */
+const EVENT_ALIASES: Record<string, string> = {
+    marvelcivilwar: 'civilwar', batmanknightfallsaga: 'knightfallsaga', batmanbattleforthecowl: 'battleforthecowl',
+    batmanbrucewaynemurderer: 'brucewaynemurderer', batmanbrucewaynefugitive: 'brucewaynefugitive', batmancatwomanthegothamwar: 'gothamwar',
+    batmancityofbane: 'cityofbane', zerohourcrisisintime: 'zerohour', xmenbattleoftheatom: 'battleoftheatom', revolutionidw: 'revolution',
+    mc2: 'marveleventsmc', marvel2099: 'marveleventsmarvel', '2099': 'marvelevents2099',
+};
 
 /** Same event: same key, and no differing years when both name one ("Secret Wars (2015)" is not "Secret Wars (1984)"). */
 export function sameEvent(a: string, b: string): boolean {
@@ -30,6 +40,17 @@ export function sameEvent(a: string, b: string): boolean {
 /** The catalog events a guide-less list still wants: a list two events match ("Secret Wars" vs 1984 and 2015) wants neither. */
 export function wantedGuides(lists: string[], events: string[]): string[] {
     return events.filter(e => lists.some(n => sameEvent(n, e) && events.filter(o => sameEvent(n, o)).length === 1));
+}
+
+/** Lists of the same event and publisher (catalog and Batcave, or two catalogs): only the one with the most issues. */
+export function dropTwins<T extends { name: string; publisher: string; itemCount: number }>(lists: T[]): T[] {
+    const byKey = new Map<string, T[]>();
+    for (const l of [...lists].sort((a, b) => b.itemCount - a.itemCount)) {
+        const key = `${l.publisher}:${eventKey(l.name)}`, kept = byKey.get(key) || [];
+        if (!kept.some(k => sameEvent(k.name, l.name))) byKey.set(key, [...kept, l]);
+    }
+    const keep = new Set([...byKey.values()].flat());
+    return lists.filter(l => keep.has(l));
 }
 
 /** Issue number as both sides can compare it: "001" → "1", "23.10" → "23.1", "½" stays as is. */

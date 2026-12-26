@@ -4,12 +4,27 @@ import { NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
+import { getAccessibleLibraryIds, seriesAccessWhere } from '@/lib/library-access';
 import { listMeta } from '@/lib/reading-list-meta';
 import { displayListName, namedEra, normalizePublisher } from '@/lib/reading-list-groups';
 
 export const dynamic = 'force-dynamic';
 
 type Chip = { name: string, href: string, kind: 'era' | 'event' };
+
+/** Up to 7 other series of the library in the events this series matters most to (its share of the event's issues). */
+async function relatedSeries(seriesId: string, events: { id: string, own: number }[], access: Record<string, unknown>) {
+    if (!events.length) return [];
+    const sizes = new Map((await prisma.readingListItem.groupBy({ by: ['listId'], where: { listId: { in: events.map(e => e.id) } }, _count: { _all: true } })).map(g => [g.listId, g._count._all]));
+    const share = new Map(events.map(e => [e.id, e.own / (sizes.get(e.id) || Infinity)]));
+    const top = events.map(e => e.id).sort((a, b) => share.get(b)! - share.get(a)!).slice(0, 5);
+    const items = await prisma.readingListItem.findMany({ where: { listId: { in: top }, issueId: { not: null } }, select: { listId: true, issue: { select: { seriesId: true } } } });
+    const score = new Map<string, number>();
+    for (const i of items) if (i.issue && i.issue.seriesId !== seriesId) score.set(i.issue.seriesId, (score.get(i.issue.seriesId) || 0) + share.get(i.listId)!);
+    const best = [...score].sort((a, b) => b[1] - a[1]).slice(0, 7).map(s => s[0]);
+    const rows = await prisma.series.findMany({ where: { AND: [{ id: { in: best } }, access] }, select: { id: true, name: true, year: true, publisher: true, folderPath: true, coverUrl: true } });
+    return rows.sort((a, b) => best.indexOf(a.id) - best.indexOf(b.id));
+}
 
 export async function GET(request: Request) {
     const session = await getServerSession(await getAuthOptions());
@@ -20,7 +35,7 @@ export async function GET(request: Request) {
 
     const [series, issues] = await Promise.all([
         prisma.series.findUnique({ where: { id: seriesId }, select: { publisher: true, year: true } }),
-        prisma.issue.findMany({ where: { seriesId }, select: { id: true, metadataId: true, metadataSource: true, releaseDate: true } }),
+        prisma.issue.findMany({ where: { seriesId }, select: { id: true, metadataId: true, metadataSource: true, releaseDate: true, characters: true } }),
     ]);
     // Only ComicVine ids: an issue the calendar created carries a Metron id, which could equal an unrelated CV id
     const byCv = new Map(issues.filter(i => i.metadataSource === 'COMICVINE' && /^\d+$/.test(i.metadataId || '')).map(i => [Number(i.metadataId), i.id]));
@@ -42,9 +57,19 @@ export async function GET(request: Request) {
         lists.set(it.listId, l);
     }
     const meta = await listMeta([...lists.values()]);
-    const result = [...lists.values()].map(l => ({
-        id: l.id, name: displayListName(l.name), category: meta.get(l.id)?.category || 'Lists', issueCount: l.issues.size, issueIds: [...l.issues],
-    })).sort((a, b) => b.issueCount - a.issueCount || a.name.localeCompare(b.name));
+    // A character once, under its own name and linked to its page: its lists are called "Hulk no events", "Hulk with events", …
+    const entries = new Map<string, { id: string, name: string, href: string, category: string, issues: Set<string> }>();
+    for (const l of lists.values()) {
+        const m = meta.get(l.id);
+        const character = m?.category === 'Characters' && m.subject ? `${m.publisher}:${m.subject}` : null;
+        const known = character && entries.get(character);
+        if (known) { l.issues.forEach(i => known.issues.add(i)); continue; }
+        entries.set(character || l.id, {
+            id: character || l.id, name: character ? m!.subject! : displayListName(l.name), category: m?.category || 'Lists', issues: new Set(l.issues),
+            href: character ? `/characters?c=${encodeURIComponent(character)}` : `/reading-lists?id=${l.id}`,
+        });
+    }
+    const result = [...entries.values()].map(({ issues: own, ...l }) => ({ ...l, issueCount: own.size, issueIds: [...own] })).sort((a, b) => b.issueCount - a.issueCount || a.name.localeCompare(b.name));
 
     // Era first (every issue has one), then its events; reading orders and character lists only in the summary
     const byIssue: Record<string, Chip[]> = {};
@@ -56,7 +81,15 @@ export async function GET(request: Request) {
     }
     for (const l of result) {
         if (l.category !== 'Events') continue;
-        for (const issueId of l.issueIds) (byIssue[issueId] ||= []).push({ name: l.name, kind: 'event', href: `/reading-lists?id=${l.id}` });
+        for (const issueId of l.issueIds) (byIssue[issueId] ||= []).push({ name: l.name, kind: 'event', href: l.href });
     }
-    return NextResponse.json({ lists: result.map(({ issueIds: _ids, ...l }) => l), byIssue });
+    // For the Description tab: who appears in the series (most issues first) and what else shares its events
+    const seen = new Map<string, number>();
+    for (const i of issues) {
+        try { for (const c of JSON.parse(i.characters || '[]')) if (typeof c === 'string') seen.set(c, (seen.get(c) || 0) + 1); } catch { /* not a JSON list */ }
+    }
+    const characters = [...seen].sort((a, b) => b[1] - a[1]).slice(0, 30).map(c => c[0]);
+    const libs = await getAccessibleLibraryIds(userId, (session!.user as any).role);
+    const related = await relatedSeries(seriesId, result.filter(l => l.category === 'Events').map(l => ({ id: l.id, own: l.issueCount })), seriesAccessWhere(libs));
+    return NextResponse.json({ lists: result.map(({ issueIds: _ids, ...l }) => l), byIssue, characters, related });
 }

@@ -12,7 +12,7 @@ export const chipKey = (c: IssueChip) => `${c.kind}:${c.name}`
 export function ChipCell({ chips, kind, active, onPick }: { chips?: IssueChip[], kind: IssueChip['kind'], active: string | null, onPick: (key: string | null) => void }) {
   const mine = (chips || []).filter(c => c.kind === kind)
   return (
-    <td className="px-3 py-3 hidden md:table-cell">
+    <td data-col={kind} className="px-3 py-3 hidden md:table-cell">
       <div className="flex flex-wrap gap-1">
         {mine.map(c => (
           <button key={c.href} title={active === chipKey(c) ? "Show all issues" : `Only issues in ${c.name}`}
@@ -35,7 +35,7 @@ export function ReleaseInfo({ date }: { date?: string | null }) {
 }
 
 // Fork: Batcave-style chips on an issue: its era ("New 52", to the events of that era) and its events (to the list)
-export type SeriesListRef = { id: string, name: string, category?: string, issueCount?: number }
+export type SeriesListRef = { id: string, name: string, category?: string, issueCount?: number, href: string }
 export type IssueChip = { name: string, href: string, kind: 'era' | 'event' }
 export function ListChips({ lists }: { lists?: IssueChip[] }) {
   if (!lists?.length) return null

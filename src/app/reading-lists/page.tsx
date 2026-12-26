@@ -758,7 +758,7 @@ function ReadingListsContent() {
       
       {activeList ? (
           <nav aria-label="Breadcrumb" className="flex flex-wrap items-center gap-2 text-sm font-medium text-muted-foreground">
-              {(subjectOf(activeList.description) ? [["/characters", "Characters"], [`/characters?c=${encodeURIComponent(`${classifyList(activeList, []).publisher}:${subjectOf(activeList.description)}`)}&tab=lists`, subjectOf(activeList.description)]]
+              {(subjectOf(activeList.description) ? [["/characters", "Characters"], [`/characters?c=${encodeURIComponent(`${classifyList(activeList, []).publisher}:${subjectOf(activeList.description)}`)}`, subjectOf(activeList.description)]]
                   : activeSummary?.category === 'Events' ? [["/events", "Events"]] : [["/reading-lists", "Reading Lists"]]).map(([href, label]) =>
                   <span key={href} className="flex items-center gap-2"><Link href={href!} className="text-foreground hover:text-primary">{label}</Link> »</span>)}
               <span aria-current="page">{displayListName(activeList.name)}</span>

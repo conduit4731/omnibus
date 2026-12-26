@@ -1,6 +1,6 @@
 // __tests__/lib/batcave.test.ts
 import { describe, it, expect } from 'vitest';
-import { eventKey, normIssueNumber, sameEvent, wantedGuides, parseBatcaveTitle, pickCvVolume, pickSeries, uploadFileName } from '@/lib/batcave';
+import { dropTwins, eventKey, normIssueNumber, sameEvent, wantedGuides, parseBatcaveTitle, pickCvVolume, pickSeries, uploadFileName } from '@/lib/batcave';
 
 describe('lib/batcave', () => {
     it('matches a Batcave event title to the reading list name', () => {
@@ -16,6 +16,20 @@ describe('lib/batcave', () => {
         const events = ['Secret Wars (1984)', 'Secret Wars (2015)', 'Dark Reign (2008)'];
         expect(wantedGuides(['Secret Wars', 'Dark Reign'], events)).toEqual(['Dark Reign (2008)']);
         expect(wantedGuides(['Secret Wars (2015)'], events)).toEqual(['Secret Wars (2015)']);
+    });
+
+    it('knows the catalog names of Batcave events, without guessing by prefix', () => {
+        expect(sameEvent('Marvel Civil War', 'Civil War')).toBe(true);
+        expect(sameEvent('To Kill a King', 'To Kill A King {CBRO) (2013–2014)')).toBe(true);
+        expect(sameEvent('Revolution (IDW)', 'Revolution (CBRO)')).toBe(true);
+        expect(sameEvent('Spider-Man: Identity Crisis', 'Identity Crisis')).toBe(false);
+        expect(sameEvent('Star Wars (Marvel)', 'Star Wars (Dark Horse)')).toBe(false);
+    });
+
+    it('keeps the longest list per event, publisher and year', () => {
+        const l = (name: string, itemCount: number, publisher = 'DC') => ({ name, itemCount, publisher });
+        const lists = [l('Venom War', 37), l('Absolute Universe (2024–2026)', 100), l('Venom War', 37), l('Absolute Universe', 148), l('Heroes Reborn (1996)', 5), l('Heroes Reborn (2021)', 6), l('Unity', 1), l('Unity', 2, 'Valiant')];
+        expect(dropTwins(lists).map(x => lists.indexOf(x))).toEqual([0, 3, 4, 5, 6, 7]);
     });
 
     it('parses Batcave series titles', () => {

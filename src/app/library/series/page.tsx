@@ -1,7 +1,8 @@
 // src/app/library/series/page.tsx
 "use client"
 
-import { ChipCell, ListChips, ReleaseInfo, chipKey, type IssueChip, type SeriesListRef } from "@/components/series-issue-extras"
+import { ColumnChips, useHiddenColumns } from "@/components/table-columns"
+import { ChipCell, ReleaseInfo, chipKey, type IssueChip, type SeriesListRef } from "@/components/series-issue-extras"
 import { useState, useEffect, useTransition, Suspense, useMemo, type SyntheticEvent } from "react"
 import { IssueSortControl } from "@/components/issue-sort-control"
 import { sortIssuesForDisplay, laneLabel, parseIssueSortMode, DEFAULT_ISSUE_SORT, ISSUE_SORT_STORAGE_KEY, type IssueSortMode } from "@/lib/utils/issue-sort"
@@ -11,16 +12,19 @@ import { AllSources, BatcaveButton, GetComicsButton, RequestIconButton } from "@
 import { Button } from "@/components/ui/button"
 import { Switch } from "@/components/ui/switch"
 import { 
-  ChevronLeft, BookOpen, Layers, ListOrdered, Loader2, Image as ImageIcon, 
-  Info, Calendar, PenTool, Paintbrush, Download, ExternalLink, 
-  RefreshCw, Search, Edit, Copy, Check, CloudDownload, CloudOff, Heart, Trash2,
-  CheckCircle2, DownloadCloud, Users, Sparkles, AlertTriangle,
-  LayoutGrid, List, CheckSquare, Square, EyeOff, Tags, BookMarked, Star,
-  MapPin, Shield, FolderSearch, Upload, RotateCcw, FolderInput, Bell, BellRing, ChevronDown
+  BookOpen, Layers, Loader2, Image as ImageIcon, 
+  Info, Calendar, ExternalLink, 
+  RefreshCw, Search, Edit, Copy, Check, CloudDownload, Heart, Trash2,
+  CheckCircle2, DownloadCloud, Sparkles, AlertTriangle,
+  LayoutGrid, List, CheckSquare, Square, EyeOff, Tags, BookMarked,
+  FolderSearch, Upload, RotateCcw, FolderInput, Bell, BellRing, ChevronDown
 } from "lucide-react"
 import Link from "next/link"
 import { Badge } from "@/components/ui/badge"
 import { PageTabs } from "@/components/page-tabs"
+import { COVER_TILES, IssueTile, RatingBox, SeriesDescription, type RelatedSeries } from "@/components/series-batcave"
+import { SIDE_BUTTON, SIDE_BUTTONS, SIDE_CARD, SIDE_ICON, SIDE_LABEL, SIDE_PAGE, SideFacts } from "@/components/side-column"
+import { useStoredView } from "@/components/list-cards"
 import { useToast } from "@/components/ui/use-toast"
 import { copyText } from "@/lib/utils/clipboard"
 import { groupCollectedShelves } from "@/lib/utils/collected-edition"
@@ -92,6 +96,7 @@ const coverImgError = (fallback: string | null) => (e: SyntheticEvent<HTMLImageE
 };
 
 // The Edit Info dialog's "Automatic" choice names what was detected (src/lib/book-type.ts).
+const SERIES_TABS = ['description', 'issues'] as const;
 const BOOK_TYPE_LABELS: Record<string, string> = { Print: 'Print', OneShot: 'One-Shot', TPB: 'Trade Paperback', GN: 'Graphic Novel' };
 
 function SeriesDetailSkeleton() {
@@ -104,8 +109,8 @@ function SeriesDetailSkeleton() {
           <div className="h-5 w-32 bg-muted rounded-full" />
         </div>
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-[280px_1fr] gap-10">
-        <div className="aspect-[2/3] w-full bg-muted rounded-2xl" />
+      <div className="grid grid-cols-1 lg:grid-cols-[300px_minmax(0,1fr)] gap-6 lg:gap-10">
+        <div className="aspect-[2/3] w-full max-lg:w-44 bg-muted rounded-2xl" />
         <div className="space-y-6">
           <div className="h-40 w-full bg-muted rounded-2xl" />
           <div className="h-60 w-full bg-muted rounded-2xl" />
@@ -141,7 +146,8 @@ function SeriesContent() {
   // not on disk; each carries `coveredBy` naming the book.
   const [coveredIssues, setCoveredIssues] = useState<CoveredIssue[]>([]);
 
-  const [seriesLists, setSeriesLists] = useState<{ lists: SeriesListRef[], byIssue: Record<string, IssueChip[]> }>({ lists: [], byIssue: {} })
+  const [seriesLists, setSeriesLists] = useState<{ lists: SeriesListRef[], byIssue: Record<string, IssueChip[]>, characters: string[], related: RelatedSeries[] }>({ lists: [], byIssue: {}, characters: [], related: [] })
+  const [tab, pickTab] = useStoredView("omnibus-series-tab", SERIES_TABS)
   const [seriesInfo, setSeriesInfo] = useState<{name: string, cover: string | null, cvId: number | null, metadataId: string | null, metadataSource: string, path: string | null, id: string | null, isFavorite: boolean, isFollowing: boolean, publisher: string | null, year: string | null, description: string | null, status: string | null, bookType: string | null, bookTypeSource?: string | null, monitored: boolean, isManga: boolean, universe?: string | null, seriesGroup?: string | null, matchState?: string, hasCustomCover?: boolean, genres?: string[]}>({
     name: "", cover: null, cvId: null, metadataId: null, metadataSource: 'COMICVINE', path: null, id: null, isFavorite: false, isFollowing: false, publisher: null, year: null, description: null, status: null, bookType: null, monitored: false, isManga: false, matchState: 'MATCHED', hasCustomCover: false, genres: []
   });
@@ -194,7 +200,6 @@ function SeriesContent() {
   // the library must not silently take the files with it. Matches the bulk-delete default.
   const [deleteFiles, setDeleteFiles] = useState(false);
   const [isBulkDownloading, setIsBulkDownloading] = useState(false);
-  const [seriesDownloadProgress, setSeriesDownloadProgress] = useState<number | null>(null);
 
   const [deleteIssueModalOpen, setDeleteIssueModalOpen] = useState(false);
   // Page Manager (issue #189): exploded page view for the selected issue, admin-only.
@@ -233,7 +238,6 @@ function SeriesContent() {
   const { toast } = useToast();
 
   const isAdmin = session?.user?.role === 'ADMIN';
-  const canDownload = isAdmin || session?.user?.canDownload;
   const canRequest = isAdmin || session?.user?.canRequest;
 
   const [renameModalOpen, setRenameModalOpen] = useState(false);
@@ -351,11 +355,12 @@ function SeriesContent() {
   useEffect(() => {
     if (!seriesInfo.id) return
     fetch(`/api/reading-lists/for-series?seriesId=${encodeURIComponent(seriesInfo.id)}`)
-      .then(r => r.ok ? r.json() : null).then(d => d && setSeriesLists({ lists: d.lists || [], byIssue: d.byIssue || {} })).catch(() => {})
+      .then(r => r.ok ? r.json() : null).then(d => d && setSeriesLists({ lists: d.lists || [], byIssue: d.byIssue || {}, characters: d.characters || [], related: d.related || [] })).catch(() => {})
   }, [seriesInfo.id])
 
   // Fork: filter both issue lists to one era / event chip ("era:New 52", "event:Zero Year")
   const [chipFilter, setChipFilter] = useState<string | null>(null);
+  const columns = useHiddenColumns("series-issues");
   const byChip = <T extends { id: string }>(list: T[]) => chipFilter ? list.filter(i => seriesLists.byIssue[i.id]?.some(c => chipKey(c) === chipFilter)) : list;
   // eslint-disable-next-line react-hooks/exhaustive-deps -- byChip only reads chipFilter and seriesLists
   const sortedDownloaded = useMemo(() => byChip(sortIssuesForDisplay(downloadedIssues, sortMode)), [downloadedIssues, sortMode, chipFilter, seriesLists]);
@@ -485,10 +490,7 @@ function SeriesContent() {
   const teams = activeIssue?.teams || [];
   const locations = activeIssue?.locations || [];
 
-  const displayDescription = activeIssue?.description || seriesInfo.description || "No synopsis available.";
   const displayCover = activeIssue?.coverUrl || seriesInfo.cover;
-  
-  const hasCreators = writers.length > 0 || artists.length > 0 || coverArtists.length > 0 || colorists.length > 0 || letterers.length > 0;
 
   // #203 Phase 1: a quiet re-read of the series payload after an attach/detach — the issue lists
   // change (claimed rows, new missing entries) but nothing else on the page should flicker.
@@ -687,31 +689,6 @@ function SeriesContent() {
       description: `Successfully queued ${successCount} of ${missingIssues.length} missing issues.`
     });
     setIsBulkDownloading(false);
-  }
-
-  // Downloads every issue file in the series to the user's device, one at a time.
-  // Reuses the per-issue download endpoint, so each file arrives as its original .cbz.
-  const handleDownloadSeries = async () => {
-    const files = downloadedIssues.filter(i => i.fullPath);
-    if (files.length === 0) return;
-    setSeriesDownloadProgress(0);
-    toast({ title: "Series Download Started", description: `Downloading ${files.length} issues. Your browser may ask permission to download multiple files.` });
-
-    try {
-        for (let idx = 0; idx < files.length; idx++) {
-            const link = document.createElement('a');
-            link.href = `/api/library/download?path=${encodeURIComponent(files[idx].fullPath)}`;
-            link.download = '';
-            document.body.appendChild(link);
-            link.click();
-            document.body.removeChild(link);
-            setSeriesDownloadProgress(idx + 1);
-            // Space out the triggers so the browser doesn't drop downloads
-            await new Promise(resolve => setTimeout(resolve, 700));
-        }
-    } finally {
-        setSeriesDownloadProgress(null);
-    }
   }
 
   const toggleFavorite = async () => {
@@ -1281,31 +1258,23 @@ function SeriesContent() {
     return sorted;
   }, [searchResults, matchSort]);
 
+  const readerLink = (issue: { fullPath: string }) => `/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`;
+  const readIssue = (activeIssue?.fullPath ? activeIssue : downloadedIssues.find(i => !i.isRead) || downloadedIssues[0]) as OwnedSeriesIssue | undefined;
+
   // All hooks must run before any early return so their call order stays stable across renders (Rules of Hooks).
   if (!folderPath) return <div className="p-10 text-center text-muted-foreground">No series selected.</div>;
   
   return (
     <div className="container mx-auto py-10 px-6 max-w-[1400px] transition-colors duration-300">
-      <Button variant="ghost" asChild className="mb-6 -ml-4 text-muted-foreground hover:text-foreground">
-          <Link href="/library"><ChevronLeft className="w-4 h-4 mr-1" /> Back to Library</Link>
-      </Button>
+      <nav aria-label="Breadcrumb" className="mb-5 flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/" className="text-foreground hover:text-primary">Home</Link> » <Link href="/library" className="text-foreground hover:text-primary">Library</Link> » <span aria-current="page" className="truncate">{seriesInfo.name}</span></nav>
 
       {loading ? (
         <SeriesDetailSkeleton />
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-[280px_1fr] gap-10">
-          
-          <div className="space-y-6">
-              <div className="space-y-3">
-                  
-                  {(seriesInfo.publisher || seriesInfo.year) && (
-                      <div className="flex items-center justify-between text-[11px] font-black text-muted-foreground uppercase tracking-widest px-1 mb-1">
-                          <span className="truncate pr-2 text-muted-foreground">{seriesInfo.publisher || "Unknown Publisher"}</span>
-                          <span className="shrink-0 text-muted-foreground">{seriesInfo.year}</span>
-                      </div>
-                  )}
-
-                  <div className="aspect-[2/3] w-full max-md:w-44 max-md:mx-auto bg-muted rounded-2xl border border-border shadow-xl flex items-center justify-center overflow-hidden relative">
+        <div className={SIDE_PAGE}>
+          <h1 className="text-xl sm:text-3xl font-bold leading-tight break-words lg:col-start-2">{seriesInfo.name}{seriesInfo.year && ` (${seriesInfo.year})`}</h1>
+          <aside className={SIDE_CARD}>
+                  <div className="aspect-[2/3] w-full bg-muted rounded-xl flex items-center justify-center overflow-hidden relative">
                       {displayCover || seriesInfo.cover ? (
                           <img src={displayCover || seriesInfo.cover || undefined} onError={coverImgError(seriesInfo.cover)} alt="Cover" className="object-cover w-full h-full transition-opacity duration-300" />
                       ) : (
@@ -1333,7 +1302,7 @@ function SeriesContent() {
                                       <label className={cn("flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white text-[11px] font-bold cursor-pointer transition-colors shadow-lg", coverUploading && "pointer-events-none opacity-70")} title="Upload a custom cover for this issue">
                                           <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleIssueCoverFile} disabled={coverUploading} />
                                           {coverUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                                          <span>Cover</span>
+                                          <span className="max-lg:hidden">Cover</span>
                                       </label>
                                       <button onClick={handleResetIssueCover} disabled={coverUploading} className="p-1.5 rounded-lg bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white shadow-lg transition-colors disabled:pointer-events-none disabled:opacity-70" title="Reset this issue's cover — clears a custom cover and re-fetches the provider image">
                                           <RotateCcw className="w-3.5 h-3.5" />
@@ -1344,7 +1313,7 @@ function SeriesContent() {
                                       <label className={cn("flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white text-[11px] font-bold cursor-pointer transition-colors shadow-lg", coverUploading && "pointer-events-none opacity-70")} title="Upload a custom cover">
                                           <input type="file" accept="image/png,image/jpeg,image/webp" className="hidden" onChange={handleCoverFile} disabled={coverUploading} />
                                           {coverUploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                                          <span>Cover</span>
+                                          <span className="max-lg:hidden">Cover</span>
                                       </label>
                                       {seriesInfo.hasCustomCover && !coverUploading && (
                                           <button onClick={handleRevertCover} className="p-1.5 rounded-lg bg-black/60 hover:bg-black/80 backdrop-blur-sm text-white shadow-lg transition-colors" title="Revert to automatic cover">
@@ -1357,63 +1326,26 @@ function SeriesContent() {
                       )}
                   </div>
                   
-                  <div className="text-center md:text-left space-y-1">
-                      <h1 className="text-2xl font-black tracking-tight text-foreground">{seriesInfo.name}</h1>
-                  </div>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                  <div className="flex flex-col gap-2 pb-1">
-                      {(seriesInfo.status || (seriesInfo.bookType && seriesInfo.bookType !== 'Print')) && (
-                          <div className="flex gap-2">
-                              {seriesInfo.status && (
-                                  <Badge variant={seriesInfo.status === 'Ongoing' ? 'default' : 'secondary'} className={cn("w-full flex-1 justify-center uppercase tracking-wider text-[10px] h-7 font-black", seriesInfo.status === 'Ongoing' ? 'bg-green-600 hover:bg-green-700 text-white border-0' : 'bg-muted text-foreground border-border')}>
-                                      {seriesInfo.status}
-                                  </Badge>
-                              )}
-                              {seriesInfo.bookType && seriesInfo.bookType !== 'Print' && (
-                                  <Badge variant="secondary" className="w-full flex-1 justify-center uppercase tracking-wider text-[10px] h-7 font-black bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20">
-                                      {seriesInfo.bookType === 'OneShot' ? 'One-Shot' : seriesInfo.bookType}
-                                  </Badge>
-                              )}
-                          </div>
-                      )}
-                      {seriesInfo.id && (
-                          <Badge variant={seriesInfo.monitored ? 'default' : 'outline'} className={cn("w-full justify-center uppercase tracking-wider text-[10px] h-7 font-black", seriesInfo.monitored ? 'bg-primary hover:bg-primary/90 text-primary-foreground border-0' : 'text-muted-foreground border-border')}>
-                              {seriesInfo.monitored ? 'Monitored' : 'Not Monitored'}
-                          </Badge>
-                      )}
-                  </div>
-                  
-                  {/* DYNAMIC ACTION BUTTON */}
-                  {activeIssue && !activeIssue.fullPath ? (
-                      <div className="flex justify-center gap-2">
-                          <RequestIconButton onClick={() => handleRequestMissing(activeIssue)} busy={requestingIds.has(activeIssue.id)} done={requestedIds.has(activeIssue.id)} />
-                          <GetComicsButton onClick={() => handleRequestMissing(activeIssue, 'getcomics')} disabled={requestingIds.has(activeIssue.id) || requestedIds.has(activeIssue.id)} />
-                          <BatcaveButton body={{ seriesId: seriesInfo.id, issues: [{ number: activeIssue.number, isAnnual: activeIssue.isAnnual }] }} />
-                      </div>
-                  ) : (
-                      <Button 
-                        className={cn("w-full font-black shadow-md", (activeIssue?.readProgress ?? 0) > 0 && !(activeIssue?.isRead || (activeIssue?.readProgress ?? 0) >= 100) && "bg-primary hover:bg-primary/90 text-primary-foreground border-0")}
-                        size="lg" 
-                        disabled={!activeIssue || !activeIssue.fullPath} 
-                        onClick={() => router.push(`/reader?path=${encodeURIComponent(activeIssue?.fullPath || '')}&series=${encodeURIComponent(folderPath || '')}`)}>
-                          <BookOpen className="w-5 h-5 mr-2" /> 
-                          {getReadButtonLabel(activeIssue)} Selected
+              <div className="space-y-3 min-w-0">
+                  <RatingBox avg={communityRating.avg} total={communityRating.total} mine={myRating} onRate={rate} />
+                  <div className={SIDE_BUTTONS}>
+                  {/* The selected issue; the page opens on the next one to read. Missing issues are requested in the table only. */}
+                  {readIssue && (
+                      <Button className={`${SIDE_BUTTON} text-sm`} asChild>
+                          <Link href={readerLink(readIssue)}><BookOpen className="w-4 h-4 mr-2" /> {downloadedIssues.some(i => i.isRead || i.readProgress > 0) ? "Continue" : "Start"} Reading{readIssue.parsedNum !== null && ` #${readIssue.parsedNum}`}</Link>
                       </Button>
                   )}
-                  
-                  <Button variant={seriesInfo.isFavorite ? "default" : "outline"} className={cn("w-full font-bold transition-all", seriesInfo.isFavorite ? 'bg-primary hover:bg-primary/90 text-primary-foreground border-0' : 'border-border hover:bg-muted')} onClick={toggleFavorite} disabled={!seriesInfo.id}>
-                      <Heart className={cn("w-4 h-4 mr-2", seriesInfo.isFavorite && "fill-current")} /> Favorite
+                  <Button variant="secondary" className={cn(SIDE_ICON, seriesInfo.isFollowing && "text-primary")} onClick={toggleFollow} disabled={!seriesInfo.id} title="Follow this series — new arrivals show in your Updates feed. Never triggers downloads.">
+                      {seriesInfo.isFollowing ? <BellRing className="w-4 h-4 mr-2" /> : <Bell className="w-4 h-4 mr-2" />} <span className={SIDE_LABEL}>{seriesInfo.isFollowing ? "Following" : "Follow"}</span>
                   </Button>
+                  <Button variant="secondary" className={cn(SIDE_ICON, seriesInfo.isFavorite && "text-primary")} onClick={toggleFavorite} disabled={!seriesInfo.id} title="Favorite">
+                      <Heart className={cn("w-4 h-4 mr-2", seriesInfo.isFavorite && "fill-current")} /> <span className={SIDE_LABEL}>Favorite</span>
+                  </Button>
+                  </div>
 
-                  <Button variant={seriesInfo.isFollowing ? "default" : "outline"} className={cn("w-full font-bold transition-all", seriesInfo.isFollowing ? 'bg-primary hover:bg-primary/90 text-primary-foreground border-0' : 'border-border hover:bg-muted')} onClick={toggleFollow} disabled={!seriesInfo.id} title="Follow this series — new arrivals show in your Updates feed. Never triggers downloads.">
-                      {seriesInfo.isFollowing ? <BellRing className="w-4 h-4 mr-2" /> : <Bell className="w-4 h-4 mr-2" />} {seriesInfo.isFollowing ? "Following" : "Follow"}
-                  </Button>
-                  
-                  {(isAdmin || seriesInfo.metadataId) && (
+                  {seriesInfo.id && (
                   <details className="group">
-                  <summary className="flex cursor-pointer list-none items-center justify-between rounded-md border border-border px-4 py-2 text-sm font-bold text-foreground hover:bg-muted [&::-webkit-details-marker]:hidden">
+                  <summary className="flex h-11 cursor-pointer list-none items-center justify-between rounded-xl border border-border px-4 text-sm font-bold text-foreground hover:bg-muted [&::-webkit-details-marker]:hidden">
                       Manage series <ChevronDown className="w-4 h-4 transition-transform group-open:rotate-180" />
                   </summary>
                   <div className="mt-3 space-y-3">
@@ -1490,11 +1422,7 @@ function SeriesContent() {
                         )}
                       </>
                   )}
-                  </div>
-                  </details>
-                  )}
-
-                  <Button variant="outline" className="w-full border-border font-bold text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20 mt-4" onClick={() => setReportModalOpen(true)} disabled={!seriesInfo.id}>
+                  <Button variant="outline" className="w-full border-border font-bold text-red-600 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20" onClick={() => setReportModalOpen(true)} disabled={!seriesInfo.id}>
                       <AlertTriangle className="w-4 h-4 mr-2" /> Report Issue
                   </Button>
                   
@@ -1503,148 +1431,23 @@ function SeriesContent() {
                           <Trash2 className="w-4 h-4 mr-2" /> Delete Series
                       </Button>
                   )}
-              </div>
-          </div>
-
-          <div className="min-w-0">
-            <PageTabs defaultValue="issues" tabs={[{ value: 'metadata', label: 'Metadata', content: (<>
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <div className="flex flex-col h-full bg-background p-6 rounded-2xl border border-border shadow-sm">
-                      <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
-                          <PenTool className="w-3.5 h-3.5 text-primary"/> Issue Credits
-                      </h4>
-                      {hasCreators ? (
-                          <div className="grid grid-cols-2 gap-4">
-                              {writers.length > 0 && (
-                                  <div>
-                                      <p className="text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Writer</p>
-                                      <p className="text-sm font-medium text-foreground">{writers.join(", ")}</p>
-                                  </div>
-                              )}
-                              {artists.length > 0 && (
-                                  <div>
-                                      <p className="text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Artist</p>
-                                      <p className="text-sm font-medium text-foreground">{artists.join(", ")}</p>
-                                  </div>
-                              )}
-                              {coverArtists.length > 0 && (
-                                  <div>
-                                      <p className="text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><ImageIcon className="w-3 h-3" /> Cover Artist</p>
-                                      <p className="text-sm font-medium text-foreground">{coverArtists.join(", ")}</p>
-                                  </div>
-                              )}
-                              {colorists.length > 0 && (
-                                  <div>
-                                      <p className="text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><Paintbrush className="w-3 h-3" /> Colorist</p>
-                                      <p className="text-sm font-medium text-foreground">{colorists.join(", ")}</p>
-                                  </div>
-                              )}
-                              {letterers.length > 0 && (
-                                  <div>
-                                      <p className="text-xs font-bold uppercase text-muted-foreground mb-1 flex items-center gap-1"><PenTool className="w-3 h-3" /> Letterer</p>
-                                      <p className="text-sm font-medium text-foreground">{letterers.join(", ")}</p>
-                                  </div>
-                              )}
-                          </div>
-                      ) : (
-                          <p className="text-sm italic text-muted-foreground opacity-50 py-4 text-center">No credits found for this issue.</p>
-                      )}
                   </div>
-
-                  <div className="flex flex-col h-full bg-background p-6 rounded-2xl border border-border shadow-sm">
-    <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground mb-4 flex items-center gap-2">
-        <Users className="w-3.5 h-3.5 text-primary"/> Key Appearances
-    </h4>
-    <div className="flex flex-wrap gap-2">
-        {characters.length > 0 ? (
-            characters.slice(0,10).map((char, i) => (
-                <Link key={i} href={`/library?q=${encodeURIComponent(`character:"${char}"`)}`}>
-                    <Badge variant="secondary" className="bg-muted text-foreground font-bold px-3 py-1 border border-border hover:bg-primary/20 hover:text-primary transition-colors cursor-pointer">
-                        <Sparkles className="w-3 h-3 mr-1.5 text-primary" /> {char}
-                    </Badge>
-                </Link>
-            ))
-        ) : (
-            <p className="text-sm italic text-muted-foreground opacity-50 py-4 text-center w-full">No character metadata found.</p>
-        )}
-    </div>
-
-    {teams.length > 0 && (
-        <div className="space-y-2 mt-4 pt-4 border-t border-border">
-            <h4 className="font-semibold flex items-center gap-2 text-sm text-foreground"><Shield className="w-4 h-4 text-primary"/> Teams</h4>
-            <div className="flex flex-wrap gap-1.5">
-                {teams.map((team: string) => (
-                    <Link key={team} href={`/library?q=${encodeURIComponent(`team:"${team}"`)}`}>
-                        <Badge variant="secondary" className="font-medium text-[10px] bg-primary/5 text-primary border-primary/20 hover:bg-primary/20 cursor-pointer">{team}</Badge>
-                    </Link>
-                ))}
-            </div>
-        </div>
-    )}
-
-    {locations.length > 0 && (
-        <div className="space-y-2 mt-4 pt-4 border-t border-border">
-            <h4 className="font-semibold flex items-center gap-2 text-sm text-foreground"><MapPin className="w-4 h-4 text-primary"/> Locations</h4>
-            <div className="flex flex-wrap gap-1.5">
-                {locations.map((loc: string) => (
-                    <Link key={loc} href={`/library?q=${encodeURIComponent(`location:"${loc}"`)}`}>
-                        <Badge variant="outline" className="font-medium text-[10px] bg-background text-muted-foreground border-border hover:bg-muted hover:text-foreground cursor-pointer">{loc}</Badge>
-                    </Link>
-                ))}
-            </div>
-        </div>
-    )}
-
-    {/* Fork: "Genres & Concepts" removed — dozens of ComicVine concepts on long series, nobody reads them */}
-
-    {storyArcs.length > 0 && (
-        <div className="space-y-2 mt-4 pt-4 border-t border-border">
-            <h4 className="font-semibold flex items-center gap-2 text-sm text-foreground"><BookMarked className="w-4 h-4 text-primary"/> Story Arcs</h4>
-            <div className="flex flex-wrap gap-1.5">
-                {storyArcs.map((arc: string) => (
-                    <Link key={arc} href={`/library?q=${encodeURIComponent(`arc:"${arc}"`)}`}>
-                        <Badge className="font-medium text-[10px] bg-primary/10 text-primary border-primary/30 hover:bg-primary/20 cursor-pointer">{arc}</Badge>
-                    </Link>
-                ))}
-            </div>
-        </div>
-    )}
-</div>
-              </div>
-
-            </>) }, { value: 'description', label: 'Description', content: (<>
-              <div className="space-y-3">
-                  <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground px-1">
-                    {activeIssue ? `${activeIssue.name} Synopsis` : 'Synopsis'}
-                  </h4>
-                  <div className="text-sm leading-relaxed bg-muted/30 p-6 rounded-2xl border border-border min-h-[120px] text-foreground shadow-sm break-words">
-                      {displayDescription ? (
-                          <div 
-                              className="prose prose-sm dark:prose-invert max-w-none"
-                              dangerouslySetInnerHTML={{ __html: displayDescription }} 
-                          />
-                      ) : (
-                          <span className="italic opacity-50">No synopsis available.</span>
-                      )}
-                  </div>
-              </div>
-
-              {/* --- RATING (fork: stars only, no review texts) --- */}
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-2 mt-8 pt-8 border-t border-border">
-                  <h4 className="font-black text-[10px] uppercase tracking-[0.2em] text-muted-foreground">Your Rating</h4>
-                  <div className="flex gap-1" role="radiogroup" aria-label="Your rating">
-                      {[1, 2, 3, 4, 5].map(star => (
-                          <button key={star} type="button" role="radio" aria-checked={myRating === star} aria-label={`${star} star${star > 1 ? 's' : ''}`} onClick={() => rate(star)}>
-                              <Star className={cn("w-6 h-6 transition-colors", myRating >= star ? 'fill-yellow-500 text-yellow-500' : 'text-muted-foreground hover:text-yellow-500')} />
-                          </button>
-                      ))}
-                  </div>
-                  {communityRating.total > 1 && (
-                      <span className="text-sm text-muted-foreground">Ø {communityRating.avg} / 5 ({communityRating.total} ratings)</span>
+                  </details>
                   )}
               </div>
+              <SideFacts className="hidden lg:block" facts={[
+                  ["Year", seriesInfo.year], ["Publisher", seriesInfo.publisher], ["Release type", seriesInfo.status],
+                  ["Format", seriesInfo.bookType && seriesInfo.bookType !== 'Print' ? (seriesInfo.bookType === 'OneShot' ? 'One-Shot' : seriesInfo.bookType) : null],
+                  ["Writer", writers.join(", ")], ["Artist", artists.join(", ")], ["Cover artist", coverArtists.slice(0, 3).join(", ") + (coverArtists.length > 3 ? " …" : "")], ["Colorist", colorists.join(", ")], ["Letterer", letterers.join(", ")],
+                  ["Issues owned", `${downloadedIssues.length} of ${downloadedIssues.length + missingIssues.length}`], ["Monitored", seriesInfo.monitored ? "Yes" : "No"],
+              ]} />
+          </aside>
 
-            </>) }, { value: 'issues', label: 'Issues', content: (<>
+          <div className="min-w-0 lg:col-start-2">
+            <PageTabs value={tab} onValueChange={v => pickTab(v as typeof tab)} tabs={[{ value: 'description', label: 'Description', content: (
+              <SeriesDescription description={seriesInfo.description} issue={activeIssue} genres={seriesInfo.genres || []} characters={seriesLists.characters.length ? seriesLists.characters : characters}
+                  publisher={seriesInfo.publisher} lists={seriesLists.lists} related={seriesLists.related} storyArcs={storyArcs} teams={teams} locations={locations} />
+            ) }, { value: 'issues', label: `Issues (${downloadedIssues.length + missingIssues.length})`, content: (<>
               {/* --- UNMATCHED FILES WARNING & RESOLUTION --- */}
               {isAdmin && unmatchedIssues.length > 0 && (
                   <div className="space-y-4 mb-8 bg-orange-50/50 dark:bg-orange-950/20 border border-orange-200 dark:border-orange-900/50 rounded-xl p-4 sm:p-6 animate-in fade-in">
@@ -1737,57 +1540,6 @@ function SeriesContent() {
                               </div>
                           ))}
                       </div>
-                  </div>
-              )}
-
-              {/* --- ATTACHED VOLUMES (#203 Phase 1): annuals, and collected editions --- */}
-              {isAdmin && seriesInfo.id && (
-                  <>
-                      <AttachedVolumesManager
-                          seriesId={seriesInfo.id}
-                          seriesName={seriesInfo.name}
-                          kind="ANNUAL"
-                          defaultProvider={seriesInfo.metadataSource}
-                          unattachedAnnuals={downloadedIssues.filter(i => i.isAnnual && !i.attachedVolumeId).length}
-                          onChanged={reloadIssues}
-                      />
-                      <AttachedVolumesManager
-                          seriesId={seriesInfo.id}
-                          seriesName={seriesInfo.name}
-                          kind="SPECIAL"
-                          defaultProvider={seriesInfo.metadataSource}
-                          onChanged={reloadIssues}
-                      />
-                      <AttachedVolumesManager
-                          seriesId={seriesInfo.id}
-                          seriesName={seriesInfo.name}
-                          kind="COLLECTED"
-                          defaultProvider={seriesInfo.metadataSource}
-                          onChanged={reloadIssues}
-                      />
-                  </>
-              )}
-
-              {/* Fork: reading orders, events and character lists this series is part of (Batcave-style) */}
-              {seriesLists.lists.length > 0 && (
-                  <div className="space-y-3 mb-8">
-                      <h4 className="font-black flex items-center gap-2 text-xl text-foreground tracking-tight border-b-2 border-border pb-4">
-                          <ListOrdered className="w-6 h-6 text-primary" /> Reading Orders &amp; Events ({seriesLists.lists.length})
-                      </h4>
-                      {['Events', 'Master Reading Order', 'Characters', 'Teams'].concat([...new Set(seriesLists.lists.map(l => l.category || 'Lists'))].filter(c => !['Events', 'Master Reading Order', 'Characters', 'Teams'].includes(c))).map(cat => {
-                          const inCat = seriesLists.lists.filter(l => (l.category || 'Lists') === cat)
-                          if (!inCat.length) return null
-                          return (
-                              <div key={cat} className="flex flex-wrap items-center gap-2">
-                                  <span className="text-[11px] font-black uppercase tracking-widest text-muted-foreground w-36 shrink-0">{cat === 'Master Reading Order' ? 'Reading orders' : cat}</span>
-                                  {inCat.map(l => (
-                                      <Link key={l.id} href={`/reading-lists?id=${l.id}`} className="text-xs font-bold px-2.5 py-1 rounded-full border border-border hover:border-primary hover:text-primary bg-background">
-                                          {l.name} <span className="text-muted-foreground font-normal">· {l.issueCount} {l.issueCount === 1 ? 'issue' : 'issues'}</span>
-                                      </Link>
-                                  ))}
-                              </div>
-                          )
-                      })}
                   </div>
               )}
 
@@ -1929,25 +1681,12 @@ function SeriesContent() {
               })}
 
               {/* --- DOWNLOADED ISSUES SECTION --- */}
-              <div className="space-y-6">
+              <div className="space-y-5 rounded-2xl border border-border bg-card/50 p-3 sm:p-4">
                   {/* Fork: wraps on narrow screens (iPad mini portrait = 744 px) instead of running off the edge */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 border-b-2 border-border pb-4">
-                      <h4 className="font-black flex items-center gap-2 text-xl text-foreground tracking-tight"><Layers className="w-6 h-6 text-primary"/> Downloaded Issues ({chipFilter ? `${sortedDownloaded.length} of ${downloadedIssues.length}` : downloadedIssues.length})</h4>
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+                      <h4 className="font-bold uppercase tracking-wide text-muted-foreground">In your library ({chipFilter ? `${sortedDownloaded.length} of ${downloadedIssues.length}` : downloadedIssues.length})</h4>
                       <div className="flex flex-wrap items-center gap-2">
                       <IssueSortControl value={sortMode} onChange={changeSortMode} />
-                      {canDownload && downloadedIssues.some(i => i.fullPath) && (
-                          <Button
-                              size="sm"
-                              variant="secondary"
-                              className="h-8 px-3 text-xs font-bold bg-muted hover:bg-muted/80 text-foreground border border-border"
-                              onClick={handleDownloadSeries}
-                              disabled={seriesDownloadProgress !== null || isSelectionMode}
-                          >
-                              {seriesDownloadProgress !== null
-                                  ? (<><Loader2 className="w-4 h-4 sm:mr-1 animate-spin" /><span className="hidden sm:inline">Downloading {seriesDownloadProgress}/{downloadedIssues.filter(i => i.fullPath).length}</span></>)
-                                  : (<><Download className="w-4 h-4 sm:mr-1" /><span className="hidden sm:inline">Download Series</span></>)}
-                          </Button>
-                      )}
                       {downloadedIssues.some(i => i.fullPath) && (() => {
                           const allRead = downloadedIssues.every(i => !i.fullPath || i.isRead);
                           return (
@@ -1977,88 +1716,34 @@ function SeriesContent() {
                               <span className="hidden sm:inline">{isSelectionMode ? "Cancel" : "Select"}</span>
                           </Button>
                           <div className="w-px h-4 bg-border mx-1" />
-                          <Button variant={viewMode === 'grid' ? "secondary" : "ghost"} size="icon" className="h-8 w-8 sm:h-7 sm:w-7" onClick={() => toggleViewMode('grid')}><LayoutGrid className="w-4 h-4" /></Button>
-                          <Button variant={viewMode === 'list' ? "secondary" : "ghost"} size="icon" className="h-8 w-8 sm:h-7 sm:w-7" onClick={() => toggleViewMode('list')}><List className="w-4 h-4" /></Button>
+                          <Button variant={viewMode === 'grid' ? "secondary" : "ghost"} size="sm" aria-pressed={viewMode === 'grid'} className={cn("h-8 px-2 text-xs font-bold", viewMode === 'grid' && "bg-primary! text-primary-foreground!")} onClick={() => toggleViewMode('grid')}><LayoutGrid className="w-4 h-4 sm:mr-1" /> <span className="max-sm:sr-only">Covers</span></Button>
+                          <Button variant={viewMode === 'list' ? "secondary" : "ghost"} size="sm" aria-pressed={viewMode === 'list'} className={cn("h-8 px-2 text-xs font-bold", viewMode === 'list' && "bg-primary! text-primary-foreground!")} onClick={() => toggleViewMode('list')}><List className="w-4 h-4 sm:mr-1" /> <span className="max-sm:sr-only">List</span></Button>
                       </div>
                       </div>
                   </div>
 
                   {viewMode === 'grid' ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-6 pb-4">
-                          {sortedDownloaded.map((issue) => {
-                              const isSelected = activeIssue?.id === issue.id || selectedIssues.has(issue.id);
-                              const isRead = issue.isRead || (issue.readProgress || 0) >= 100;
-                              return (
-                                  <div 
-                                    key={issue.id} 
-                                    onClick={() => {
-                                        if (isSelectionMode) {
-                                            const next = new Set(selectedIssues);
-                                            if (next.has(issue.id)) next.delete(issue.id);
-                                            else next.add(issue.id);
-                                            setSelectedIssues(next);
-                                        } else {
-                                            setActiveIssue(issue);
-                                        }
-                                    }}
-                                    className={cn("flex gap-4 p-4 bg-background border-2 rounded-xl shadow-sm relative overflow-hidden transition-all cursor-pointer", isSelected ? (isSelectionMode ? 'border-primary ring-2 ring-primary/20 scale-[0.98]' : 'border-primary ring-4 ring-primary/10') : 'border-border hover:border-primary/50')}
-                                  >
-                                    {isSelectionMode && (
-                                       <div className="absolute top-2 left-2 z-40 bg-black/50 backdrop-blur-sm rounded p-1 pointer-events-none">
-                                           {selectedIssues.has(issue.id) ? <CheckSquare className="w-5 h-5 text-primary" /> : <Square className="w-5 h-5 text-white/80" />}
-                                       </div>
-                                    )}
-                                    <div className="w-20 h-28 shrink-0 rounded-md overflow-hidden bg-muted border border-border relative">
-                                      {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}
-                                      <div className="absolute top-1 right-1 z-10">{isRead ? <Badge className="bg-green-600 border-0 text-[9px] px-1 h-4"><Check className="w-3 h-3"/></Badge> : issue.readProgress > 0 ? <Badge className="bg-primary border-0 text-primary-foreground text-[9px] px-1 h-4">{Math.round(issue.readProgress)}%</Badge> : null}</div>
-                                      {issue.readProgress > 0 && !isRead && <div className="absolute bottom-0 left-0 right-0 h-1.5 bg-black/50"><div className="h-full bg-primary" style={{ width: `${issue.readProgress}%` }} /></div>}
-                                    </div>
-                                    <div className="flex flex-col justify-between flex-1 py-1 min-w-0">
-                                      <div><h5 className={cn("font-bold text-base line-clamp-2 leading-tight", isRead ? 'text-muted-foreground' : 'text-foreground')}>{issue.name}</h5>{issue.parsedNum !== null && <span className="text-[10px] mt-1 font-black text-muted-foreground uppercase tracking-widest">{laneLabel(issue)} #{issue.parsedNum}</span>}<ListChips lists={seriesLists.byIssue[issue.id]} /></div>
-                                      <div className="flex flex-wrap items-center gap-1.5 mt-3">
-                                        <Button size="sm" variant={isSelected && !isSelectionMode ? "default" : "outline"} className="flex-1 font-bold shadow-md min-w-[70px]" asChild onClick={(e) => { if (isSelectionMode) { e.preventDefault(); } else { e.stopPropagation(); } }}>
-                                            <Link aria-disabled={isSelectionMode} href={`/reader?path=${encodeURIComponent(issue.fullPath)}&series=${encodeURIComponent(folderPath || '')}`}>
-                                                {getReadButtonLabel(issue)}
-                                            </Link>
-                                        </Button>
-
-                                        {!isSelectionMode && (
-                                            <Button size="icon-sm" variant="ghost" className="text-muted-foreground hover:text-foreground hover:bg-muted shrink-0" onClick={(e) => { e.stopPropagation(); handleToggleRead(issue, !isRead); }} title={isRead ? "Mark Unread" : "Mark Read"}>
-                                                {isRead ? <EyeOff className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
-                                            </Button>
-                                        )}
-
-                                        {canDownload && !isSelectionMode && (
-                                            <Button size="icon-sm" variant="secondary" className="shrink-0" asChild onClick={(e) => e.stopPropagation()}>
-                                                <a href={`/api/library/download?path=${encodeURIComponent(issue.fullPath)}`} download>
-                                                    <Download className="w-4 h-4" />
-                                                </a>
-                                            </Button>
-                                        )}
-
-                                        {isAdmin && !isSelectionMode && (
-                                            <Button size="icon-sm" variant="ghost" className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20 shrink-0" onClick={(e) => { e.stopPropagation(); setIssueToDelete(issue); setDeleteIssueModalOpen(true); }}>
-                                                <Trash2 className="w-4 h-4" />
-                                            </Button>
-                                        )}
-                                      </div>
-                                    </div>
-                                  </div>
-                                );
-                          })}
+                      <div className={COVER_TILES}>
+                          {sortedDownloaded.map(issue => (
+                              <IssueTile key={issue.id} issue={issue} cover={seriesInfo.cover} onCoverError={coverImgError(seriesInfo.cover)} href={readerLink(issue)}
+                                  selected={isSelectionMode ? selectedIssues.has(issue.id) : undefined}
+                                  onSelect={isSelectionMode ? () => setSelectedIssues(prev => { const next = new Set(prev); if (!next.delete(issue.id)) next.add(issue.id); return next; }) : undefined} />
+                          ))}
                       </div>
                   ) : (
-                      <div className="border border-border rounded-lg overflow-hidden bg-background shadow-sm mt-4">
+                      <>
+                      <ColumnChips className="hidden md:flex mt-4" {...columns} cols={[["cover", "Cover"], ["era", "Era"], ["event", "Events"], ["progress", "Progress"]]} />
+                      <div data-hide={columns.hidden.join(" ")} className="border border-border rounded-lg overflow-hidden bg-background shadow-sm mt-4">
                           <div className="overflow-x-auto">
                               <table className="w-full text-sm text-left">
                                   <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                                       <tr>
                                           {isSelectionMode && <th className="w-12 px-4 py-3 text-center">Select</th>}
-                                          <th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
+                                          <th data-col="cover" className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
                                           <th className="px-4 py-3">Issue</th>
-                                          <th className="px-3 py-3 hidden md:table-cell">Era</th>
-                                          <th className="px-3 py-3 hidden md:table-cell">Events</th>
-                                          <th className="px-4 py-3 text-center">Progress</th>
+                                          <th data-col="era" className="px-3 py-3 hidden md:table-cell">Era</th>
+                                          <th data-col="event" className="px-3 py-3 hidden md:table-cell">Events</th>
+                                          <th data-col="progress" className="px-4 py-3 text-center">Progress</th>
                                           <th className="px-4 py-3 text-right">Actions</th>
                                       </tr>
                                   </thead>
@@ -2086,7 +1771,7 @@ function SeriesContent() {
                                                           {selectedIssues.has(issue.id) ? <CheckSquare className="w-5 h-5 text-primary mx-auto" /> : <Square className="w-5 h-5 text-muted-foreground mx-auto" />}
                                                       </td>
                                                   )}
-                                                  <td className="px-4 py-2 hidden md:table-cell">
+                                                  <td data-col="cover" className="px-4 py-2 hidden md:table-cell">
                                                       <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border relative">
                                                           {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className={cn("w-full h-full object-cover", isRead && "opacity-60")} alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           {isRead && <div className="absolute inset-0 flex items-center justify-center bg-green-500/20 z-20"><Check className="w-4 h-4 text-green-500 font-bold"/></div>}
@@ -2098,7 +1783,7 @@ function SeriesContent() {
                                                   </td>
                                                   <ChipCell chips={seriesLists.byIssue[issue.id]} kind="era" active={chipFilter} onPick={setChipFilter} />
                                                   <ChipCell chips={seriesLists.byIssue[issue.id]} kind="event" active={chipFilter} onPick={setChipFilter} />
-                                                  <td className="px-4 py-3 text-center">
+                                                  <td data-col="progress" className="px-4 py-3 text-center">
                                                       {isRead ? <Badge className="bg-green-600 border-0 text-[9px] px-1 h-4"><Check className="w-3 h-3 mr-1"/> Read</Badge> : issue.readProgress > 0 ? <Badge className="bg-primary border-0 text-primary-foreground text-[9px] px-1 h-4">{Math.round(issue.readProgress)}%</Badge> : <span className="text-muted-foreground text-xs">-</span>}
                                                   </td>
                                                   <td className="px-4 py-3 text-right">
@@ -2113,7 +1798,6 @@ function SeriesContent() {
                                                                   {getReadButtonLabel(issue)}
                                                               </Link>
                                                           </Button>
-                                                          {canDownload && !isSelectionMode && <Button size="icon-sm" variant="secondary" className="shrink-0 hidden sm:flex" asChild onClick={(e) => e.stopPropagation()}><a href={`/api/library/download?path=${encodeURIComponent(issue.fullPath)}`} download><Download className="w-4 h-4" /></a></Button>}
                                                           {isAdmin && !isSelectionMode && (
                                                               <Button size="icon-sm" variant="ghost" className="text-red-500 hover:text-red-700 hover:bg-red-50 dark:hover:bg-red-900/20 shrink-0 hidden sm:flex" onClick={(e) => { e.stopPropagation(); setIssueToDelete(issue); setDeleteIssueModalOpen(true); }}>
                                                                   <Trash2 className="w-4 h-4" />
@@ -2128,6 +1812,7 @@ function SeriesContent() {
                               </table>
                           </div>
                       </div>
+                      </>
                   )}
 
                   {/* BULK SELECTION FLOATING BAR */}
@@ -2175,9 +1860,9 @@ function SeriesContent() {
 
               {/* --- MISSING ISSUES SECTION --- */}
               {seriesInfo.cvId && (
-                  <div className="space-y-6 pt-4 border-t-2 border-border">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                          <h4 className="font-black flex items-center gap-2 text-xl text-muted-foreground opacity-80 tracking-tight"><CloudOff className="w-6 h-6"/> Missing Issues ({chipFilter ? `${sortedMissing.length} of ${missingIssues.length}` : missingIssues.length})</h4>
+                  <div className="space-y-5 rounded-2xl border border-border bg-card/50 p-3 sm:p-4">
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border pb-4">
+                          <h4 className="font-bold uppercase tracking-wide text-muted-foreground">Missing ({chipFilter ? `${sortedMissing.length} of ${missingIssues.length}` : missingIssues.length})</h4>
                           {missingIssues.length > 0 && (
                             <AllSources className="ml-auto">
                               {canRequest && <RequestIconButton title={`Alle ${missingIssues.length} fehlenden anfragen (Usenet)`} busy={isBulkDownloading} onClick={() => handleDownloadAllMissing()} />}
@@ -2197,31 +1882,32 @@ function SeriesContent() {
                               )}
                           </div>
                       ) : viewMode === 'grid' ? (
-                          <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-4 gap-6 pb-10">
-                              {sortedMissing.map((issue) => {
-                                  const isRequesting = requestingIds.has(issue.id);
-                                  const isAlreadyRequested = requestedIds.has(issue.id);
+                          <div className={COVER_TILES}>
+                              {sortedMissing.map(issue => {
+                                  const busy = requestingIds.has(issue.id), done = requestedIds.has(issue.id);
                                   return (
-                                      <div key={issue.id} onClick={() => setActiveIssue(issue)} className="flex gap-4 p-4 bg-muted/30 border border-border/50 rounded-xl shadow-sm opacity-80 hover:opacity-100 transition-all cursor-pointer">
-                                        <div className="w-20 h-28 shrink-0 rounded-md overflow-hidden bg-muted border border-border grayscale">{issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-8 h-8 m-auto mt-10 text-muted-foreground/50" />}</div>
-                                        <div className="flex flex-col justify-between flex-1 py-1 min-w-0">
-                                            <div><h5 className="font-bold text-base line-clamp-2 text-foreground leading-tight">{issue.name}</h5><span className="text-[10px] mt-1 font-black text-muted-foreground uppercase tracking-widest">{laneLabel(issue)} #{issue.parsedNum}</span><ReleaseInfo date={issue.releaseDate} /><ListChips lists={seriesLists.byIssue[issue.id]} /></div>
-                                            <div className="flex flex-wrap items-center gap-2 mt-3"><RequestIconButton label={`Request ${seriesInfo.name} #${issue.number}`} busy={isRequesting} done={isAlreadyRequested} onClick={() => handleRequestMissing(issue)} /><GetComicsButton onClick={() => handleRequestMissing(issue, 'getcomics')} disabled={isRequesting || isAlreadyRequested} /><BatcaveButton body={{ seriesId: seriesInfo.id, issues: [{ number: issue.number, isAnnual: issue.isAnnual }] }} /></div>
-                                        </div>
-                                      </div>
+                                      <IssueTile key={issue.id} issue={issue} cover={seriesInfo.cover} onCoverError={coverImgError(seriesInfo.cover)}>
+                                          <div className="flex flex-wrap gap-1">
+                                              <RequestIconButton label={`Request ${seriesInfo.name} #${issue.number}`} busy={busy} done={done} onClick={() => handleRequestMissing(issue)} />
+                                              <GetComicsButton className="max-sm:hidden" onClick={() => handleRequestMissing(issue, 'getcomics')} disabled={busy || done} />
+                                              <BatcaveButton className="max-sm:hidden" body={{ seriesId: seriesInfo.id, issues: [{ number: issue.number, isAnnual: issue.isAnnual }] }} />
+                                          </div>
+                                      </IssueTile>
                                   );
                               })}
                           </div>
                       ) : (
-                          <div className="border border-border rounded-lg overflow-hidden bg-background shadow-sm mt-4 pb-10">
+                          <>
+                          <ColumnChips className="hidden md:flex mt-4" {...columns} cols={[["cover", "Cover"], ["era", "Era"], ["event", "Events"]]} />
+                          <div data-hide={columns.hidden.join(" ")} className="border border-border rounded-lg overflow-hidden bg-background shadow-sm mt-4 pb-10">
                               <div className="overflow-x-auto">
                                   <table className="w-full text-sm text-left">
                                       <thead className="text-xs text-muted-foreground uppercase bg-muted/50 border-b border-border">
                                           <tr>
-                                              <th className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
+                                              <th data-col="cover" className="w-16 px-4 py-3 text-center hidden md:table-cell">Cover</th>
                                               <th className="px-4 py-3">Issue</th>
-                                              <th className="px-3 py-3 hidden md:table-cell">Era</th>
-                                              <th className="px-3 py-3 hidden md:table-cell">Events</th>
+                                              <th data-col="era" className="px-3 py-3 hidden md:table-cell">Era</th>
+                                              <th data-col="event" className="px-3 py-3 hidden md:table-cell">Events</th>
                                               <th className="px-4 py-3 text-right">Actions</th>
                                           </tr>
                                       </thead>
@@ -2231,7 +1917,7 @@ function SeriesContent() {
                                               const isAlreadyRequested = requestedIds.has(issue.id);
                                               return (
                                                   <tr key={issue.id} onClick={() => setActiveIssue(issue)} className={cn("cursor-pointer transition-colors", requestingIds.has(issue.id) ? 'opacity-50' : 'hover:bg-muted/50')}>
-                                                      <td className="px-4 py-2 hidden md:table-cell">
+                                                      <td data-col="cover" className="px-4 py-2 hidden md:table-cell">
                                                           <div className="w-10 h-14 bg-muted rounded overflow-hidden flex items-center justify-center shrink-0 border border-border grayscale relative">
                                                               {issue.coverUrl || seriesInfo.cover ? <img loading="lazy" decoding="async" src={(issue.coverUrl || seriesInfo.cover)!} onError={coverImgError(seriesInfo.cover)} className="w-full h-full object-cover" alt="" /> : <ImageIcon className="w-4 h-4 text-muted-foreground/50" />}
                                                           </div>
@@ -2253,6 +1939,7 @@ function SeriesContent() {
                                   </table>
                               </div>
                           </div>
+                          </>
                       )}
                   </div>
               )}
@@ -2269,6 +1956,34 @@ function SeriesContent() {
                       onRequest={(issue) => { void handleRequestMissing(issue); }}
                       onSelect={(issue) => setActiveIssue(issue)}
                   />
+              )}
+
+              {/* --- ATTACHED VOLUMES (#203 Phase 1): annuals, and collected editions --- */}
+              {isAdmin && seriesInfo.id && (
+                  <>
+                      <AttachedVolumesManager
+                          seriesId={seriesInfo.id}
+                          seriesName={seriesInfo.name}
+                          kind="ANNUAL"
+                          defaultProvider={seriesInfo.metadataSource}
+                          unattachedAnnuals={downloadedIssues.filter(i => i.isAnnual && !i.attachedVolumeId).length}
+                          onChanged={reloadIssues}
+                      />
+                      <AttachedVolumesManager
+                          seriesId={seriesInfo.id}
+                          seriesName={seriesInfo.name}
+                          kind="SPECIAL"
+                          defaultProvider={seriesInfo.metadataSource}
+                          onChanged={reloadIssues}
+                      />
+                      <AttachedVolumesManager
+                          seriesId={seriesInfo.id}
+                          seriesName={seriesInfo.name}
+                          kind="COLLECTED"
+                          defaultProvider={seriesInfo.metadataSource}
+                          onChanged={reloadIssues}
+                      />
+                  </>
               )}
             </>) }]} />
           </div>

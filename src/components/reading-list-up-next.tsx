@@ -15,7 +15,9 @@ const label = (item: any) => item.issue?.series ? `${item.issue.series.name} #${
 const cover = (item: any) => item.issue?.coverUrl
     || (item.issue?.series?.folderPath ? `/api/library/cover?path=${encodeURIComponent(item.issue.series.folderPath)}` : '/api/library/cover?path=missing');
 
-function ListTile({ list }: { list: any }) {
+type Character = { key: string, name: string | null };
+
+function ListTile({ list, character }: { list: any, character?: Character }) {
     const router = useRouter();
     const { item: next, index, skipped } = nextInList<any>(list.items);
     const read = list.items.filter((i: any) => i.progress?.isCompleted).length;
@@ -30,7 +32,8 @@ function ListTile({ list }: { list: any }) {
                 <FannedCovers covers={stack.map(cover)} className="h-24 sm:h-36" />
             </button>
             <div className="min-w-0 flex-1 flex flex-col gap-1.5">
-                <Link href={`/reading-lists?id=${list.id}`} className="font-black leading-tight line-clamp-2 hover:text-primary">{displayName(list.name)}</Link>
+                {character?.name && <Link href={`/characters?c=${encodeURIComponent(character.key)}`} className="font-black leading-tight line-clamp-2 hover:text-primary">{character.name}</Link>}
+                <Link href={`/reading-lists?id=${list.id}`} className={character?.name ? "text-xs text-muted-foreground truncate hover:text-primary" : "font-black leading-tight line-clamp-2 hover:text-primary"}>{displayName(list.name)}</Link>
                 <div className="flex items-center gap-2">
                     <div className="h-1.5 flex-1 rounded-full bg-muted overflow-hidden"><div className="h-full bg-primary" style={{ width: `${pct}%` }} /></div>
                     <span className="text-[11px] font-bold text-muted-foreground shrink-0">{read}/{list.items.length}</span>
@@ -57,11 +60,12 @@ function ListTile({ list }: { list: any }) {
 export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<string>) => void }) {
     const [lists, setLists] = useState<any[] | null>(null);
     const [categories, setCategories] = useState<Record<string, string>>({});
+    const [characterOf, setCharacterOf] = useState<Record<string, Character>>({});
 
     useEffect(() => {
         fetch('/api/reading-lists/favorites')
             .then(res => res.ok ? res.json() : { home: [] })
-            .then(({ home, categories }) => { setCategories(categories || {}); return Promise.all((home || []).map((id: string) =>
+            .then(({ home, categories, characters }) => { setCategories(categories || {}); setCharacterOf(characters || {}); return Promise.all((home || []).map((id: string) =>
                 fetch(`/api/reading-lists?id=${encodeURIComponent(id)}`).then(r => r.ok ? r.json() : null).catch(() => null))) })
             .then(found => {
                 const ok = found.filter((d: any) => d?.items);
@@ -80,7 +84,7 @@ export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<str
         <div className="space-y-2">
             <h2 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">{icon} {title}</h2>
             <div className="flex overflow-x-auto gap-4 pb-4 pt-2 px-2 snap-x no-scrollbar -mx-2">
-                {rows.map(l => <ListTile key={l.id} list={l} />)}
+                {rows.map(l => <ListTile key={l.id} list={l} character={characterOf[l.id]} />)}
             </div>
         </div>
     );

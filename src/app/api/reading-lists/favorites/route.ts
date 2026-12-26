@@ -44,7 +44,9 @@ export async function GET() {
         if (!perCharacter.has(key)) perCharacter.set(key, id);
     }
     const home = [...listIds.filter(id => meta.has(id) && !isCharacter(id)), ...perCharacter.values()];
-    return NextResponse.json({ listIds, home, categories: Object.fromEntries(rows.map(r => [r.id, meta.get(r.id)?.category || 'Lists'])) });
+    // characters: list id → the character it belongs to; the home screen shows that name instead of "Hulk no events"
+    const characters = Object.fromEntries([...perCharacter].map(([key, id]) => [id, { key, name: meta.get(id)!.subject }]));
+    return NextResponse.json({ listIds, home, characters, categories: Object.fromEntries(rows.map(r => [r.id, meta.get(r.id)?.category || 'Lists'])) });
 }
 
 // { listIds, favorite: true | false } — a character is followed with all of its lists

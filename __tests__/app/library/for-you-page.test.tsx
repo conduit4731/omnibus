@@ -99,6 +99,15 @@ describe('/library/for-you', () => {
         expect(classes(dismiss)).toContain('w-full');
     });
 
+    it('Details opens the series with its description as plain text and every reason', async () => {
+        setup([{ ...item('1', 'Avengers'), description: '<p>Earth&amp;s <b>mightiest</b></p>' }]);
+        render(<ForYouPage />);
+        fireEvent.click(await screen.findByRole('button', { name: 'Details for Avengers' }));
+        const dialog = await screen.findByRole('dialog');
+        expect(within(dialog).getByText('Earth&s mightiest')).toBeTruthy();
+        expect(within(dialog).getByRole('button', { name: 'Monitor' })).toBeTruthy();
+    });
+
     it("Monitor files the reading-list's monitor-only request payload and takes the card off the page", async () => {
         setup([item('158000', 'Avengers'), item('2', 'Other')]);
         render(<ForYouPage />);

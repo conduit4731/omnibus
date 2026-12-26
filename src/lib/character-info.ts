@@ -16,7 +16,7 @@ export type CharacterFacts = {
 };
 /** What the userscript read from the character's page on Batcave; shown before ComicVine's facts. */
 export type CharacterGuide = { at: number, description: string, realName: string | null, firstAppearance: string | null, powers: string[] };
-export type CharacterSeries = { name: string, total: number, owned: number, folderPath: string | null, status: string | null, missingIds: string[] };
+export type CharacterSeries = { name: string, total: number, owned: number, folderPath: string | null, status: string | null, missingIds: string[], cover: string | null, cvIssueId: number | null };  // cvIssueId: its first issue, for a cover
 
 const INFO_MS = 30 * 24 * 60 * 60 * 1000;
 const names = (list: any): string[] => (Array.isArray(list) ? list : []).map(x => x?.name).filter(Boolean);
@@ -62,16 +62,17 @@ export async function characterFacts(publisher: string, name: string): Promise<C
 }
 
 /** The character's issues by series (biggest first), each issue once however many of its lists have it. */
-export function groupSeries(items: { id: string, title: string, cvIssueId: number | null, issue: { filePath: string | null, series: { name: string, year: number, folderPath: string | null, status: string | null } } | null }[]): CharacterSeries[] {
+export function groupSeries(items: { id: string, title: string, cvIssueId: number | null, issue: { filePath: string | null, coverUrl?: string | null, series: { name: string, year: number, folderPath: string | null, status: string | null, coverUrl?: string | null } } | null }[]): CharacterSeries[] {
     const seen = new Set<number | string>(), out = new Map<string, CharacterSeries>();
     for (const i of items) {
         const id = i.cvIssueId ?? i.title;
         if (seen.has(id)) continue;
         seen.add(id);
         const lib = i.issue?.series, name = lib ? `${lib.name}${lib.year ? ` (${lib.year})` : ''}` : i.title.replace(/\s*#\s*[^#]*$/, '').trim();
-        const s = out.get(name) || { name, total: 0, owned: 0, folderPath: null, status: null, missingIds: [] };
+        const s = out.get(name) || { name, total: 0, owned: 0, folderPath: null, status: null, missingIds: [], cover: null, cvIssueId: i.cvIssueId };
         s.total++;
         if (i.issue?.filePath) s.owned++; else s.missingIds.push(i.id);
+        s.cover ||= lib?.coverUrl || i.issue?.coverUrl || null;
         if (lib) { s.folderPath = lib.folderPath; s.status = lib.status; }
         out.set(name, s);
     }
@@ -86,7 +87,7 @@ export async function characterCollections(publisher: string, name: string, user
     const listId = { in: [...s.listIds, ...Object.values(s.ownIds)] };
     const items = await prisma.readingListItem.findMany({
         where: { listId, list: visible, ...access }, orderBy: { order: 'asc' },
-        select: { id: true, title: true, cvIssueId: true, issueId: true, issue: { select: { filePath: true, series: { select: { name: true, year: true, folderPath: true, status: true } } } } },
+        select: { id: true, title: true, cvIssueId: true, issueId: true, issue: { select: { filePath: true, coverUrl: true, series: { select: { name: true, year: true, folderPath: true, status: true, coverUrl: true } } } } },
     });
     const mine = new Set(items.map(i => i.cvIssueId).filter(Boolean));
     const events = (await prisma.readingList.findMany({

@@ -50,9 +50,11 @@ const SERIES = {
 };
 const LIST_COVERS = [cover('d1'), cover('d2'), 'https://comicvine.gamespot.com/a/uploads/m3.jpg', cover('s1'), cover('c1')];
 
+// The grid asks for a smaller rendition of a cover (&w=480).
+const srcOf = (img: HTMLImageElement) => (img.getAttribute('src') ?? '').replace(/&w=\d+$/, '');
 // The list covers on screen (the header shows the open issue's cover under alt="Cover").
 const listCovers = () => Array.from(document.querySelectorAll('img'))
-    .filter(img => img.getAttribute('alt') !== 'Cover' && LIST_COVERS.includes(img.getAttribute('src') ?? ''));
+    .filter(img => img.getAttribute('alt') !== 'Cover' && LIST_COVERS.includes(srcOf(img)));
 
 const renderPage = async () => {
     await act(async () => { render(<SeriesPage />); });
@@ -63,6 +65,7 @@ describe('Series page: the list covers load lazily, the header cover does not', 
     beforeEach(() => {
         toast.mockClear();
         localStorage.clear();
+        localStorage.setItem('omnibus-series-tab', 'issues');
         stubFetchRouter([
             ['/api/library/series?', () => ok(SERIES)],
             ['/api/admin/config', () => ok({ settings: [] })],
@@ -74,7 +77,7 @@ describe('Series page: the list covers load lazily, the header cover does not', 
         await renderPage();
 
         const imgs = listCovers();
-        expect(imgs.map(i => i.getAttribute('src')).sort()).toEqual([...LIST_COVERS].sort());
+        expect(imgs.map(srcOf).sort()).toEqual([...LIST_COVERS].sort());
         for (const img of imgs) {
             expect(img).toHaveAttribute('loading', 'lazy');
             expect(img).toHaveAttribute('decoding', 'async');

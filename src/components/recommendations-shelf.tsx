@@ -1,7 +1,7 @@
 "use client";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Image as ImageIcon, Eye } from "lucide-react";
+import { Image as ImageIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ShelfSeriesCard, RecommendationsReply } from "@/types/api/shelves";
 
@@ -76,7 +76,7 @@ export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: nu
                           router.push(`/library/series?path=${encodeURIComponent(item.path)}`);
                       }}
                   >
-                      <Eye className="w-3 h-3 shrink-0" /> <span>View</span>
+                      <span>Details</span>
                   </Button>
               </div>
             </div>

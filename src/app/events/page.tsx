@@ -6,6 +6,7 @@ import { Loader2, Search, Zap } from "lucide-react"
 import { Input } from "@/components/ui/input"
 import { CHIP_ROW, Chip, ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
 import { EventTimeline } from "@/components/event-timeline"
+import { dropTwins, sameEvent } from "@/lib/batcave"
 
 // Batcave's buckets: how long reading the whole event takes
 const LENGTHS = [
@@ -19,6 +20,9 @@ const VIEWS = ["cards", "timeline"] as const
 
 export default function EventsPage() {
     const [lists, setLists] = useState<ListSummary[] | null>(null)
+    // Batcave's "New & Ongoing" and "Lines & Universes" (names), brought by the userscript's daily sync
+    const [catalog, setCatalog] = useState<{ fresh: string[], lines: string[] }>({ fresh: [], lines: [] })
+    const [showLines, setShowLines] = useState(false)
     const [length, setLength] = useState<string | null>(null)
     const [publisher, setPublisher] = useState("All")
     const [era, setEra] = useState("All")
@@ -35,10 +39,18 @@ export default function EventsPage() {
     }, [])
 
     useEffect(() => {
-        fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(all.filter(l => l.category === 'Events')))
+        fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(dropTwins(all.filter(l => l.category === 'Events'))))
+        fetch('/api/batcave/events').then(r => r.ok ? r.json() : null).then(c => c && setCatalog(c)).catch(() => {})
     }, [])
 
-    const events = lists || []
+    // Relaunches, universes and author runs are no crossovers: they have their own chip
+    const [crossovers, lines] = useMemo(() => {
+        const isLine = (l: ListSummary) => catalog.lines.some(n => sameEvent(n, l.name))
+        const all = lists || []
+        return [all.filter(l => !isLine(l)), all.filter(isLine)]
+    }, [lists, catalog])
+    const fresh = useMemo(() => catalog.fresh.flatMap(n => (lists || []).find(l => sameEvent(n, l.name)) ?? []), [lists, catalog])
+    const events = showLines ? lines : crossovers
     const byPublisher = useMemo(() => {
         const m = new Map<string, number>()
         for (const l of events) m.set(l.publisher, (m.get(l.publisher) || 0) + 1)
@@ -60,7 +72,7 @@ export default function EventsPage() {
         <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-6">
             <div className="space-y-2">
                 <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-2"><Zap className="w-7 h-7 text-primary" /> Comic Events</h1>
-                <p className="hidden sm:block text-muted-foreground max-w-2xl">Crossovers jump between series. Here they are in reading order. Pick one, press Start, and Omnibus keeps track of what comes next.</p>
+                <p className="hidden sm:block text-muted-foreground max-w-2xl">{showLines ? "Relaunches, universes, imprints and author runs, each in one reading order." : "Crossovers jump between series. Here they are in reading order. Pick one, press Start, and Omnibus keeps track of what comes next."}</p>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
@@ -69,6 +81,7 @@ export default function EventsPage() {
                 <div className="w-px h-6 bg-border mx-1 shrink-0" />
                 <Chip active={publisher === "All"} onClick={() => { setPublisher("All"); setEra("All") }} label="All" count={events.length} />
                 {byPublisher.map(([p, n]) => <Chip key={p} active={publisher === p} onClick={() => { setPublisher(p); setEra("All") }} label={p} count={n} />)}
+                {lines.length > 0 && <Chip active={showLines} onClick={() => { setShowLines(!showLines); setPublisher("All"); setEra("All") }} label="Lines & Universes" count={lines.length} />}
                 </div>
                 <div className="hidden sm:block flex-1" />
                 <ViewToggle views={VIEWS} view={view} onPick={pickView} />
@@ -86,6 +99,15 @@ export default function EventsPage() {
                     <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search by name…" className="pl-9 rounded-full h-9" />
                 </div>
             </div>
+
+            {fresh.length > 0 && !showLines && !length && publisher === "All" && era === "All" && !query && (
+                <section className="rounded-xl border border-border p-3 sm:p-4 space-y-3">
+                    <h2 className="font-bold">New &amp; Ongoing</h2>
+                    <div className="flex sm:grid sm:grid-cols-3 lg:grid-cols-6 gap-3 max-sm:overflow-x-auto">
+                        {fresh.map(l => <div key={l.id} className="max-sm:w-36 max-sm:shrink-0 min-w-0"><ListCard list={l} /></div>)}
+                    </div>
+                </section>
+            )}
 
             {lists === null ? (
                 <div className="flex justify-center py-20"><Loader2 className="w-8 h-8 animate-spin text-primary" /></div>

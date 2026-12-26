@@ -11,13 +11,14 @@ describe('character page data (fork)', () => {
     const saved = (at: number, path: string) => ({ value: JSON.stringify({ at, path, facts: { realName: 'Saved' } }) });
 
     it('counts an issue once however many lists have it, biggest series first', () => {
-        const series = { name: 'Batman', year: 2016, folderPath: '/b', status: 'Ended' };
+        const series = { name: 'Batman', year: 2016, folderPath: '/b', status: 'Ended', coverUrl: '/c.jpg' };
         const s = groupSeries([
             { id: 'a', title: 'Batman (2016) #1', cvIssueId: 1, issue: { filePath: '/1', series } },
             { id: 'b', title: 'Batman (2016) #1', cvIssueId: 1, issue: { filePath: '/1', series } },
             { id: 'c', title: 'Robin (1993) #5', cvIssueId: 2, issue: null },
             { id: 'd', title: 'Batman (2016) #2', cvIssueId: 3, issue: null }]);
         expect(s.map(x => [x.name, x.owned, x.total, x.missingIds])).toEqual([['Batman (2016)', 1, 2, ['d']], ['Robin (1993)', 0, 1, ['c']]]);
+        expect(s.map(x => [x.cover, x.cvIssueId])).toEqual([['/c.jpg', 1], [null, 2]]);
     });
 
     it('reads the facts from ComicVine and strips scripts from the biography', async () => {

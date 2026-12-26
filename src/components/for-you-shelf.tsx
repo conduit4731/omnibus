@@ -11,10 +11,11 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
-import { Sparkles, Image as ImageIcon, Eye, EyeOff, Loader2, ArrowRight, Check } from "lucide-react";
+import { Sparkles, Image as ImageIcon, Eye, EyeOff, Loader2, ArrowRight, Check, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/components/ui/use-toast";
 import { ToastAction } from "@/components/ui/toast";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 export interface ForYouBecause { kind: 'PERSON' | 'CHARACTER'; id: string; name: string }
 export interface ForYouItem {
@@ -175,11 +176,15 @@ interface CardProps {
   onDismiss: (item: ForYouItem) => void;
 }
 
+/** ComicVine descriptions are HTML; shown as plain text. */
+const plainText = (html: string | null) => html ? (new DOMParser().parseFromString(html.replace(/<\/(p|h\d|li)>|<br\s*\/?>/gi, '$&\n'), 'text/html').body.textContent || '').replace(/\n{3,}/g, '\n\n').trim() : '';
+
 /** One recommendation. 'shelf' = hover overlay like the sibling shelves; 'grid' = reason + actions beneath the cover (touch-friendly). */
 export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismiss }: CardProps) {
   const reason = becauseLabel(item.because, layout === 'grid' ? 3 : 2);
+  const [open, setOpen] = useState(false);
   const cover = (
-    <div className="relative aspect-[2/3] bg-muted rounded-lg overflow-hidden border border-border">
+    <div className="relative aspect-[2/3] bg-muted rounded-lg overflow-hidden border border-border cursor-pointer" onClick={() => setOpen(true)}>
       {item.image ? (
         <img src={item.image} alt={item.name} className="object-cover w-full h-full" loading="lazy" />
       ) : (
@@ -194,10 +199,10 @@ export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismis
           <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/70 to-black/30 opacity-0 group-hover:opacity-100 transition-opacity duration-200 ease-out hidden sm:flex flex-col justify-end p-3 text-center gap-1.5 z-20">
             <h3 className="text-white font-bold text-sm line-clamp-2 drop-shadow-md">{item.name}</h3>
             <p className="text-white/80 text-[11px] drop-shadow-md">{item.startYear || '????'} · {item.publisher} · {item.countOfIssues} {item.countOfIssues === 1 ? 'issue' : 'issues'}</p>
-            <p className="text-white/90 text-[11px] drop-shadow-md line-clamp-2">Because you collect {reason}</p>
+            <Button size="sm" aria-label={`Details for ${item.name}`} className="w-full min-w-0 font-bold bg-primary hover:bg-primary/90 text-primary-foreground shadow-md border-0 mt-1">Details</Button>
             {canRequest && (
               <Button size="sm" aria-label={`Monitor ${item.name}`} disabled={busy} onClick={(e) => { e.stopPropagation(); onMonitor(item); }}
-                className="w-full min-w-0 font-bold bg-primary hover:bg-primary/90 text-primary-foreground shadow-md border-0 mt-1">
+                className="w-full min-w-0 font-bold bg-white/15 hover:bg-white/25 text-white shadow-md border-0">
                 {busy ? <Loader2 className="w-3 h-3 animate-spin" /> : <><Eye className="w-3 h-3 shrink-0 mr-1" /> Monitor</>}
               </Button>
             )}
@@ -211,13 +216,37 @@ export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismis
     </div>
   );
 
+  const details = open && (
+    <Dialog open onOpenChange={setOpen}>
+      <DialogContent className="sm:max-w-2xl w-[95%] max-h-[85vh] overflow-y-auto bg-background border-border rounded-xl">
+        <DialogHeader className="text-left">
+          <DialogTitle className="pr-6">{item.name}</DialogTitle>
+          <DialogDescription>{item.startYear || '????'} · {item.publisher} · {item.countOfIssues} {item.countOfIssues === 1 ? 'issue' : 'issues'}</DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-col sm:flex-row gap-4">
+          {item.image && <img src={item.image} alt="" className="w-32 sm:w-44 shrink-0 self-start rounded-lg border border-border" />}
+          <div className="min-w-0 space-y-3 text-sm">
+            <p className="text-primary/90"><Sparkles className="w-3.5 h-3.5 inline-block mr-1 -mt-0.5" />Because you collect {item.because.map(b => b.name).join(', ')}</p>
+            <p className="text-muted-foreground whitespace-pre-line">{plainText(item.description) || 'No description available.'}</p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {canRequest && <Button size="sm" disabled={busy} onClick={() => onMonitor(item)} className="font-bold">{busy ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <><Eye className="w-3.5 h-3.5 mr-1" /> Monitor</>}</Button>}
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => onDismiss(item)}><EyeOff className="w-3.5 h-3.5 mr-1" /> Not interested</Button>
+          {item.siteUrl && <Button size="sm" variant="ghost" asChild><a href={item.siteUrl} target="_blank" rel="noopener noreferrer"><ExternalLink className="w-3.5 h-3.5 mr-1" /> View on {item.siteUrl.includes('metron') ? 'Metron' : 'ComicVine'}</a></Button>}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+
   if (layout === 'shelf') {
-    return <div className="group relative flex-none w-[calc(50%-0.5rem)] md:w-[calc(25%-0.75rem)] lg:w-[calc(14.285%-0.857rem)] snap-start hover:scale-[1.03] transition-transform duration-200">{cover}</div>;
+    return <div className="group relative flex-none w-[calc(50%-0.5rem)] md:w-[calc(25%-0.75rem)] lg:w-[calc(14.285%-0.857rem)] snap-start hover:scale-[1.03] transition-transform duration-200">{cover}{details}</div>;
   }
 
   return (
     <div className="flex flex-col gap-2" data-testid={`for-you-card-${item.volumeId}`}>
       {cover}
+      {details}
       <div className="min-w-0">
         <p className="font-bold text-sm text-foreground truncate" title={item.name}>{item.name}</p>
         <p className="text-xs text-muted-foreground truncate">{item.startYear || '????'} · {item.publisher} · {item.countOfIssues} {item.countOfIssues === 1 ? 'issue' : 'issues'}</p>
@@ -225,6 +254,7 @@ export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismis
       </div>
       {/* Stacked, each full width: side by side they need ~205px, and a grid card is 146-225px. */}
       <div className="flex flex-col gap-1.5">
+        <Button size="sm" variant="outline" aria-label={`Details for ${item.name}`} onClick={() => setOpen(true)} className="w-full h-8 text-[11px] font-bold">Details</Button>
         {canRequest && (
           <Button size="sm" aria-label={`Monitor ${item.name}`} disabled={busy} onClick={() => onMonitor(item)}
             className="w-full h-8 text-[11px] font-black uppercase tracking-wider">

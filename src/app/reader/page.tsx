@@ -2,43 +2,15 @@
 
 import { useState, useEffect, useCallback, useRef, Suspense } from "react"
 import { useSearchParams, useRouter } from "next/navigation"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
 import localforage from "localforage"
 import {
-  ChevronLeft, ChevronRight, X, Loader2, Maximize, Minimize, Check,
-  Settings as SettingsIcon, Bookmark, CloudDownload, Flag, Tag, Plus, ScanSearch
+  ChevronLeft, ChevronRight, Loader2, Maximize, Minimize, Check,
+  Settings as SettingsIcon, ScanSearch
 } from "lucide-react"
 import { GuidedSettingsSection, GuidedView, useGuidedSettings } from "@/components/guided-view"
-import { useSession } from "next-auth/react"
-import PageManagerModal from "@/components/page-manager-modal"
 import { useToast } from "@/components/ui/use-toast"
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { readerHref, nextInList } from "@/lib/reading-list-nav"
-import { getErrorMessage } from '@/lib/utils/error';
-import type { BookmarksResponse } from '@/types/api/bookmarks';
-import type { LibraryIssueDetailReply } from '@/types/api/library-issue';
 import type { SeriesReply } from '@/types/api/series';
-
-// In-reader tagging (#199 round 2, concept by CapitanoNemo78; admin-only): note characters,
-// teams, locations, and credits spotted while reading. Nothing saves per-tag — additions
-// accumulate and are written ONCE on close via the existing PATCH /api/library/issue (which
-// also queues the ComicInfo.xml embed), so a six-tag session costs one archive rewrite, not six.
-// Categories map 1:1 onto the route's ARRAY_FIELDS whitelist — all eleven ComicInfo credit and
-// appearance roles since inker/editor/translator gained per-issue columns (Call-3 Beta A).
-// Module-level: fixed data, so the hooks that use them don't list them as dependencies.
-const TAG_CATEGORY_LABELS = {
-  characters: 'Character', teams: 'Team', locations: 'Location',
-  writers: 'Writer', artists: 'Penciller', inker: 'Inker', coverArtists: 'Cover Artist',
-  colorists: 'Colorist', letterers: 'Letterer', editor: 'Editor', translator: 'Translator',
-} as const;
-type TagCategory = keyof typeof TAG_CATEGORY_LABELS;
-const emptyPendingTags = (): Record<TagCategory, string[]> => ({
-  characters: [], teams: [], locations: [], writers: [], artists: [], inker: [],
-  coverArtists: [], colorists: [], letterers: [], editor: [], translator: [],
-});
 
 // Fork: Batcave's reader look — top bar height, magnifier size and power
 const BAR_H = 54;
@@ -102,88 +74,8 @@ function ReaderContent() {
   
   const [isReadyToSync, setIsReadyToSync] = useState(false);
   
-  // Bookmarks State
-  const [bookmarks, setBookmarks] = useState<number[]>([]);
-
-  // In-reader page flagging (issue #189 Phase 2, admin-only): flag junk pages while reading; on
-  // close (or via the review chip) the flags pre-fill the Page Manager, which owns the explicit
-  // delete confirmation — flags themselves never delete anything.
-  const { data: session } = useSession();
-  const isAdmin = session?.user?.role === 'ADMIN';
-  const [issueId, setIssueId] = useState<string | null>(null);
-  const [flaggedPages, setFlaggedPages] = useState<Set<string>>(new Set());
-  const [pageManagerOpen, setPageManagerOpen] = useState(false);
-  const exitAfterManagerRef = useRef(false);
-  const managerAppliedRef = useRef(false);
-
-  // In-reader tagging (#199 round 2): the categories and the empty set live above the component.
-  const [pendingTags, setPendingTags] = useState<Record<TagCategory, string[]>>(emptyPendingTags());
-  const [tagDialogOpen, setTagDialogOpen] = useState(false);
-  const [tagCategory, setTagCategory] = useState<TagCategory>('characters');
-  const [tagInput, setTagInput] = useState("");
-  const [isSavingTags, setIsSavingTags] = useState(false);
-  const pendingTagCount = Object.values(pendingTags).reduce((n, arr) => n + arr.length, 0);
-
-  const addPendingTag = () => {
-    const val = tagInput.trim();
-    if (!val) return;
-    setPendingTags(prev => prev[tagCategory].includes(val) ? prev : { ...prev, [tagCategory]: [...prev[tagCategory], val] });
-    setTagInput("");
-  };
-  const removePendingTag = (category: TagCategory, value: string) => {
-    setPendingTags(prev => ({ ...prev, [category]: prev[category].filter(v => v !== value) }));
-  };
-
-  // Merges each edited category's new names into the issue's CURRENT values (fetched fresh — the
-  // reader never loads full metadata) and saves through the metadata editor's endpoint: additive
-  // only, deduplicated, absent categories untouched. useCallback with pendingTags in the deps so
-  // the Escape-key handler below always closes over the latest pending set, never a stale one.
-  const savePendingTagsIfAny = useCallback(async () => {
-    if (!isAdmin || !issueId || pendingTagCount === 0) return;
-    setIsSavingTags(true);
-    try {
-      const res = await fetch(`/api/library/issue?id=${issueId}`, { headers: getAuthHeaders() });
-      const current: LibraryIssueDetailReply = await res.json();
-      if (!res.ok || current.error) throw new Error(current.error || "Couldn't load current issue metadata");
-
-      const payload: Record<string, unknown> = { issueId };
-      (Object.keys(TAG_CATEGORY_LABELS) as TagCategory[]).forEach(cat => {
-        if (pendingTags[cat].length === 0) return;
-        const base: string[] = Array.isArray(current[cat]) ? current[cat] : [];
-        const merged = [...base];
-        pendingTags[cat].forEach(v => { if (!merged.includes(v)) merged.push(v); });
-        payload[cat] = merged;
-      });
-
-      const saveRes = await fetch('/api/library/issue', {
-        method: 'PATCH',
-        headers: { ...getAuthHeaders(), 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      });
-      const saveData = await saveRes.json().catch(() => ({}));
-      if (!saveRes.ok) throw new Error(saveData.error || "Save failed");
-
-      toast({
-        title: "Tags saved",
-        description: saveData.wroteToFile
-          ? "Saved to the library and embedded into the comic's ComicInfo.xml."
-          : "Saved to the library."
-      });
-      setPendingTags(emptyPendingTags());
-    } catch (e) {
-      toast({ title: "Couldn't save tags", description: getErrorMessage(e), variant: "destructive" });
-    } finally {
-      setIsSavingTags(false);
-    }
-    // getAuthHeaders is a stable useCallback declared further down: listing it here would read it
-    // before its declaration (a render-time error), so the rule is told to leave it out.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isAdmin, issueId, pendingTagCount, pendingTags, toast]);
-
-  // PWA Offline Caching State
+  // Pages saved for offline reading before the fork dropped that button still open from the device
   const [pageUrls, setPageUrls] = useState<Record<string, string>>({});
-  const [isCaching, setIsCaching] = useState(false);
-  const [cacheProgress, setCacheProgress] = useState(0);
 
   // UI States
   const [showUI, setShowUI] = useState(false); 
@@ -278,18 +170,6 @@ function ReaderContent() {
     return { 'Content-Type': 'application/json' };
   }, []);
 
-  // Flag/unflag the page on screen (by entry NAME — the unit the Page Manager works in).
-  const toggleFlagCurrentPage = () => {
-    const name = pages[currentIndex];
-    if (!name) return;
-    setFlaggedPages(prev => {
-      const next = new Set(prev);
-      if (next.has(name)) next.delete(name);
-      else next.add(name);
-      return next;
-    });
-  };
-
   // #270: the debounced progress sync is cancelled when the reader unmounts, so a page turned just
   // before Close used to be lost - and a Reading List's Continue point came back one issue behind.
   // Writes the page on screen if it isn't the one last written (or opened at); nothing otherwise, so
@@ -304,37 +184,11 @@ function ReaderContent() {
     }).catch(() => {});
   }, [isReadyToSync, filePath, pages.length, currentIndex, getAuthHeaders]);
 
-  // Close intercept: pending tags save silently first (#199 round 2 — additive and non-destructive,
-  // so no review step needed; a failed save toasts but never traps the user in the reader), then the
-  // page you're on (#270). Flagged pages then go through the Page Manager for explicit confirm; the
-  // exit continues when the manager closes. No flags → plain exit. useCallback so the Escape handler
-  // always calls the current version.
+  // Close writes the page you're on first (#270). useCallback so the Escape handler always calls the current version.
   const handleReaderClose = useCallback(async () => {
-    await savePendingTagsIfAny();
     await flushProgress();
-    if (isAdmin && issueId && filePath && flaggedPages.size > 0) {
-      exitAfterManagerRef.current = true;
-      setPageManagerOpen(true);
-      return;
-    }
     router.back();
-  }, [savePendingTagsIfAny, flushProgress, isAdmin, issueId, filePath, flaggedPages, router]);
-
-  const handleManagerOpenChange = (open: boolean) => {
-    setPageManagerOpen(open);
-    if (!open) {
-      const exit = exitAfterManagerRef.current;
-      const applied = managerAppliedRef.current;
-      exitAfterManagerRef.current = false;
-      managerAppliedRef.current = false;
-      if (exit) {
-        router.back();
-      } else if (applied) {
-        // Pages changed under the open reader — reload so indices, progress, and the page list agree.
-        window.location.reload();
-      }
-    }
-  };
+  }, [flushProgress, router]);
 
   // Fetch Pages, Context, & Exact Progress
   useEffect(() => {
@@ -352,28 +206,20 @@ function ReaderContent() {
     setIsReadyToSync(false);
     setPrefsLoaded(false);
     setPages([]);
-    setFlaggedPages(new Set());
-    setPendingTags(emptyPendingTags());
-    setIssueId(null);
     syncedPageRef.current = null;
     openedFinishedRef.current = false;
 
     Promise.all([
       fetch(`/api/reader/pages?path=${encodeURIComponent(filePath)}`).then(res => res.json()),
       fetch(`/api/progress?path=${encodeURIComponent(filePath)}`, { headers: getAuthHeaders() }).then(res => res.json()),
-      fetch(`/api/progress/bookmarks?path=${encodeURIComponent(filePath)}`, { headers: getAuthHeaders() }).then((res): Promise<BookmarksResponse> | BookmarksResponse => res.ok ? res.json() : { bookmarks: [] }),
       seriesPath ? fetch(`/api/library/series?path=${encodeURIComponent(seriesPath)}`, { headers: getAuthHeaders() }).then((res): Promise<SeriesReply> => res.json()) : Promise.resolve(null),
       // #270: the Reading List it was opened from - its items in reading order, only what this user
       // may see. A list that is gone or no longer visible just means the series decides "next".
       listId ? fetch(`/api/reading-lists?id=${encodeURIComponent(listId)}`).then(res => res.ok ? res.json() : null).catch(() => null) : Promise.resolve(null)
     ])
-      .then(([pageData, progressData, bookmarkData, seriesData, listData]) => {
+      .then(([pageData, progressData, seriesData, listData]) => {
         if (pageData.error) throw new Error(pageData.error);
         setPages(pageData.pages);
-
-        if (bookmarkData.bookmarks) {
-            setBookmarks(bookmarkData.bookmarks.map((b) => b.pageIndex));
-        }
 
         if (seriesData && seriesData.downloadedIssues && seriesData.isManga) setSettings(s => ({ ...s, readingMode: 'rtl' }));
 
@@ -441,7 +287,6 @@ function ReaderContent() {
         openedFinishedRef.current = !!progressData?.isCompleted;
 
         setIsMarkedRead(progressData?.isCompleted || false);
-        setIssueId(progressData?.issueId || null);
         if (alive) readyTimer = setTimeout(() => setIsReadyToSync(true), 500);
       })
       .catch(err => setError(err.message))
@@ -550,64 +395,6 @@ function ReaderContent() {
           });
       };
   }, [pageUrls]);
-
-  const handleMakeOffline = async () => {
-      if (isCaching || !filePath || pages.length === 0) return;
-      setIsCaching(true);
-      setCacheProgress(0);
-      let downloaded = 0;
-      
-      for (const pageName of pages) {
-          const cacheKey = `omnibus_cache_${filePath}_${pageName}`;
-          try {
-              const exists = await localforage.getItem(cacheKey);
-              if (!exists) {
-                  const res = await fetch(`/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}`);
-                  if (res.ok) {
-                      const blob = await res.blob();
-                      await localforage.setItem(cacheKey, blob);
-                  }
-              }
-          } catch (e) {
-              console.error("Failed to cache page", pageName, e);
-          }
-          downloaded++;
-          setCacheProgress(Math.round((downloaded / pages.length) * 100));
-      }
-      
-      setIsCaching(false);
-      toast({ title: "Available Offline", description: "Issue has been fully downloaded to your device." });
-  };
-
-  // The route is /api/progress/bookmarks; from v1.0.7-beta.004 until beta.011 the reader called
-  // /api/progress/bookmark, which doesn't exist, and a refused save showed nothing at all.
-  const toggleBookmark = async () => {
-    const isBookmarked = bookmarks.includes(currentIndex);
-    const method = isBookmarked ? 'DELETE' : 'POST';
-
-    try {
-        const res = await fetch('/api/progress/bookmarks', {
-            method,
-            headers: getAuthHeaders(),
-            body: JSON.stringify({ filePath, pageIndex: currentIndex })
-        });
-
-        if (res.ok) {
-            if (isBookmarked) {
-                setBookmarks(prev => prev.filter(i => i !== currentIndex));
-                toast({ title: "Bookmark Removed" });
-            } else {
-                setBookmarks(prev => [...prev, currentIndex]);
-                toast({ title: "Bookmark Added", description: `Page ${currentIndex + 1} is marked on the page slider.` });
-            }
-        } else {
-            const data = await res.json().catch(() => ({}));
-            toast({ title: "Couldn't save the bookmark", description: data.error || `The server answered ${res.status}.`, variant: "destructive" });
-        }
-    } catch (e) {
-        toast({ title: "Error", description: "Failed to update bookmark", variant: "destructive" });
-    }
-  };
 
   useEffect(() => {
     const handleMouseMove = () => {
@@ -819,9 +606,7 @@ function ReaderContent() {
       if (guided && settings.readingMode !== 'webtoon' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return;  // panel by panel: GuidedView
       if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') prevPage(); else nextPage(); }
       if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') nextPage(); else prevPage(); }
-      // Escape with the tag dialog open belongs to the dialog (Radix closes it) — without this
-      // guard the same keypress would also save-and-exit the whole reader.
-      if (e.key === 'Escape') { if (tagDialogOpen) return; if (settingsOpen) { setSettingsOpen(false); return; } if (tocOpen) { setTocOpen(false); return; } if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
+      if (e.key === 'Escape') { if (settingsOpen) { setSettingsOpen(false); return; } if (tocOpen) { setTocOpen(false); return; } if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
       if (e.key === '=' || e.key === '+') setZoomLevel(z => Math.min(z + 10, 300));
       if (e.key === '-') setZoomLevel(z => Math.max(z - 10, 50));
       if (e.key === 'z' || e.key === 'Z') zHeld.current = true;
@@ -830,7 +615,7 @@ function ReaderContent() {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     return () => { window.removeEventListener('keydown', handleKeyDown); window.removeEventListener('keyup', handleKeyUp); };
-  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, tagDialogOpen, guided, settingsOpen, tocOpen]);
+  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, guided, settingsOpen, tocOpen]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
       if (zoomLevel === 100) return;
@@ -929,8 +714,8 @@ function ReaderContent() {
         onMouseEnter={() => setHoverTop(true)}
         onMouseLeave={() => setHoverTop(false)}
       >
-        <button type="button" aria-label="Close" onClick={handleReaderClose} disabled={isSavingTags} className="flex flex-1 items-center gap-2 min-w-0 text-left hover:opacity-80">
-            {isSavingTags ? <Loader2 className="w-5 h-5 shrink-0 animate-spin text-[#ffa332]" /> : <ChevronLeft className="w-5 h-5 shrink-0 text-[#ffa332]" strokeWidth={3} />}
+        <button type="button" aria-label="Close" onClick={handleReaderClose} className="flex flex-1 items-center gap-2 min-w-0 text-left hover:opacity-80">
+            <ChevronLeft className="w-5 h-5 shrink-0 text-[#ffa332]" strokeWidth={3} />
             <span className="truncate text-[15px] hidden sm:inline">{seriesName}</span>
         </button>
 
@@ -949,22 +734,6 @@ function ReaderContent() {
 
         <nav className="flex flex-1 items-center justify-end gap-3 xl:gap-5 min-w-0">
             <ToolBtn icon={<Check strokeWidth={3} />} label="Read" active={isMarkedRead} onClick={toggleReadStatus} />
-            <ToolBtn icon={<Bookmark className={bookmarks.includes(currentIndex) ? 'fill-current' : ''} />} label="Bookmark" active={bookmarks.includes(currentIndex)} onClick={toggleBookmark} />
-            {isAdmin && issueId && (
-                <ToolBtn icon={<Flag className={flaggedPages.has(pages[currentIndex]) ? 'fill-current' : ''} />} label="Report" active={flaggedPages.has(pages[currentIndex])} onClick={toggleFlagCurrentPage}
-                    title="Flag page for removal (reviewed before anything is deleted)" />
-            )}
-            {isAdmin && issueId && flaggedPages.size > 0 && (
-                <button type="button" className="shrink-0 font-semibold text-[#ff7b7b] hover:opacity-80" onClick={() => setPageManagerOpen(true)} title="Review flagged pages in the Page Manager">
-                    Review {flaggedPages.size} flagged
-                </button>
-            )}
-            {isAdmin && issueId && (
-                <ToolBtn icon={<Tag />} label={pendingTagCount > 0 ? `Tags (${pendingTagCount})` : 'Tags'} active={pendingTagCount > 0} onClick={() => setTagDialogOpen(true)} disabled={isSavingTags}
-                    title="Add a character, team, location or credit spotted while reading (saved when you leave the reader)" />
-            )}
-            <ToolBtn icon={isCaching ? <Loader2 className="animate-spin" /> : <CloudDownload />} label={isCaching ? `${cacheProgress}%` : 'Offline'} onClick={handleMakeOffline} disabled={isCaching}
-                title="Download issue for offline reading" className="hidden sm:flex" />
             {!isWeb && <ToolBtn icon={<ScanSearch />} label="Panels" active={guided} onClick={toggleGuided} title={guided ? "Panel-Ansicht aus" : "Panel-Ansicht: Panel für Panel lesen"} />}
             <ToolBtn icon={isFullscreen ? <Minimize /> : <Maximize />} onClick={toggleFullscreen} title="Fullscreen" className="hidden sm:flex" />
             <ToolBtn icon={<SettingsIcon />} label="Settings" onClick={() => setSettingsOpen(true)} />
@@ -980,7 +749,6 @@ function ReaderContent() {
                       <button key={i} type="button" onClick={() => jumpTo(i)}
                           className={`w-full flex justify-between px-3 py-2 rounded-lg text-[13px] text-left ${i === currentIndex ? 'bg-[#ffa332] text-black font-semibold' : 'text-[rgba(235,235,245,0.87)] font-medium hover:bg-white/10'}`}>
                           <span>Page {i + 1} / {pages.length}</span>
-                          {bookmarks.includes(i) && <Bookmark className="w-3.5 h-3.5 fill-current" />}
                       </button>
                   ))}
               </div>
@@ -1145,77 +913,6 @@ function ReaderContent() {
           </>
       )}
 
-      {/* ADD TAG MODAL (#199 round 2, admin-only): note characters/teams/locations/credits while
-          reading. Nothing saves here — additions accumulate for this session and are written on
-          Close via savePendingTagsIfAny (additive merge into the issue's current values + the
-          ComicInfo.xml embed, if enabled). */}
-      <Dialog open={tagDialogOpen} onOpenChange={setTagDialogOpen}>
-          <DialogContent className="sm:max-w-[425px] w-[95%] bg-background border-border rounded-xl">
-              <DialogHeader><DialogTitle className="text-xl font-black tracking-tight text-foreground">Add to This Issue</DialogTitle></DialogHeader>
-
-              <div className="grid gap-4 py-2">
-                  <p className="text-xs text-muted-foreground">
-                      Saved to the library when you close the reader — and embedded into the comic&apos;s ComicInfo.xml, if enabled. Like any manual edit, saving locks these fields so provider syncs won&apos;t overwrite them.
-                  </p>
-
-                  <div className="flex gap-2">
-                      <Select value={tagCategory} onValueChange={(v) => setTagCategory(v as TagCategory)}>
-                          <SelectTrigger className="w-[150px] h-10 text-xs bg-background border-border shrink-0"><SelectValue /></SelectTrigger>
-                          <SelectContent className="bg-popover border-border">
-                              {(Object.keys(TAG_CATEGORY_LABELS) as TagCategory[]).map(cat => (
-                                  <SelectItem key={cat} value={cat} className="focus:bg-primary/10 focus:text-primary">{TAG_CATEGORY_LABELS[cat]}</SelectItem>
-                              ))}
-                          </SelectContent>
-                      </Select>
-                      <Input
-                          autoFocus
-                          value={tagInput}
-                          onChange={e => setTagInput(e.target.value)}
-                          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addPendingTag(); } }}
-                          placeholder={`Add a ${TAG_CATEGORY_LABELS[tagCategory].toLowerCase()}…`}
-                          className="flex-1 h-10 bg-background border-border"
-                      />
-                      <Button size="sm" className="h-10 shrink-0 bg-primary text-primary-foreground font-bold hover:bg-primary/90" onClick={addPendingTag} disabled={!tagInput.trim()} title="Add to this session's pending tags">
-                          <Plus className="w-4 h-4" />
-                      </Button>
-                  </div>
-
-                  {pendingTagCount > 0 ? (
-                      <div className="grid gap-3 max-h-[40vh] overflow-y-auto pr-1">
-                          {(Object.keys(TAG_CATEGORY_LABELS) as TagCategory[]).filter(cat => pendingTags[cat].length > 0).map(cat => (
-                              <div key={cat} className="grid gap-1.5">
-                                  <Label className="text-[10px] uppercase tracking-wider text-muted-foreground font-bold">{TAG_CATEGORY_LABELS[cat]}</Label>
-                                  <div className="flex flex-wrap gap-1.5">
-                                      {pendingTags[cat].map(val => (
-                                          <span key={val} className="inline-flex items-center gap-1 pl-2.5 pr-1 py-1 rounded-full bg-primary/10 text-primary text-xs font-semibold">
-                                              {val}
-                                              <button type="button" aria-label={`Remove ${val}`} onClick={() => removePendingTag(cat, val)} className="hover:bg-primary/20 rounded-full p-0.5">
-                                                  <X className="w-3 h-3" />
-                                              </button>
-                                          </span>
-                                      ))}
-                                  </div>
-                              </div>
-                          ))}
-                      </div>
-                  ) : (
-                      <p className="text-xs text-muted-foreground italic">Nothing added yet this session.</p>
-                  )}
-              </div>
-          </DialogContent>
-      </Dialog>
-
-      {/* PAGE MANAGER (issue #189 Phase 2): reviews the pages flagged while reading. Flags only
-          pre-fill the grid — deletion happens solely through the manager's explicit confirm. */}
-      {isAdmin && issueId && filePath && (
-          <PageManagerModal
-              open={pageManagerOpen}
-              onOpenChange={handleManagerOpenChange}
-              queue={[{ issueId, filePath, label: `${seriesName || 'Issue'}${issueName ? ' ' + issueName : ''}` }]}
-              initialMarked={[...flaggedPages]}
-              onApplied={() => { managerAppliedRef.current = true; setFlaggedPages(new Set()); }}
-          />
-      )}
     </div>
   )
 }

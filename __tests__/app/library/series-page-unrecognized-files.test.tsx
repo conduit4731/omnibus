@@ -53,7 +53,7 @@ const renderPage = async (downloaded: ReturnType<typeof issue>[]) => {
 };
 
 describe('Series page: Unrecognized Files Detected', () => {
-    beforeEach(() => { viewer.role = 'ADMIN'; localStorage.clear(); });
+    beforeEach(() => { viewer.role = 'ADMIN'; localStorage.clear(); localStorage.setItem('omnibus-series-tab', 'issues'); });
 
     it('lists an unmatched file for an admin, with a Link to one of the missing issues', async () => {
         await renderPage([issue('d1', '1', `${FOLDER}/Saga #001.cbz`, false), issue('u2', '2', `${FOLDER}/saga scan 2.cbz`, true)]);
