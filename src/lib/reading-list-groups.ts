@@ -80,7 +80,7 @@ export function classifyList(list: { name: string, description?: string | null }
     const path = list.description?.startsWith('comics-ro: ') ? list.description.slice('comics-ro: '.length).split('/') : null;
     // Fork: Star Wars (Marvel/Star Wars/…, Dark Horse/Star Wars/…, Other/Star Wars/…) is its own "publisher" on the
     // Events page, apart from the superhero events; Canon vs Legends is the era (starWarsEra)
-    if (path && path[1] === 'Star Wars') return { publisher: 'Star Wars', category: 'Events' };
+    if (path && (path[1] === 'Star Wars' || (path[2] === 'Batcave' && path[3]?.startsWith('Star Wars')))) return { publisher: 'Star Wars', category: 'Events' };
     let publisher = path && path.length > 1 ? normalizePublisher(path[0]) : null;
     if (!publisher) {
         const counts = new Map<string, number>();
@@ -92,9 +92,9 @@ export function classifyList(list: { name: string, description?: string | null }
     return { publisher: publisher ?? 'Other', category };
 }
 
-/** Fork: era of a Star Wars list from its name (comics-ro names them "Star Wars Canon…" / "Star Wars Legends…"). */
+/** Fork: era of a Star Wars list from its name (comics-ro: "Star Wars Canon…" / "Star Wars Legends…"; Batcave: "Star Wars (Marvel)" / "(Dark Horse)"). */
 export function starWarsEra(name: string): { era: string, eraStart: number } {
-    return /^Star Wars Legends/.test(name) ? { era: 'Legends (Dark Horse)', eraStart: 1991 } : { era: 'Canon (Marvel)', eraStart: 2015 };
+    return /^Star Wars (Legends|\(Dark Horse\))/.test(name) ? { era: 'Legends (Dark Horse)', eraStart: 1991 } : { era: 'Canon (Marvel)', eraStart: 2015 };
 }
 
 /** Character a "comics-ro: DC/Characters/<name>/…" list is about ("unsorted/<name>" skipped); null otherwise. */

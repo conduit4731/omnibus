@@ -41,9 +41,11 @@ describe('reading list grouping (fork)', () => {
     });
 
     it('puts Star Wars on the Events page as its own publisher, Canon and Legends as eras', () => {
-        for (const path of ['Marvel/Star Wars/[Marvel] Star Wars (WEB-CBRO).cbl', 'Dark Horse/Star Wars/[Dark Horse] Star Wars (WEB-CBRO).cbl', 'Other/Star Wars/CBRO/[Marvel] 001 The High Republic.cbl'])
+        for (const path of ['Marvel/Star Wars/[Marvel] Star Wars (WEB-CBRO).cbl', 'Dark Horse/Star Wars/[Dark Horse] Star Wars (WEB-CBRO).cbl', 'Other/Star Wars/CBRO/[Marvel] 001 The High Republic.cbl', 'Dark Horse/Events/Batcave/Star Wars (Dark Horse)'])
             expect(classifyList({ name: 'x', description: `comics-ro: ${path}` }, ['Marvel'])).toEqual({ publisher: 'Star Wars', category: 'Events' });
         expect(starWarsEra('Star Wars Legends, Part 3: Rise of the Empire Era')).toEqual({ era: 'Legends (Dark Horse)', eraStart: 1991 });
+        expect(starWarsEra('Star Wars (Dark Horse)').eraStart).toBe(1991);
+        expect(starWarsEra('Star Wars (Marvel)').era).toBe('Canon (Marvel)');
         expect(starWarsEra('Star Wars Canon, Part 4.2: Vader Down').era).toBe('Canon (Marvel)');
     });
 
