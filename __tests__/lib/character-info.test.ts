@@ -4,7 +4,7 @@ const m = vi.hoisted(() => ({ find: vi.fn(), upsert: vi.fn(), cv: vi.fn(), candi
 vi.mock('@/lib/db', () => ({ prisma: { systemSetting: { findMany: m.many, findUnique: m.find, upsert: m.upsert } } }));
 vi.mock('@/lib/character-lists', () => ({ cv: m.cv, candidates: m.candidates, characters: m.characters, stateKey: () => 'state' }));
 
-import { characterFacts, groupSeries, saveCharacterGuide, wantedCharacters } from '@/lib/character-info';
+import { characterFacts, groupSeries, knownAs, saveCharacterGuide, wantedCharacters } from '@/lib/character-info';
 
 describe('character page data (fork)', () => {
     beforeEach(() => { vi.clearAllMocks(); m.find.mockResolvedValue(null); });
@@ -19,6 +19,11 @@ describe('character page data (fork)', () => {
             { id: 'd', title: 'Batman (2016) #2', cvIssueId: 3, issue: null }]);
         expect(s.map(x => [x.name, x.owned, x.total, x.missingIds])).toEqual([['Batman (2016)', 1, 2, ['d']], ['Robin (1993)', 0, 1, ['c']]]);
         expect(s.map(x => [x.cover, x.cvIssueId])).toEqual([['/c.jpg', 1], [null, 2]]);
+    });
+
+    it('finds the page a ComicVine name stands for, within its publisher', () => {
+        const all = [['DC', 'Nightwing'], ['DC', 'Batman'], ['Marvel', 'Robin']].map(([publisher, name]) => ({ publisher, name }));
+        expect(['Dick Grayson', 'Batman', 'Robin', 'Alfred Pennyworth'].map(n => knownAs(n, 'DC', all)?.name)).toEqual(['Nightwing', 'Batman', undefined, undefined]);
     });
 
     it('reads the facts from ComicVine and strips scripts from the biography', async () => {

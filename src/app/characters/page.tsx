@@ -111,7 +111,8 @@ async function runCharacterJob(body: { name: string, publisher: string, cvCharac
 }
 
 // Admin: look for new issues now instead of waiting for the weekly check
-function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void }) {
+// (or, with a label, add the reading order of a character that has none yet)
+function UpdateCharacter({ c, onUpdated, label }: { c: Character, onUpdated: () => void, label?: string }) {
     const [busy, setBusy] = useState(false)
     const [message, setMessage] = useState<string | null>(null)
     const run = async () => {
@@ -122,9 +123,10 @@ function UpdateCharacter({ c, onUpdated }: { c: Character, onUpdated: () => void
     }
     return (
         <>
-            <Button size="icon" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={run} title="Check for new issues (runs by itself once a week)" aria-label="Check for new issues">
+            {label ? <Button className="h-10 rounded-full font-bold" disabled={busy} onClick={run}>{busy ? <Loader2 className="w-4 h-4 mr-1.5 animate-spin" /> : <Plus className="w-4 h-4 mr-1.5" />} {label}</Button>
+            : <Button size="icon" variant="ghost" className="text-muted-foreground" disabled={busy} onClick={run} title="Check for new issues (runs by itself once a week)" aria-label="Check for new issues">
                 {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <RefreshCw className="w-4 h-4" />}
-            </Button>
+            </Button>}
             {message && <p role="status" className="text-xs text-muted-foreground">{message}</p>}
         </>
     )
@@ -210,7 +212,11 @@ function CharactersContent() {
         return [...m.values()].sort((a, b) => b.lists.length - a.lists.length || b.issues - a.issues)
     }, [lists])
 
-    const current = selected ? characters.find(c => c.key === selected) : null
+    // A character without reading orders (named on another's page) has a page too: portrait, biography, relations
+    const [, selPublisher, selName] = selected?.match(/^([^:]+):(.+)$/) || []
+    const current: Character | null = !selName ? null : characters.find(c => c.key === selected)
+        || { key: selected!, name: selName, publisher: selPublisher, lists: [], issues: 0, owned: 0, read: 0 }
+    const hasLists = !!current?.lists.length
     const info = useCharacterInfo(current?.name, current?.publisher, lists)
     const facts = info.facts || info.collections?.guide  // ComicVine, until then (or without it) what the userscript brought from Batcave
 
@@ -238,21 +244,21 @@ function CharactersContent() {
                             <h1 className="text-2xl sm:text-4xl font-bold leading-tight break-words">{current.name}</h1>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">
-                            <FollowStar listIds={current.lists.map(l => l.id)} name={current.name} label className="h-10 w-auto px-5 rounded-full border border-primary text-primary text-sm font-bold uppercase" />
-                            {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} />}
+                            {hasLists && <FollowStar listIds={current.lists.map(l => l.id)} name={current.name} label className="h-10 w-auto px-5 rounded-full border border-primary text-primary text-sm font-bold uppercase" />}
+                            {isAdmin && <UpdateCharacter key={`U:${current.key}`} c={current} onUpdated={loadLists} label={hasLists ? undefined : "Add reading order"} />}
                             {isAdmin && <PortraitEditor c={current} onChanged={() => setPortraitVersion(v => v + 1)} />}
                         </div>
                         {heroFacts.length > 0 && <dl className="flex flex-wrap gap-x-6 gap-y-2">{heroFacts.map(([label, value]) => <div key={label}><dt className="text-[11px] uppercase text-muted-foreground">{label}</dt><dd className="text-sm font-bold">{value}</dd></div>)}</dl>}
                         {powers.length > 0 && <div className="hidden sm:flex flex-wrap gap-2">{powers.slice(0, 12).map(x => <Tag key={x}>{x}</Tag>)}</div>}
                         <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                             {readNext && <ReadButton l={readNext} className="h-11 px-6 rounded-full text-sm" suffix=" reading" />}
-                            <span className="text-sm text-muted-foreground">{ready} issues ready to read</span>
+                            <span className="text-sm text-muted-foreground">{hasLists ? `${ready} issues ready to read` : "No reading order yet"}</span>
                         </div>
                     </div>
                 </header>
                 </div>
                 <CharacterBio key={`B:${current.key}`} info={info} />
-                <CharacterSeriesGrid key={`S:${current.key}`} info={info} />
+                {hasLists && <><CharacterSeriesGrid key={`S:${current.key}`} info={info} />
                 <section className="space-y-4">
                     <div className="flex flex-wrap items-center gap-3">
                         <h2 className="text-xl font-bold flex items-center gap-3 mr-auto">Reading orders <span className="text-sm px-2.5 py-0.5 rounded-full bg-muted text-muted-foreground">{current.lists.length}</span></h2>
@@ -271,8 +277,8 @@ function CharactersContent() {
                             <div className="grid grid-cols-2 md:grid-cols-3 gap-x-3 sm:gap-x-8 gap-y-6 sm:gap-y-8 sm:px-5">{g.rows.map(l => <ListCard key={l.id} list={l} />)}</div>
                         </section>
                     ))}
-                </section>
-                <CharacterMore key={`M:${current.key}`} info={info} publisher={current.publisher} known={new Set(characters.map(c => c.key))} />
+                </section></>}
+                <CharacterMore key={`M:${current.key}`} info={info} publisher={current.publisher} />
             </div>
         )
     }

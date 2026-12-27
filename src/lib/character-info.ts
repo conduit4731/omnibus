@@ -12,7 +12,7 @@ import type { Prisma } from '@prisma/client';
 
 export type CharacterFacts = {
     realName: string | null, aliases: string[], deck: string | null, description: string, firstAppearance: string | null, appearances: number,
-    powers: string[], teams: string[], creators: string[], related: { name: string, image: string | null }[],
+    powers: string[], teams: string[], creators: string[], related: { name: string, image: string | null, page?: string }[],  // page: its character here, when that has another name
 };
 /** What the userscript read from the character's page on Batcave; shown before ComicVine's facts. */
 export type CharacterGuide = { at: number, description: string, realName: string | null, firstAppearance: string | null, powers: string[] };
@@ -107,6 +107,17 @@ const BATCAVE_NAMES: Record<string, string> = {
     flash: 'barryallen', greenlantern: 'haljordan', nightwing: 'dickgrayson', batgirl: 'barbaragordon', constantine: 'johnconstantine', batmanbeyond: 'terrymcginnis',
     shazam: 'billybatson', incrediblehulk: 'hulk', submariner: 'namor', msmarvel: 'kamalakhan', superboy: 'connerkent', spidergwen: 'gwenstacy',
 };
+
+/** The character with reading orders here that a ComicVine name stands for: "Dick Grayson" is Nightwing. */
+export function knownAs<C extends { name: string, publisher: string }>(name: string, publisher: string, all: C[]): C | undefined {
+    const mine = all.filter(c => c.publisher === publisher), n = normSeriesName(name);
+    return mine.find(c => c.name === name) || mine.find(c => normSeriesName(c.name) === n) || mine.find(c => BATCAVE_NAMES[normSeriesName(c.name)] === n);
+}
+
+/** Whether a character without reading orders may be looked up: only one that another character's page names. */
+export async function isRelatedCharacter(name: string): Promise<boolean> {
+    return !!name && !!(await prisma.systemSetting.findFirst({ where: { key: { startsWith: 'character_info:' }, value: { contains: `{"name":${JSON.stringify(name)},` } }, select: { key: true } }));
+}
 
 /** Which characters here still want the description of one of these Batcave cards (missing, or older than 30 days), and how
  *  many wait for a later page. Batcave lists the best known first, so the first card that fits is the right namesake. */

@@ -112,7 +112,7 @@ export function CharacterSeriesGrid({ info }: { info: CharacterInfo }) {
     )
 }
 
-export function CharacterMore({ info, publisher, known }: { info: CharacterInfo, publisher: string, known: Set<string> }) {
+export function CharacterMore({ info, publisher }: { info: CharacterInfo, publisher: string }) {
     const [allEvents, setAllEvents] = useState(false)
     const { facts, collections } = info
     const events = collections?.events || []
@@ -122,12 +122,9 @@ export function CharacterMore({ info, publisher, known }: { info: CharacterInfo,
                 <section className="space-y-4">
                     <Heading>Characters</Heading>
                     <div className="flex flex-wrap gap-2">
-                        {facts.related.map(r => {
-                            const body = <><CharacterFace name={r.name} image={r.image} /><span className="text-sm font-medium">{r.name}</span></>
-                            return known.has(`${publisher}:${r.name}`)
-                                ? <Link key={r.name} href={`/characters?c=${encodeURIComponent(`${publisher}:${r.name}`)}`} className={CHARACTER_CHIP}>{body}</Link>
-                                : <div key={r.name} className="flex items-center gap-3 pl-1 pr-4 py-1 rounded-2xl border border-border bg-card/60">{body}</div>
-                        })}
+                        {facts.related.map(r => (
+                            <Link key={r.name} href={`/characters?c=${encodeURIComponent(`${publisher}:${r.page || r.name}`)}`} prefetch={false} className={CHARACTER_CHIP}><CharacterFace name={r.name} image={r.image} /><span className="text-sm font-medium">{r.name}</span></Link>
+                        ))}
                     </div>
                 </section>
             )}
