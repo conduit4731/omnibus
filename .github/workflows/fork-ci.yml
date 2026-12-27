@@ -17,6 +17,7 @@ jobs:
           node-version: '26'  # same as the Docker image (node:26-slim)
           cache: npm
       - run: npm ci --legacy-peer-deps
+        env: { ONNXRUNTIME_NODE_INSTALL_CUDA: skip }  # no GPU libraries for the panel detection
       - run: npx prisma generate
       - run: npx tsc --noEmit
       - run: npx vitest run

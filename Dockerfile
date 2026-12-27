@@ -15,13 +15,13 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
 
 WORKDIR /app
 COPY package.json package-lock.json ./
+# Fork: onnxruntime-node (src/lib/panel-ai.ts) would download its GPU libraries
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN npm ci --legacy-peer-deps
 
 COPY . .
 
 RUN npx prisma generate
-# Fork: WebAssembly of onnxruntime-web for the reader's speech-bubble detection (src/workers/bubble-worker.ts)
-RUN mkdir -p public/ort && cp node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.wasm node_modules/onnxruntime-web/dist/ort-wasm-simd-threaded.mjs public/ort/
 RUN npm run build
 
 USER root
@@ -40,6 +40,8 @@ RUN cd .next/standalone && node -e "const fs=require('fs');const p=JSON.parse(fs
 # nodemailer pinned to match package-lock (was @latest, which is how the image drifted from the
 # lockfile and carried untested versions — the CVE-2026-39244 scan surfaced that gap).
 RUN cd .next/standalone && npm install picomatch@4.0.4 brace-expansion@5.0.12 nodemailer@10.3.1 uuid@11.1.1 --no-save --omit=dev --legacy-peer-deps --force
+# Fork: the panel detection's Windows and macOS libraries (~170 MB) have no use in this image
+RUN rm -rf .next/standalone/node_modules/onnxruntime-node/bin/*/win32 .next/standalone/node_modules/onnxruntime-node/bin/*/darwin
 
 # --- Stage 2: Final Production Image ---
 FROM node:26-slim AS runner

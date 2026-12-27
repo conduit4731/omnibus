@@ -5,9 +5,9 @@ import { useSearchParams, useRouter } from "next/navigation"
 import localforage from "localforage"
 import {
   ChevronLeft, ChevronRight, Loader2, Maximize, Minimize, Check,
-  Settings as SettingsIcon, ScanSearch
+  Settings as SettingsIcon, PanelsTopLeft
 } from "lucide-react"
-import { GuidedSettingsSection, GuidedView, useGuidedSettings } from "@/components/guided-view"
+import { PanelView } from "@/components/panel-view"
 import { useToast } from "@/components/ui/use-toast"
 import { readerHref, nextInList } from "@/lib/reading-list-nav"
 import type { SeriesReply } from '@/types/api/series';
@@ -151,12 +151,11 @@ function ReaderContent() {
   const nextIssueHref = (n: { path: string, series: string }) =>
     `/reader?path=${encodeURIComponent(n.path)}&series=${encodeURIComponent(n.series)}${listId ? `&list=${encodeURIComponent(listId)}` : ''}`;
 
-  // Fork: guided view (panel by panel), remembered per browser; enterAtEnd = came back from the next page
-  const [guided, setGuided] = useState(false);
-  const [guidedFromEnd, setGuidedFromEnd] = useState(false);
-  const [guidedSettings, setGuidedSettings] = useGuidedSettings();
-  useEffect(() => { try { setGuided(localStorage.getItem('omnibus-guided') === '1') } catch { /* private mode */ } }, []);
-  const toggleGuided = () => setGuided(g => { try { localStorage.setItem('omnibus-guided', g ? '0' : '1') } catch { /* private mode */ } return !g });
+  // Fork: panel view (panel by panel), remembered per browser; fromEnd = came back from the next page
+  const [panelView, setPanelView] = useState(false);
+  const [panelsFromEnd, setPanelsFromEnd] = useState(false);
+  useEffect(() => { try { setPanelView(localStorage.getItem('omnibus-panels') === '1') } catch { /* private mode */ } }, []);
+  const togglePanelView = () => { const on = !panelView; setPanelsFromEnd(false); setPanelView(on); try { localStorage.setItem('omnibus-panels', on ? '1' : '0') } catch { /* private mode */ } };
 
   // Per-series reader preferences: seriesId identifies the series; prefsLoaded gates saving until the
   // saved prefs have been fetched + merged, so we never overwrite them with defaults on first load.
@@ -359,6 +358,7 @@ function ReaderContent() {
     // Dynamic fallback to the API route with cropping setting
     return `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}`;
   }, [pageUrls, filePath, settings.cropMargins]);
+  const getPanelsUrl = (pageName: string) => `/api/reader/panels?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}&rtl=${settings.readingMode === 'rtl'}`;
 
   useEffect(() => {
       if (!pages.length || !filePath) return;
@@ -603,7 +603,7 @@ function ReaderContent() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (guided && settings.readingMode !== 'webtoon' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return;  // panel by panel: GuidedView
+      if (panelView && settings.readingMode !== 'webtoon' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return;  // PanelView turns
       if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') prevPage(); else nextPage(); }
       if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') nextPage(); else prevPage(); }
       if (e.key === 'Escape') { if (settingsOpen) { setSettingsOpen(false); return; } if (tocOpen) { setTocOpen(false); return; } if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
@@ -615,7 +615,7 @@ function ReaderContent() {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     return () => { window.removeEventListener('keydown', handleKeyDown); window.removeEventListener('keyup', handleKeyUp); };
-  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, guided, settingsOpen, tocOpen]);
+  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, panelView, settingsOpen, tocOpen]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
       if (zoomLevel === 100) return;
@@ -734,7 +734,7 @@ function ReaderContent() {
 
         <nav className="flex flex-1 items-center justify-end gap-3 xl:gap-5 min-w-0">
             <ToolBtn icon={<Check strokeWidth={3} />} label="Read" active={isMarkedRead} onClick={toggleReadStatus} />
-            {!isWeb && <ToolBtn icon={<ScanSearch />} label="Panels" active={guided} onClick={toggleGuided} title={guided ? "Panel-Ansicht aus" : "Panel-Ansicht: Panel für Panel lesen"} />}
+            {!isWeb && <ToolBtn icon={<PanelsTopLeft />} label="Panels" active={panelView} onClick={togglePanelView} title={panelView ? "Panel-Ansicht aus" : "Panel für Panel lesen (KI)"} />}
             <ToolBtn icon={isFullscreen ? <Minimize /> : <Maximize />} onClick={toggleFullscreen} title="Fullscreen" className="hidden sm:flex" />
             <ToolBtn icon={<SettingsIcon />} label="Settings" onClick={() => setSettingsOpen(true)} />
         </nav>
@@ -787,19 +787,19 @@ function ReaderContent() {
                   </div>
               )}
           </div>
-      ) : guided ? (
-          <GuidedView
-              key={`${pages[currentIndex]}|${guidedSettings.mode}|${guidedSettings.fullPage}`}  // fresh state per page (and when the steps' settings change)
-              settings={guidedSettings}
+      ) : panelView ? (
+          <PanelView
+              key={getPanelsUrl(pages[currentIndex])}  // fresh state per page
               src={getPageUrl(pages[currentIndex])}
-              nextSrc={currentIndex + 1 < pages.length ? getPageUrl(pages[currentIndex + 1]) : undefined}
+              panelsUrl={getPanelsUrl(pages[currentIndex])}
+              nextPanelsUrls={pages.slice(currentIndex + 1, currentIndex + 3).map(getPanelsUrl)}
               rtl={settings.readingMode === 'rtl'}
-              enterAtEnd={guidedFromEnd}
+              enterAtEnd={panelsFromEnd}
               imgStyle={filter ? { filter } : undefined}
               onToggleUI={() => setShowUI(v => !v)}
               // one page per step, also in double-page layout; past the last page nextPage() opens the next issue
-              onNextPage={() => { setGuidedFromEnd(false); if (currentIndex < pages.length - 1) setCurrentIndex(currentIndex + 1); else nextPage(); }}
-              onPrevPage={() => { if (currentIndex > 0) { setGuidedFromEnd(true); setCurrentIndex(currentIndex - 1); } }}
+              onNextPage={() => { setPanelsFromEnd(false); if (currentIndex < pages.length - 1) setCurrentIndex(currentIndex + 1); else nextPage(); }}
+              onPrevPage={() => { if (currentIndex > 0) { setPanelsFromEnd(true); setCurrentIndex(currentIndex - 1); } }}
           />
       ) : (
           <div
@@ -903,11 +903,6 @@ function ReaderContent() {
                           </div>
                       </div>
                       <Seg label="Auto-Crop Margins" value={settings.cropMargins ? 'on' : 'off'} onChange={v => set('cropMargins', v === 'on')} options={[['on', 'On'], ['off', 'Off']]} />
-                      {!isWeb && (
-                          <div className="dark text-foreground font-normal">
-                              <GuidedSettingsSection value={guidedSettings} onChange={setGuidedSettings} />
-                          </div>
-                      )}
                   </div>
               </aside>
           </>
