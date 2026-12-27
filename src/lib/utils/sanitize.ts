@@ -38,10 +38,17 @@ export function sanitizeDescription(html: string | null | undefined, wikiBase?: 
 
     return sanitizeHtml(html, {
         allowedTags: [
-            'b', 'i', 'em', 'strong', 'a', 'p', 'br', 'ul', 'ol', 'li', 'h2', 'h3', 'blockquote'
+            'b', 'i', 'em', 'strong', 'a', 'p', 'br', 'ul', 'ol', 'li', 'h2', 'h3', 'h4', 'blockquote',
+            // Fork: ComicVine lists storylines, collected editions and cover artists in tables; without these tags
+            // their cells ran together into one unreadable word
+            'table', 'thead', 'tbody', 'tr', 'th', 'td'
         ],
+        // Fork: the empty headings and paragraphs its editor leaves behind
+        exclusiveFilter: frame => /^(?:p|h[234])$/.test(frame.tag) && !frame.text.trim(),
         allowedAttributes: {
-            'a': ['href', 'target', 'rel']
+            'a': ['href', 'target', 'rel'],
+            'th': ['colspan', 'rowspan'],
+            'td': ['colspan', 'rowspan']
         },
         allowedSchemes: ['http', 'https', 'mailto'],
         // Forces security best practices for all links, and resolves provider-relative hrefs

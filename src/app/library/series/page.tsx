@@ -22,7 +22,7 @@ import {
 import Link from "next/link"
 import { Badge } from "@/components/ui/badge"
 import { PageTabs } from "@/components/page-tabs"
-import { COVER_TILES, IssueTile, RatingBox, SeriesDescription, type RelatedSeries } from "@/components/series-batcave"
+import { COVER_TILES, IssueTile, RatingBox, SeriesDescription, shownGenres, type RelatedSeries } from "@/components/series-batcave"
 import { SIDE_BUTTON, SIDE_BUTTONS, SIDE_CARD, SIDE_ICON, SIDE_LABEL, SIDE_PAGE, SideFacts } from "@/components/side-column"
 import { useStoredView } from "@/components/list-cards"
 import { useToast } from "@/components/ui/use-toast"
@@ -1445,7 +1445,7 @@ function SeriesContent() {
 
           <div className="min-w-0 lg:col-start-2">
             <PageTabs value={tab} onValueChange={v => pickTab(v as typeof tab)} tabs={[{ value: 'description', label: 'Description', content: (
-              <SeriesDescription description={seriesInfo.description} issue={activeIssue} genres={seriesInfo.genres || []} characters={seriesLists.characters.length ? seriesLists.characters : characters}
+              <SeriesDescription description={seriesInfo.description} issue={activeIssue} genres={shownGenres(seriesInfo.genres || [], seriesInfo.metadataSource)} characters={seriesLists.characters.length ? seriesLists.characters : characters}
                   publisher={seriesInfo.publisher} lists={seriesLists.lists} related={seriesLists.related} storyArcs={storyArcs} teams={teams} locations={locations} />
             ) }, { value: 'issues', label: `Issues (${downloadedIssues.length + missingIssues.length})`, content: (<>
               {/* --- UNMATCHED FILES WARNING & RESOLUTION --- */}

@@ -17,6 +17,11 @@ describe('Utility: HTML Sanitizer', () => {
         expect(sanitizeDescription(input)).toBe(expectedOutput);
     });
 
+    it('keeps tables readable and drops empty headings, without letting attributes through', () => {
+        const input = '<h3> </h3><table onclick="x()" data-max-width="true"><tbody><tr><th scope="col">Writer</th><td colspan="2" style="x">James Tynion IV</td></tr></tbody></table><p>\u00a0</p>';
+        expect(sanitizeDescription(input)).toBe('<table><tbody><tr><th>Writer</th><td colspan="2">James Tynion IV</td></tr></tbody></table>');
+    });
+
     it('should completely strip dangerous tags like script, iframe, and object', () => {
         const input = '<p>Safe Text</p><script>alert("XSS")</script><iframe src="bad.html"></iframe>';
         expect(sanitizeDescription(input)).toBe('<p>Safe Text</p>');

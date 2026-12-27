@@ -45,6 +45,25 @@ function Chips({ title, field, values }: { title: string, field: string, values:
     )
 }
 
+// ComicVine calls everything a "concept": events, imprints, awards, "Boxing", "Silent Issue". Only these are genres.
+const CV_GENRES = new Set(['super-hero', 'superhero', 'science fiction', 'horror', 'fantasy', 'action', 'adventure', 'crime', 'humor', 'comedy', 'black comedy', 'war', 'western',
+    'historical', 'romance', 'espionage', 'mystery', 'thriller', 'drama', 'martial arts', 'supernatural', 'sword and sorcery', 'alternate reality', 'time travel', 'anthology', 'adult'])
+/** The genres to show: other providers' lists are genres already. */
+export const shownGenres = (genres: string[], source: string) => source === 'COMICVINE' ? genres.filter(g => CV_GENRES.has(g.toLowerCase())) : genres
+
+const LONG = 2500  // characters of HTML
+/** A provider's text; a long one (whole wiki pages with tables) starts folded. Tables scroll sideways on a phone. */
+function Prose({ html, className }: { html: string, className?: string }) {
+    const [full, setFull] = useState(false)
+    const folded = html.length > LONG && !full
+    return (
+        <div className="space-y-3">
+            <div className={cn("prose dark:prose-invert max-w-none break-words [&_table]:block [&_table]:overflow-x-auto [&_table]:text-sm [&_th]:whitespace-nowrap [&_td]:min-w-20", className, folded && "max-h-72 overflow-hidden [mask-image:linear-gradient(#000_65%,transparent)]")} dangerouslySetInnerHTML={{ __html: html }} />
+            {html.length > LONG && <button type="button" aria-expanded={full} onClick={() => setFull(f => !f)} className="text-sm font-bold text-primary hover:underline">{full ? "Show less" : "Read more"}</button>}
+        </div>
+    )
+}
+
 /** Synopsis, genres, characters, collections, related series: Batcave's Description tab. `issue` = the selected issue's own synopsis. */
 export function SeriesDescription({ description, issue, genres, characters, publisher, lists, related, storyArcs, teams, locations }: {
     description: string | null, issue: { name: string, description?: string | null } | null, genres: string[], characters: string[], publisher: string | null,
@@ -57,12 +76,12 @@ export function SeriesDescription({ description, issue, genres, characters, publ
     const collections = lists.filter(l => l.category !== 'Characters')
     return (
         <>
-            {description ? <div className="prose dark:prose-invert max-w-none break-words" dangerouslySetInnerHTML={{ __html: description }} />
+            {description ? <Prose key={description} html={description} />
                 : !issue?.description && <p className="italic text-muted-foreground">No synopsis available.</p>}
             {issue?.description && (
                 <section className="space-y-3">
                     <Heading>{issue.name}</Heading>
-                    <div className="prose prose-sm dark:prose-invert max-w-none break-words" dangerouslySetInnerHTML={{ __html: issue.description }} />
+                    <Prose key={issue.description} html={issue.description} className="prose-sm" />
                 </section>
             )}
             {genres.length > 0 && <div className="flex flex-wrap gap-2 border-y border-border py-4">{genres.slice(0, 8).map(g => <span key={g} className="text-sm px-3 py-1 rounded-full bg-muted">{g}</span>)}</div>}
