@@ -51,7 +51,7 @@ export async function GET(request: Request) {
 
         const stat = await fs.promises.stat(filePath).catch(() => null);
         if (!stat) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
-        const key = crypto.createHash('md5').update(`v2-${filePath}-${page}-${crop}-${rtl}-${stat.mtimeMs}`).digest('hex');
+        const key = crypto.createHash('md5').update(`v3-${filePath}-${page}-${crop}-${rtl}-${stat.mtimeMs}`).digest('hex');
         const cacheFile = path.join(PANELS_DIR, `${key}.json`);
         const cached = await fs.promises.readFile(cacheFile, 'utf8').then(JSON.parse).catch(() => null);
         if (cached) return NextResponse.json({ steps: cached });

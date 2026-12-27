@@ -1,5 +1,5 @@
-// Fork only: the reader's panel view — the whole page first, then each panel, its bubbles and captions one by one and
-// the panel again; past the last step comes the next page, back from the first one the previous page's last step. The
+// Fork only: the reader's panel view — the whole page first, then each panel and, where the lettering is still
+// small on this screen, its bubbles and captions one by one; past the last step comes the next page, back from the first one the previous page's last step. The
 // steps come from AI models on the server (/api/reader/panels, src/lib/panel-ai.ts), asked for this page and the next two only.
 "use client"
 
@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import type { Step } from "@/lib/panel-ai"
 
 const FULL: Step = { x: 0, y: 0, w: 1, h: 1 }
+const READABLE = 1100  // px: with the page this tall its lettering is about 9 px high, no need to zoom into the bubbles
 const TEXT_ZOOM = 3  // a short "No!" is not blown up beyond this many times the whole page's size
 const cache = new Map<string, Promise<Step[] | null>>()  // null: detection failed
 
@@ -67,12 +68,24 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
     }, [])
 
     const steps = [FULL, ...(found ?? [])]
+    // How far the page is enlarged for a step: fitted into the screen, with some of the art around it
+    const pageScale = natural ? Math.min(box.w / natural.w, box.h / natural.h) : 0
+    const scaleOf = (s: Step) => !natural ? 0 : Math.min(box.w / (s.w * natural.w), box.h / (s.h * natural.h)) * (s === FULL ? 1 : s.text ? 0.85 : 0.95)
+    // The steps this screen needs: a scene's texts only while the scene alone does not make them readable
+    const shown: number[] = []
+    let readable = false
+    steps.forEach((s, i) => {
+        if (!s.text) readable = !!natural && scaleOf(s) * natural.h >= READABLE
+        if (s.text !== 'scene' || !readable) shown.push(i)
+    })
+    const at = shown.findLastIndex(i => i <= step)  // a text that is not needed (any more, after turning the phone): its scene
+    const following = shown[at + 1], before = shown[at - 1]
     const next = useCallback(() => {
         if (found === undefined) setWaiting(true)
-        else if (step < steps.length - 1) { setMoved(true); setStep(step + 1) }
+        else if (following !== undefined) { setMoved(true); setStep(following) }
         else onNextPage()
-    }, [found, step, steps.length, onNextPage])
-    const prev = useCallback(() => { if (step > 0) { setMoved(true); setStep(step - 1) } else onPrevPage() }, [step, onPrevPage])
+    }, [found, following, onNextPage])
+    const prev = useCallback(() => { if (before !== undefined) { setMoved(true); setStep(before) } else onPrevPage() }, [before, onPrevPage])
     useEffect(() => { if (waiting && found !== undefined) { setWaiting(false); next() } }, [waiting, found, next])
 
     useEffect(() => {
@@ -87,19 +100,18 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
 
     const touch = useRef<{ x: number, y: number } | null>(null)
 
-    // Fit the current step into the screen, centred, with some of the art around it
-    const current = steps[Math.min(step, steps.length - 1)]
+    // The current step, centred
+    const current = steps[shown[at]]
     let transform = 'none', frame: React.CSSProperties | null = null
     if (natural && box.w && box.h) {
-        const pw = current.w * natural.w, ph = current.h * natural.h, fit = current === FULL ? 1 : current.text ? 0.85 : 0.95
-        const page = Math.min(box.w / natural.w, box.h / natural.h)
-        const s = Math.min(box.w * fit / pw, box.h * fit / ph, current.text ? page * TEXT_ZOOM : Infinity)
+        const pw = current.w * natural.w, ph = current.h * natural.h
+        const s = Math.min(scaleOf(current), current.text ? pageScale * TEXT_ZOOM : Infinity)
         const tx = box.w / 2 - (current.x * natural.w + pw / 2) * s, ty = box.h / 2 - (current.y * natural.h + ph / 2) * s
         transform = `translate(${tx}px, ${ty}px) scale(${s})`
         frame = { left: tx + current.x * natural.w * s, top: ty + current.y * natural.h * s, width: pw * s, height: ph * s }
     }
     const label = waiting ? 'Panels werden gesucht…' : found === null ? 'Panel-Erkennung nicht erreichbar'
-        : found && (step === 0 ? `Seite · ${found.length} Schritte` : `${step}/${found.length}`)
+        : found && (at === 0 ? `Seite · ${shown.length - 1} Schritte` : `${at}/${shown.length - 1}`)
 
     return (
         <div ref={boxRef} className="relative w-full h-full overflow-hidden z-10"

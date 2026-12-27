@@ -1,5 +1,5 @@
 // Fork only: works out how the reader's panel view (src/components/panel-view.tsx) walks through a comic page, on the
-// server: each panel, the texts in it one by one, the panel again. Three small models in <config>/models: a YOLOv8-nano
+// server: each panel, then the texts in it one by one. Three small models in <config>/models: a YOLOv8-nano
 // panel detector (AGPL-3.0) and a reading-order classifier (MIT) from huggingface.co/cedarrapidsboy/inkwell-panel-models,
 // and detector-v4-s_int8 (Apache-2.0) from huggingface.co/ogkalu/comic-text-and-bubble-detector for speech bubbles,
 // caption boxes of any colour and shouts without a bubble. Loaded with the first page, freed after IDLE_MS without one.
@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import { CONFIG_DIR } from '@/lib/utils/paths';
 
 export type Rect = { x: number; y: number; w: number; h: number };  // fractions of the page, 0..1
-export type Step = Rect & { text?: true };  // text: a bubble or caption, else a scene
+export type Step = Rect & { text?: 'scene' | 'loose' };  // a bubble or caption: of the scene before it, or outside every panel
 type Scored = Rect & { score: number };
 
 const SIZE = 640, CONF = 0.4, IOU = 0.45, BUBBLE_CONF = 0.35, FREE_TEXT_CONF = 0.45, IDLE_MS = 10 * 60_000;
@@ -96,13 +96,13 @@ export function sceneTexts(panels: Rect[], texts: Rect[]): { scenes: Rect[]; ins
     return { scenes: [...panels, ...joinTouching(loose)], inside };
 }
 
-/** The walk through the page: scene, its texts, the scene again. scenes in reading order. */
+/** The walk through the page: each scene, then its texts. scenes in reading order. */
 export function readingSteps(scenes: Rect[], panels: Rect[], inside: Map<Rect, Rect[]>, rtl: boolean): Step[] {
     return scenes.flatMap((s): Step[] => {
-        if (!panels.includes(s)) return [{ ...s, text: true }];
+        if (!panels.includes(s)) return [{ ...s, text: 'loose' }];
         // A text that nearly fills its panel is readable there already
         const texts = orderTexts(joinTouching(inside.get(s) || []), rtl).filter(t => t.w < 0.7 * s.w || t.h < 0.7 * s.h);
-        return texts.length ? [s, ...texts.map(t => ({ ...t, text: true as const })), s] : [s];
+        return [s, ...texts.map(t => ({ ...t, text: 'scene' as const }))];
     });
 }
 

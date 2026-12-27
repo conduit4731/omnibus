@@ -28,6 +28,23 @@ describe('PanelView', () => {
         next(); expect(cb.onNextPage).toHaveBeenCalledTimes(1);
     });
 
+    it('zooms into the texts of a scene only while the scene alone leaves them too small; loose texts always', async () => {
+        // A phone, 390 × 800, and a page of 1000 × 1500: the wide scene shows it 556 px tall, the narrow one 1389 px
+        vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(390);
+        vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800);
+        const text = (kind: string) => ({ x: 0.1, y: 0.1, w: 0.1, h: 0.05, text: kind });
+        const page = [{ x: 0, y: 0, w: 1, h: 0.5 }, text('scene'), { x: 0, y: 0.5, w: 0.4, h: 0.3 }, text('scene'), text('loose')];
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ steps: page }) }));
+        const cb = view();
+        const img = document.querySelector('img')!;
+        Object.defineProperties(img, { naturalWidth: { value: 1000 }, naturalHeight: { value: 1500 } });
+        fireEvent.load(img);
+        await screen.findByText('Seite · 4 Schritte');
+        for (const label of ['1/4', '2/4', '3/4', '4/4']) { next(); expect(screen.getByText(label)).toBeTruthy(); }
+        next(); expect(cb.onNextPage).toHaveBeenCalledTimes(1);
+        vi.restoreAllMocks();
+    });
+
     it('waits for the panels when "next" comes first, instead of skipping the page', async () => {
         let answer!: (r: unknown) => void;
         vi.stubGlobal('fetch', vi.fn(() => new Promise(r => { answer = r; })));

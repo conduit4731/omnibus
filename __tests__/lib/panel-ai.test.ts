@@ -48,12 +48,12 @@ describe('texts of a page', () => {
         expect(orderTexts([c, a, b], true)).toEqual([b, a, c]);
     });
 
-    it('walks scene, texts, scene; a text outside every panel is a step, one in an inset belongs to the inset', () => {
+    it('walks scene by scene, each with its texts; a text outside every panel is a step, one in an inset belongs to the inset', () => {
         const big = r(0, 0, 1, 0.5), inset = r(0.6, 0.1, 0.3, 0.3), silent = r(0, 0.5, 0.5, 0.3);
         const one = r(0.1, 0.1, 0.1, 0.05), two = r(0.65, 0.15, 0.1, 0.05), loose = r(0.7, 0.9, 0.1, 0.05);
         const panels = [big, inset, silent], { scenes, inside } = sceneTexts(panels, [two, one, loose]);
         expect(scenes).toEqual([big, inset, silent, loose]);
-        const text = (t: object) => ({ ...t, text: true });
-        expect(readingSteps(scenes, panels, inside, false)).toEqual([big, text(one), big, inset, text(two), inset, silent, text(loose)]);
+        const text = (t: object) => ({ ...t, text: 'scene' });
+        expect(readingSteps(scenes, panels, inside, false)).toEqual([big, text(one), inset, text(two), silent, { ...loose, text: 'loose' }]);
     });
 });
