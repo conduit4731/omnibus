@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PanelView } from '@/components/panel-view';
 
-const panels = [{ x: 0, y: 0, w: 1, h: 0.5 }, { x: 0, y: 0.5, w: 1, h: 0.5 }];
+const steps = [{ x: 0, y: 0, w: 1, h: 0.5 }, { x: 0, y: 0.5, w: 1, h: 0.5 }];
 let n = 0;
 const view = (props = {}) => {
     const cb = { onNextPage: vi.fn(), onPrevPage: vi.fn(), onToggleUI: vi.fn() };
@@ -17,10 +17,10 @@ describe('PanelView', () => {
     afterEach(cleanup);
 
     it('shows the page, then each panel, then turns the page; asks for the next page ahead', async () => {
-        const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ panels }) });
+        const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ steps }) });
         vi.stubGlobal('fetch', fetchMock);
         const cb = view();
-        await screen.findByText('Seite · 2 Panels');
+        await screen.findByText('Seite · 2 Schritte');
         expect(fetchMock).toHaveBeenCalledWith(`/next-${n}`);
         next(); expect(screen.getByText('1/2')).toBeTruthy();
         next(); expect(screen.getByText('2/2')).toBeTruthy();
@@ -34,13 +34,13 @@ describe('PanelView', () => {
         const cb = view({ nextPanelsUrls: [] });
         next();
         expect(screen.getByText('Panels werden gesucht…')).toBeTruthy();
-        await act(async () => { answer({ ok: true, json: async () => ({ panels }) }); });
+        await act(async () => { answer({ ok: true, json: async () => ({ steps }) }); });
         await screen.findByText('1/2');
         expect(cb.onNextPage).not.toHaveBeenCalled();
     });
 
     it('starts on the last panel when coming back, and still turns pages when detection fails', async () => {
-        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ panels }) }));
+        vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ steps }) }));
         view({ enterAtEnd: true });
         await screen.findByText('2/2');
         cleanup();

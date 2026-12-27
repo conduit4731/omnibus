@@ -1,18 +1,19 @@
-// Fork only: the reader's panel view — the whole page first, then panel by panel; past the last panel comes the next
-// page, back from the first step the previous page's last panel. The panels come from an AI model on the server
-// (/api/reader/panels, src/lib/panel-ai.ts), asked for this page and the next two only.
+// Fork only: the reader's panel view — the whole page first, then each panel, its bubbles and captions one by one and
+// the panel again; past the last step comes the next page, back from the first one the previous page's last step. The
+// steps come from AI models on the server (/api/reader/panels, src/lib/panel-ai.ts), asked for this page and the next two only.
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { Rect } from "@/lib/panel-ai"
+import type { Step } from "@/lib/panel-ai"
 
-const FULL: Rect = { x: 0, y: 0, w: 1, h: 1 }
-const cache = new Map<string, Promise<Rect[] | null>>()  // null: detection failed
+const FULL: Step = { x: 0, y: 0, w: 1, h: 1 }
+const TEXT_ZOOM = 3  // a short "No!" is not blown up beyond this many times the whole page's size
+const cache = new Map<string, Promise<Step[] | null>>()  // null: detection failed
 
-function panelsOf(url: string): Promise<Rect[] | null> {
+function stepsOf(url: string): Promise<Step[] | null> {
     let p = cache.get(url)
     if (!p) {
-        p = fetch(url).then(async r => r.ok ? (await r.json()).panels as Rect[] : null).catch(() => null)
+        p = fetch(url).then(async r => r.ok ? (await r.json()).steps as Step[] : null).catch(() => null)
         cache.set(url, p)
         p.then(r => { if (!r) cache.delete(url) })  // try again when the page is opened again
     }
@@ -24,7 +25,7 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
     panelsUrl: string
     nextPanelsUrls: string[]       // the pages after this one, worked out in the background
     rtl: boolean
-    enterAtEnd: boolean            // came back from the next page: start on the last panel
+    enterAtEnd: boolean            // came back from the next page: start on its last step
     onNextPage: () => void
     onPrevPage: () => void
     onToggleUI: () => void
@@ -32,21 +33,21 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
 }) {
     const boxRef = useRef<HTMLDivElement>(null)
     const imgRef = useRef<HTMLImageElement>(null)
-    const [panels, setPanels] = useState<Rect[] | null | undefined>(undefined)  // undefined: still looking, null: failed
+    const [found, setFound] = useState<Step[] | null | undefined>(undefined)  // undefined: still looking, null: failed
     const [step, setStep] = useState(0)
     const [moved, setMoved] = useState(false)      // a page appears in place; only steps the reader takes are animated
-    const [waiting, setWaiting] = useState(false)  // "next" was pressed before the panels were there
+    const [waiting, setWaiting] = useState(false)  // "next" was pressed before the steps were there
     const [natural, setNatural] = useState<{ w: number, h: number } | null>(null)
     const [box, setBox] = useState({ w: 0, h: 0 })
 
     // One mounted view per page (key = page), so this runs once
     useEffect(() => {
         let gone = false
-        panelsOf(panelsUrl).then(found => {
+        stepsOf(panelsUrl).then(list => {
             if (gone) return
-            setPanels(found)
-            if (enterAtEnd) setStep(found?.length ?? 0)
-            nextPanelsUrls.forEach(panelsOf)
+            setFound(list)
+            if (enterAtEnd) setStep(list?.length ?? 0)
+            nextPanelsUrls.forEach(stepsOf)
         })
         // A page the browser already had can finish loading before React attaches onLoad
         const img = imgRef.current
@@ -65,14 +66,14 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
         return () => ro.disconnect()
     }, [])
 
-    const steps = [FULL, ...(panels ?? [])]
+    const steps = [FULL, ...(found ?? [])]
     const next = useCallback(() => {
-        if (panels === undefined) setWaiting(true)
+        if (found === undefined) setWaiting(true)
         else if (step < steps.length - 1) { setMoved(true); setStep(step + 1) }
         else onNextPage()
-    }, [panels, step, steps.length, onNextPage])
+    }, [found, step, steps.length, onNextPage])
     const prev = useCallback(() => { if (step > 0) { setMoved(true); setStep(step - 1) } else onPrevPage() }, [step, onPrevPage])
-    useEffect(() => { if (waiting && panels !== undefined) { setWaiting(false); next() } }, [waiting, panels, next])
+    useEffect(() => { if (waiting && found !== undefined) { setWaiting(false); next() } }, [waiting, found, next])
 
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
@@ -90,14 +91,15 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
     const current = steps[Math.min(step, steps.length - 1)]
     let transform = 'none', frame: React.CSSProperties | null = null
     if (natural && box.w && box.h) {
-        const pw = current.w * natural.w, ph = current.h * natural.h, fit = current === FULL ? 1 : 0.95
-        const s = Math.min(box.w * fit / pw, box.h * fit / ph)
+        const pw = current.w * natural.w, ph = current.h * natural.h, fit = current === FULL ? 1 : current.text ? 0.85 : 0.95
+        const page = Math.min(box.w / natural.w, box.h / natural.h)
+        const s = Math.min(box.w * fit / pw, box.h * fit / ph, current.text ? page * TEXT_ZOOM : Infinity)
         const tx = box.w / 2 - (current.x * natural.w + pw / 2) * s, ty = box.h / 2 - (current.y * natural.h + ph / 2) * s
         transform = `translate(${tx}px, ${ty}px) scale(${s})`
         frame = { left: tx + current.x * natural.w * s, top: ty + current.y * natural.h * s, width: pw * s, height: ph * s }
     }
-    const label = waiting ? 'Panels werden gesucht…' : panels === null ? 'Panel-Erkennung nicht erreichbar'
-        : panels && (step === 0 ? `Seite · ${panels.length} Panels` : `${step}/${panels.length}`)
+    const label = waiting ? 'Panels werden gesucht…' : found === null ? 'Panel-Erkennung nicht erreichbar'
+        : found && (step === 0 ? `Seite · ${found.length} Schritte` : `${step}/${found.length}`)
 
     return (
         <div ref={boxRef} className="relative w-full h-full overflow-hidden z-10"
@@ -111,7 +113,7 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
             <img ref={imgRef} src={src} alt="" draggable={false} onLoad={e => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
                 className="absolute top-0 left-0 max-w-none origin-top-left motion-reduce:transition-none"
                 style={{ ...imgStyle, transform, transition: moved ? 'transform 350ms ease-out' : undefined, visibility: natural ? 'visible' : 'hidden' }} />
-            {/* the art around the current panel, dimmed */}
+            {/* the art around the current panel or text, dimmed */}
             {frame && current !== FULL && (
                 <div className="absolute pointer-events-none z-10 motion-reduce:transition-none"
                     style={{ ...frame, boxShadow: '0 0 0 200vmax rgba(0,0,0,0.6)', transition: moved ? 'all 350ms ease-out' : undefined }} />

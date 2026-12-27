@@ -1,6 +1,6 @@
 // src/app/api/reader/panels/route.ts
 //
-// Fork only: a page's panels in reading order, found by src/lib/panel-ai.ts when the reader's panel view asks for the
+// Fork only: the steps through a page (panels and their texts in reading order), found by src/lib/panel-ai.ts when the reader's panel view asks for the
 // page, and remembered as a small file per page in the cache folder.
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
@@ -13,12 +13,12 @@ import { prisma } from '@/lib/db';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { canAccessPath, getAccessibleLibraryPaths } from '@/lib/library-access';
 import { Logger } from '@/lib/logger';
-import { findPanels } from '@/lib/panel-ai';
+import { findSteps } from '@/lib/panel-ai';
 import { readArchivePage } from '@/lib/utils/archive-pages';
 import { getErrorMessage } from '@/lib/utils/error';
 import { CACHE_DIR, isPathWithinRoots } from '@/lib/utils/paths';
 
-// shortcut: never cleaned up (~300 bytes per page read), add a cleanup when the folder gets big
+// shortcut: never cleaned up (~1 KB per page read), add a cleanup when the folder gets big
 const PANELS_DIR = path.join(CACHE_DIR, 'reader_panels');
 
 async function pageImage(filePath: string, page: string, crop: boolean): Promise<Buffer | null> {
@@ -27,7 +27,7 @@ async function pageImage(filePath: string, page: string, crop: boolean): Promise
         const res = await fetch(ENGINE_URL + '/api/reader/page', {
             method: 'POST',
             headers: engineHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ path: filePath, entry: page, width: crop ? 1600 : 640, quality: 80 }),
+            body: JSON.stringify({ path: filePath, entry: page, width: crop ? 1600 : 1280, quality: 80 }),
         });
         if (res.ok) image = Buffer.from(await res.arrayBuffer());
     } catch { /* engine down: read the zip here */ }
@@ -51,18 +51,18 @@ export async function GET(request: Request) {
 
         const stat = await fs.promises.stat(filePath).catch(() => null);
         if (!stat) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
-        const key = crypto.createHash('md5').update(`v1-${filePath}-${page}-${crop}-${rtl}-${stat.mtimeMs}`).digest('hex');
+        const key = crypto.createHash('md5').update(`v2-${filePath}-${page}-${crop}-${rtl}-${stat.mtimeMs}`).digest('hex');
         const cacheFile = path.join(PANELS_DIR, `${key}.json`);
         const cached = await fs.promises.readFile(cacheFile, 'utf8').then(JSON.parse).catch(() => null);
-        if (cached) return NextResponse.json({ panels: cached });
+        if (cached) return NextResponse.json({ steps: cached });
 
         const image = await pageImage(filePath, page, crop);
         if (!image) return NextResponse.json({ error: 'Page Not Found' }, { status: 404 });
-        const panels = await findPanels(image, rtl);
+        const steps = await findSteps(image, rtl);
         await fs.promises.mkdir(PANELS_DIR, { recursive: true })
-            .then(() => fs.promises.writeFile(cacheFile, JSON.stringify(panels)))
+            .then(() => fs.promises.writeFile(cacheFile, JSON.stringify(steps)))
             .catch(e => Logger.log(`[Reader] Failed to write panel cache: ${getErrorMessage(e)}`, 'warn'));
-        return NextResponse.json({ panels });
+        return NextResponse.json({ steps });
     } catch (e) {
         Logger.log(`[Reader] Panel detection failed: ${getErrorMessage(e)}`, 'error');
         return NextResponse.json({ error: 'Panel detection failed' }, { status: 500 });
