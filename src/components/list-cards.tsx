@@ -88,7 +88,8 @@ export function OwnedBadge({ list }: { list: ListSummary }) {
     )
 }
 
-export function ListCard({ list }: { list: ListSummary }) {
+/** compact: smaller covers, for a narrow card in a scrolling row */
+export function ListCard({ list, compact }: { list: ListSummary, compact?: boolean }) {
     const readPct = list.itemCount ? Math.round(100 * list.readCount / list.itemCount) : 0
     const { ref, covers } = useListCovers(list)
     return (
@@ -96,7 +97,7 @@ export function ListCard({ list }: { list: ListSummary }) {
         <FollowStar listIds={[list.id]} name={displayName(list.name)} className="absolute right-0 top-0 z-20 bg-background/80" />
         {/* no prefetch: hundreds of cards would each ask the server for their page while scrolling */}
         <Link ref={ref} href={`/reading-lists?id=${list.id}`} prefetch={false} className="group flex flex-col items-center text-center gap-1.5 p-1 sm:p-3 rounded-xl hover:bg-muted/40 transition-colors">
-            <FannedCovers covers={covers} className="h-36 sm:h-56 mb-2 sm:mb-3" />
+            <FannedCovers covers={covers} className={compact ? "h-28 sm:h-36 mb-2 sm:mb-3" : "h-36 sm:h-56 mb-2 sm:mb-3"} />
             <h3 className="font-bold text-sm sm:text-base leading-tight line-clamp-2 break-words max-w-full">{displayName(list.name)}</h3>
             <p className="hidden sm:block text-[11px] font-bold uppercase tracking-widest text-muted-foreground">{list.publisher} · {list.era}</p>
             <p className="text-xs text-muted-foreground">{list.itemCount} issues<span className="hidden sm:inline"> · {readingTime(list.itemCount)}</span></p>

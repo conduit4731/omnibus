@@ -101,10 +101,11 @@ export default function EventsPage() {
             </div>
 
             {fresh.length > 0 && !showLines && !length && publisher === "All" && era === "All" && !query && (
-                <section className="rounded-xl border border-border p-3 sm:p-4 space-y-3">
+                <section className="rounded-xl border border-border bg-muted/70 dark:bg-black/60 p-3 sm:p-5 space-y-3">
                     <h2 className="font-bold">New &amp; Ongoing</h2>
-                    <div className="flex sm:grid sm:grid-cols-3 lg:grid-cols-6 gap-3 max-sm:overflow-x-auto">
-                        {fresh.map(l => <div key={l.id} className="max-sm:w-36 max-sm:shrink-0 min-w-0"><ListCard list={l} /></div>)}
+                    {/* pt: room for the covers' hover lift and tilt, which a scrolling row would cut off */}
+                    <div className="flex gap-3 sm:gap-5 overflow-x-auto snap-x pt-3 pb-3">
+                        {fresh.map(l => <div key={l.id} className="w-40 sm:w-52 shrink-0 snap-start"><ListCard list={l} compact /></div>)}
                     </div>
                 </section>
             )}
