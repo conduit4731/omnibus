@@ -53,9 +53,9 @@ export function dropTwins<T extends { name: string; publisher: string; itemCount
     return lists.filter(l => keep.has(l));
 }
 
-/** Issue number as both sides can compare it: "001" → "1", "23.10" → "23.1", "½" stays as is. */
+/** Issue number as both sides can compare it: "001" → "1", "23.10" → "23.1", "½" stays as is. Reading lists leave "38;", "27:", "48.cbz". */
 export function normIssueNumber(n: string | number): string {
-    const s = String(n ?? '').trim();
+    const s = String(n ?? '').trim().replace(/\.cb[rz]$/i, '').replace(/[:;,]+$/, '');
     return /^\d+(\.\d+)?$/.test(s) ? String(Number(s)) : s.toLowerCase();
 }
 
@@ -97,6 +97,12 @@ export function pickCvVolume(results: CvVolume[], title: string): CvVolume | nul
     const sorted = [...pool].sort((x, y) => (y.count_of_issues || 0) - (x.count_of_issues || 0));
     if (!sorted.length || (sorted[1] && (sorted[1].count_of_issues || 0) === (sorted[0].count_of_issues || 0))) return null;
     return sorted[0];
+}
+
+/** Batcave's series id in a pasted address: "https://batcave.biz/18141-star-wars-mara-jade.html", also with "?newsid=18141". */
+export function batcaveNewsId(url: string): number | null {
+    const m = String(url || '').trim().match(/^(?:https?:\/\/)?(?:www\.)?batcave\.biz\/(?:(\d+)-[^/?#]*\.html|(?:index\.php)?\?newsid=(\d+))/i);
+    return m ? Number(m[1] || m[2]) || null : null;
 }
 
 /** Upload file name batcave-import.sh understands: "<Series>_(<year>)_Issue_#7.cbz" / "…_Annual_#1.cbz". */

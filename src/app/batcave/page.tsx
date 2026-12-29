@@ -7,6 +7,7 @@ import Link from "next/link"
 import { Loader2, Moon, RotateCcw, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { Input } from "@/components/ui/input"
 import { seriesHref } from "@/components/series-link"
 
 type Job = { id: string; seriesId: string; series: string; seriesPath: string | null; number: string; isAnnual: boolean; status: string; message: string | null; updatedAt: string }
@@ -18,6 +19,29 @@ function ago(ms: number) {
     const m = Math.round((Date.now() - ms) / 60000)
     return m < 1 ? "gerade eben" : m < 60 ? `vor ${m} Min.` : m < 1440 ? `vor ${Math.round(m / 60)} Std.` : `vor ${Math.round(m / 1440)} Tagen`
 }
+
+/** Batcave calls the series something else: paste the address of its page there. */
+function LinkSeries({ seriesId, series, onLinked }: { seriesId: string; series: string; onLinked: () => void }) {
+    const [url, setUrl] = useState("")
+    const [error, setError] = useState<string | null>(null)
+    const save = async (e: React.FormEvent) => {
+        e.preventDefault()
+        const res = await fetch('/api/batcave/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'link', seriesId, url }) }).catch(() => null)
+        if (res?.ok) return onLinked()
+        setError((await res?.json().catch(() => null))?.error || "Omnibus ist nicht erreichbar.")
+    }
+    return (
+        <form onSubmit={save} className="space-y-1">
+            <div className="flex gap-2">
+                <Input value={url} onChange={e => { setUrl(e.target.value); setError(null) }} aria-label={`Batcave-Adresse für ${series}`} placeholder="Adresse der Serie bei Batcave einfügen" className="h-9 text-sm" />
+                <Button type="submit" size="sm" variant="outline" className="h-9" disabled={!url.trim()}>Verknüpfen</Button>
+            </div>
+            {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+        </form>
+    )
+}
+
+const SHOWN = 30  // issue chips per series; "2000 AD" alone has 700
 
 export default function BatcavePage() {
     const [data, setData] = useState<Status | null>(null)
@@ -37,7 +61,7 @@ export default function BatcavePage() {
     const workerFresh = data.workerSeen && Date.now() - data.workerSeen < 10 * 60000
     const groups = (status: string) => {
         const m = new Map<string, Job[]>()
-        for (const j of data.jobs.filter(j => j.status === status)) m.set(j.series, [...(m.get(j.series) || []), j])
+        for (const j of data.jobs) if (j.status === status) { const l = m.get(j.seriesId); if (l) l.push(j); else m.set(j.seriesId, [j]) }
         return [...m]
     }
     const issueLabel = (j: Job) => j.isAnnual ? `Annual ${j.number}` : `#${j.number}`
@@ -68,24 +92,30 @@ export default function BatcavePage() {
             {["QUEUED", "NOT_FOUND", "ERROR"].map(status => groups(status).length > 0 && (
                 <section key={status} className="space-y-3">
                     <h2 className="text-lg font-bold">{LABEL[status]}</h2>
+                    {status === "NOT_FOUND" && <p className="text-muted-foreground text-sm max-w-2xl">Heißt die Serie bei Batcave anders? Such sie dort, kopier die Adresse der Serienseite und füg sie hier ein. Omnibus merkt sich das und versucht die Hefte erneut.</p>}
                     <div className="divide-y divide-border rounded-lg border border-border">
-                        {groups(status).map(([series, jobs]) => (
-                            <div key={series} className="p-3 flex flex-col sm:flex-row sm:items-start gap-2">
+                        {groups(status).map(([seriesId, jobs]) => { const series = jobs[0].series; const message = jobs.every(j => j.message === jobs[0].message) ? jobs[0].message : null; return (
+                            <div key={seriesId} className="p-3 flex flex-col sm:flex-row sm:items-start gap-2">
                                 {jobs[0].seriesPath
                                     ? <Link href={seriesHref(jobs[0].seriesPath)} className="font-semibold sm:w-72 shrink-0 hover:text-primary">{series}</Link>
                                     : <span className="font-semibold sm:w-72 shrink-0">{series}</span>}
-                                <div className="flex flex-wrap gap-1.5 flex-1">
-                                    {jobs.map(j => (
+                                <div className="flex-1 min-w-0 space-y-2">
+                                {message && status !== 'QUEUED' && <p className="text-xs text-muted-foreground">{message}</p>}
+                                <div className="flex flex-wrap gap-1.5">
+                                    {jobs.slice(0, SHOWN).map(j => (
                                         <span key={j.id} title={j.message || undefined} className="inline-flex items-center gap-1 text-xs rounded border border-border px-1.5 py-0.5">
                                             {issueLabel(j)}
-                                            {j.message && status !== 'QUEUED' && <span className="text-muted-foreground">· {j.message}</span>}
+                                            {j.message && !message && status !== 'QUEUED' && <span className="text-muted-foreground">· {j.message}</span>}
                                             <button aria-label="Entfernen" className="text-muted-foreground hover:text-destructive" onClick={() => act('remove', [j.id])}><X className="w-3 h-3" /></button>
                                         </span>
                                     ))}
+                                    {jobs.length > SHOWN && <span className="text-xs text-muted-foreground py-0.5">und {jobs.length - SHOWN} weitere</span>}
+                                </div>
+                                {status === "NOT_FOUND" && jobs[0].seriesPath && <LinkSeries seriesId={seriesId} series={series} onLinked={load} />}
                                 </div>
                                 {status !== 'QUEUED' && <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => act('retry', jobs.map(j => j.id))}>Erneut</Button>}
                             </div>
-                        ))}
+                        ) })}
                     </div>
                 </section>
             ))}

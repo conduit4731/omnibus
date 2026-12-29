@@ -29,6 +29,21 @@ export type QueueBody = {
     batch?: QueueBody[];         // several of the above in one press ("request all shown")
 };
 
+const NEWS_MAP_KEY = 'batcave_news_map';
+
+/** Omnibus series id → Batcave series id, found by the tab or set by hand on /batcave. */
+export async function readNewsMap(): Promise<Record<string, number>> {
+    const row = await prisma.systemSetting.findUnique({ where: { key: NEWS_MAP_KEY } });
+    return row ? JSON.parse(row.value) : {};
+}
+
+export async function rememberNews(news: Record<string, unknown>) {
+    const map = await readNewsMap();
+    for (const [seriesId, newsId] of Object.entries(news)) if (Number(newsId) > 0) map[seriesId] = Number(newsId);
+    const value = JSON.stringify(map);
+    await prisma.systemSetting.upsert({ where: { key: NEWS_MAP_KEY }, update: { value }, create: { key: NEWS_MAP_KEY, value } });
+}
+
 /** ComicVine lookups one button press may spend: ComicVine allows about 200 calls per hour per resource. */
 const LOOKUPS_PER_PRESS = 40;
 type Budget = { left: number };

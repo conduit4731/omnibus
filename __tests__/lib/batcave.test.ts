@@ -1,6 +1,6 @@
 // __tests__/lib/batcave.test.ts
 import { describe, it, expect } from 'vitest';
-import { dropTwins, eventKey, normIssueNumber, sameEvent, wantedGuides, parseBatcaveTitle, pickCvVolume, pickSeries, uploadFileName } from '@/lib/batcave';
+import { dropTwins, eventKey, batcaveNewsId, normIssueNumber, sameEvent, wantedGuides, parseBatcaveTitle, pickCvVolume, pickSeries, uploadFileName } from '@/lib/batcave';
 
 describe('lib/batcave', () => {
     it('matches a Batcave event title to the reading list name', () => {
@@ -94,6 +94,14 @@ describe('lib/batcave', () => {
         expect(normIssueNumber('23.10')).toBe('23.1');
         expect(normIssueNumber(' 0 ')).toBe('0');
         expect(normIssueNumber('½')).toBe('½');
+        expect(['38;', '27:', '48.cbz', '0:'].map(normIssueNumber)).toEqual(['38', '27', '48', '0']);
+    });
+
+    it('reads the series id from a pasted Batcave address, and only from there', () => {
+        expect(batcaveNewsId(' https://batcave.biz/18141-star-wars-mara-jade.html#comments ')).toBe(18141);
+        expect(batcaveNewsId('batcave.biz/index.php?newsid=6')).toBe(6);
+        for (const bad of ['', '18141', 'https://batcave.biz/event/dc-k-o/', 'https://example.com/18141-x.html', 'https://batcave.biz/reader/18141/99'])
+            expect(batcaveNewsId(bad)).toBeNull();
     });
 
     it('builds names batcave-import.sh parses', () => {

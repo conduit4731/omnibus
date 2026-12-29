@@ -8,23 +8,17 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { validateApiKey } from '@/lib/api-auth';
 import { normIssueNumber } from '@/lib/batcave';
-import { closeDeliveredRequests } from '@/lib/batcave-queue';
+import { closeDeliveredRequests, readNewsMap, rememberNews } from '@/lib/batcave-queue';
 import { Logger } from '@/lib/logger';
 
 export const dynamic = 'force-dynamic';
 
-const NEWS_MAP_KEY = 'batcave_news_map';
 const WORKER_SEEN_KEY = 'batcave_worker_seen';  // epoch ms of the last poll, shown on /batcave
 const STATUSES = new Set(['DONE', 'NOT_FOUND', 'ERROR', 'QUEUED']);
 
 async function authorized(req: NextRequest) {
     const auth = await validateApiKey(req);
     return auth.valid && (auth.keyType === 'ADMIN_KEY' || auth.keyType === 'LEGACY_ADMIN');
-}
-
-async function newsMap(): Promise<Record<string, number>> {
-    const row = await prisma.systemSetting.findUnique({ where: { key: NEWS_MAP_KEY } });
-    return row ? JSON.parse(row.value) : {};
 }
 
 export async function GET(req: NextRequest) {
@@ -35,15 +29,22 @@ export async function GET(req: NextRequest) {
     const jobs = await prisma.batcaveJob.findMany({ where: { status: 'QUEUED' }, orderBy: { createdAt: 'asc' }, take: limit * 2 });
     const seriesIds = [...new Set(jobs.map(j => j.seriesId))];
     const series = new Map((await prisma.series.findMany({ where: { id: { in: seriesIds } }, select: { id: true, name: true, year: true } })).map(s => [s.id, s]));
-    const have = new Set((await prisma.issue.findMany({ where: { seriesId: { in: seriesIds }, status: 'DOWNLOADED' }, select: { seriesId: true, number: true, isAnnual: true } }))
-        .map(i => `${i.seriesId}|${normIssueNumber(i.number)}|${i.isAnnual}`));
-    const map = await newsMap();
+    const issues = await prisma.issue.findMany({ where: { seriesId: { in: seriesIds } }, select: { seriesId: true, number: true, isAnnual: true, status: true } });
+    // total/lowest let the tab tell a one-shot from issue 1 of 6, and a volume that starts at #100 from a new #1
+    const range = new Map<string, { total: number; lowest: number }>();
+    for (const i of issues) {
+        const r = range.get(i.seriesId) || { total: 0, lowest: Infinity }, n = Number(normIssueNumber(i.number));
+        range.set(i.seriesId, { total: r.total + 1, lowest: n > 0 ? Math.min(r.lowest, n) : r.lowest });
+    }
+    const have = new Set(issues.filter(i => i.status === 'DOWNLOADED').map(i => `${i.seriesId}|${normIssueNumber(i.number)}|${i.isAnnual}`));
+    const map = await readNewsMap();
     const out = [];
     for (const j of jobs) {
         const s = series.get(j.seriesId);
         if (!s) { await prisma.batcaveJob.update({ where: { id: j.id }, data: { status: 'ERROR', message: 'Serie in Omnibus gelöscht' } }); continue; }
-        if (have.has(`${j.seriesId}|${j.number}|${j.isAnnual}`)) { await prisma.batcaveJob.update({ where: { id: j.id }, data: { status: 'DONE', message: 'schon vorhanden' } }); continue; }
-        if (out.length < limit) out.push({ id: j.id, seriesId: j.seriesId, seriesName: s.name, year: s.year, number: j.number, isAnnual: j.isAnnual, newsId: map[j.seriesId] || null });
+        const number = normIssueNumber(j.number), r = range.get(j.seriesId);
+        if (have.has(`${j.seriesId}|${number}|${j.isAnnual}`)) { await prisma.batcaveJob.update({ where: { id: j.id }, data: { status: 'DONE', message: 'schon vorhanden' } }); continue; }
+        if (out.length < limit) out.push({ id: j.id, seriesId: j.seriesId, seriesName: s.name, year: s.year, number, isAnnual: j.isAnnual, total: r?.total ?? 0, lowest: r && Number.isFinite(r.lowest) ? r.lowest : 1, newsId: map[j.seriesId] || null });
     }
     const queued = await prisma.batcaveJob.count({ where: { status: 'QUEUED' } });
     // Requests whose issue Batcave delivered leave "Needs action" / Awaiting (the tab polls every few minutes)
@@ -58,10 +59,6 @@ export async function POST(req: NextRequest) {
         if (typeof r?.id !== 'string' || !STATUSES.has(r.status)) continue;
         await prisma.batcaveJob.update({ where: { id: r.id }, data: { status: r.status, message: typeof r.message === 'string' ? r.message.slice(0, 300) : null } }).catch(() => {});
     }
-    if (body?.news && typeof body.news === 'object') {
-        const map = await newsMap();
-        for (const [seriesId, newsId] of Object.entries(body.news)) if (Number(newsId) > 0) map[seriesId] = Number(newsId);
-        await prisma.systemSetting.upsert({ where: { key: NEWS_MAP_KEY }, update: { value: JSON.stringify(map) }, create: { key: NEWS_MAP_KEY, value: JSON.stringify(map) } });
-    }
+    if (body?.news && typeof body.news === 'object') await rememberNews(body.news);
     return NextResponse.json({ ok: true });
 }
