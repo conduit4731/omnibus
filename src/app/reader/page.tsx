@@ -930,6 +930,7 @@ function ReaderContent() {
                           {mode === 'panels' && (
                               <>
                                   <Seg label="Zoom Into" value={panelOptions.bubbles ? 'bubbles' : 'panels'} onChange={v => setPanelOption('bubbles', v === 'bubbles')} options={[['bubbles', 'Panels and Bubbles'], ['panels', 'Panels Only']]} />
+                                  <Seg label="Large Panels" value={panelOptions.big} onChange={v => setPanelOption('big', v)} options={[['fit', 'Whole'], ['large', 'Larger'], ['width', 'Full Width']]} />
                                   <Seg label="Show the Whole Page" value={panelOptions.page} onChange={v => setPanelOption('page', v)} options={[['start', 'First'], ['end', 'Last'], ['both', 'Both'], ['never', 'Never']]} />
                                   <Seg label="Covers, Ads and Credits" value={panelOptions.extras} onChange={v => setPanelOption('extras', v)} options={[['show', 'Show Once'], ['skip', 'Skip']]} />
                                   {canFix && <button type="button" onClick={fixPanels} className="w-full h-11 rounded-[10px] bg-white/[0.08] hover:bg-white/15 flex items-center justify-center gap-2"><SquarePen className="w-4 h-4" /> Fix Panels on This Page</button>}
