@@ -2,28 +2,23 @@
 "use client"
 
 import { useEffect, useMemo, useState, type ReactNode } from "react"
-import { Search, Zap } from "lucide-react"
-import { Input } from "@/components/ui/input"
-import { CHIP_ROW, Chip, ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
+import { Zap } from "lucide-react"
+import { applyFilters, FilterBar, searchItems, SortMenu, type Filter } from "@/components/filter-bar"
+import { ListCard, useStoredView, ViewToggle, type ListSummary } from "@/components/list-cards"
 import { EventTimeline } from "@/components/event-timeline"
 import { useFollowed } from "@/components/follow"
 import { dropTwins, sameEvent } from "@/lib/batcave"
 
 // Batcave's buckets: how long reading the whole event takes
-const LENGTHS = [
-    { label: "An evening", test: (n: number) => n <= 12 },
-    { label: "A few nights", test: (n: number) => n > 12 && n <= 40 },
-    { label: "A month", test: (n: number) => n > 40 && n <= 150 },
-    { label: "The big ones", test: (n: number) => n > 150 },
-]
+const LENGTHS: [string, number][] = [["An evening", 12], ["A few nights", 40], ["A month", 150], ["The big ones", Infinity]]
+const lengthOf = (l: ListSummary) => LENGTHS.find(([, max]) => l.itemCount <= max)![0]
 
 const VIEWS = ["cards", "timeline"] as const
+const SORTS = [["size", "Biggest first"], ["era", "Chronological"], ["name", "A–Z"]] as const
+const byName = (a: ListSummary, b: ListSummary) => a.name.localeCompare(b.name)
+const ORDER = { size: (a: ListSummary, b: ListSummary) => b.itemCount - a.itemCount, era: (a: ListSummary, b: ListSummary) => a.eraStart - b.eraStart || byName(a, b), name: byName }
 
-const INTRO = {
-    events: "Crossovers jump between series. Here they are in reading order. Pick one, press Start, and Omnibus keeps track of what comes next.",
-    lines: "Relaunches, universes, imprints and author runs, each in one reading order.",
-    other: "Your own and imported lists, teams, creator runs and whole-publisher reading orders.",
-}
+const KINDS = ["Crossovers", "Lines & Universes", "Other Lists"]
 
 /** A scrolling row of small cards on a darker ground. */
 function Row({ title, lists }: { title: string, lists: ListSummary[] }) {
@@ -43,11 +38,11 @@ export function EventsOverview({ lists: all, action }: { lists: ListSummary[], a
     const followed = useFollowed()
     // Batcave's "New & Ongoing" and "Lines & Universes" (names), brought by the userscript's daily sync
     const [catalog, setCatalog] = useState<{ fresh: string[], lines: string[] }>({ fresh: [], lines: [] })
-    const [group, setGroup] = useState<keyof typeof INTRO>("events")
+    const [kind, setKind] = useState<string | null>(null)
+    const [publisher, setPublisher] = useState<string | null>(null)
+    const [era, setEra] = useState<string | null>(null)
     const [length, setLength] = useState<string | null>(null)
-    const [publisher, setPublisher] = useState("All")
-    const [era, setEra] = useState("All")
-    const [sort, setSort] = useState<"size" | "era" | "name">("size")
+    const [sort, setSort] = useState<keyof typeof ORDER>("size")
     const [query, setQuery] = useState("")
     // Cards or the chronological timeline; remembered per browser
     const [view, pickView] = useStoredView("omnibus-events-view", VIEWS)
@@ -63,35 +58,23 @@ export function EventsOverview({ lists: all, action }: { lists: ListSummary[], a
         fetch('/api/batcave/events').then(r => r.ok ? r.json() : null).then(c => c && setCatalog(c)).catch(() => {})
     }, [])
 
-    const lists = useMemo(() => dropTwins(all.filter(l => l.category === 'Events')), [all])
-    // Relaunches, universes and author runs are no crossovers: they have their own chip
-    const [crossovers, lines] = useMemo(() => {
-        const isLine = (l: ListSummary) => catalog.lines.some(n => sameEvent(n, l.name))
-        return [lists.filter(l => !isLine(l)), lists.filter(isLine)]
-    }, [lists, catalog])
     // Characters have a page of their own
-    const other = useMemo(() => all.filter(l => l.category !== 'Events' && l.category !== 'Characters'), [all])
+    const lists = useMemo(() => [...dropTwins(all.filter(l => l.category === 'Events')), ...all.filter(l => l.category !== 'Events' && l.category !== 'Characters')], [all])
     const following = useMemo(() => all.filter(l => l.category !== 'Characters' && followed?.includes(l.id)), [all, followed])
-    const fresh = useMemo(() => catalog.fresh.flatMap(n => lists.find(l => sameEvent(n, l.name)) ?? []).filter(l => !following.includes(l)), [lists, catalog, following])
-    // A search looks everywhere: nobody has to know which chip a list hides behind
-    const searching = !!query.trim()
-    const events = useMemo(() => searching ? [...lists, ...other] : { events: crossovers, lines, other }[group], [searching, lists, other, crossovers, lines, group])
-    const byPublisher = useMemo(() => {
-        const m = new Map<string, number>()
-        for (const l of events) m.set(l.publisher, (m.get(l.publisher) || 0) + 1)
-        return [...m].sort((a, b) => b[1] - a[1])
-    }, [events])
-    const eras = useMemo(() => [...new Map(events.filter(l => publisher === "All" || l.publisher === publisher)
-        .map(l => [l.era, l.eraStart])).entries()].sort((a, b) => a[1] - b[1]).map(e => e[0]), [events, publisher])
+    const fresh = useMemo(() => catalog.fresh.flatMap(n => lists.find(l => l.category === 'Events' && sameEvent(n, l.name)) ?? []).filter(l => !following.includes(l)), [lists, catalog, following])
 
-    const shown = useMemo(() => {
-        const q = query.trim().toLowerCase()
-        const bucket = LENGTHS.find(b => b.label === length)
-        return events
-            .filter(l => (!bucket || bucket.test(l.itemCount)) && (publisher === "All" || l.publisher === publisher)
-                && (era === "All" || l.era === era) && (!q || l.name.toLowerCase().includes(q)))
-            .sort((a, b) => sort === "size" ? b.itemCount - a.itemCount : sort === "era" ? a.eraStart - b.eraStart || a.name.localeCompare(b.name) : a.name.localeCompare(b.name))
-    }, [events, length, publisher, era, sort, query])
+    // Relaunches, universes and author runs are no crossovers
+    const kinds = useMemo(() => new Map(lists.map(l => [l.id, l.category !== 'Events' ? KINDS[2] : catalog.lines.some(n => sameEvent(n, l.name)) ? KINDS[1] : KINDS[0]])), [lists, catalog])
+    const kindOf = (l: ListSummary) => kinds.get(l.id)!
+    const filters: Filter<ListSummary>[] = [
+        { key: "kind", label: "Kind", all: "All kinds", value: kind, onPick: setKind, of: kindOf, order: (a, b) => KINDS.indexOf(kindOf(a)) - KINDS.indexOf(kindOf(b)) },
+        { key: "publisher", label: "Publisher", all: "All publishers", value: publisher, onPick: setPublisher, of: l => l.publisher },
+        { key: "era", label: "Era", all: "All eras", value: era, onPick: setEra, of: l => l.era, order: (a, b) => a.eraStart - b.eraStart },
+        { key: "length", label: "Length", all: "Any length", value: length, onPick: setLength, of: lengthOf, order: (a, b) => a.itemCount - b.itemCount },
+    ]
+    const items = applyFilters(searchItems(lists, query, l => `${l.name} ${l.publisher} ${l.era}`), filters)
+    const shown = [...items.shown].sort(ORDER[sort])
+    const filtered = !!query.trim() || filters.some(f => f.value !== null)
 
     return (
         <div className="space-y-6">
@@ -100,36 +83,15 @@ export function EventsOverview({ lists: all, action }: { lists: ListSummary[], a
                 <h1 className="text-2xl sm:text-3xl font-bold flex items-center gap-2"><Zap className="w-7 h-7 text-primary" /> Comic Events</h1>
                 {action}
                 </div>
-                <p className="hidden sm:block text-muted-foreground max-w-2xl">{INTRO[group]}</p>
+                <p className="hidden sm:block text-muted-foreground max-w-2xl">Crossovers, universes and your own lists, each in reading order. Pick one, press Start, and Omnibus keeps track of what comes next.</p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-                <div className={CHIP_ROW}>
-                {LENGTHS.map(b => <Chip key={b.label} active={length === b.label} onClick={() => setLength(length === b.label ? null : b.label)} label={b.label} count={events.filter(l => b.test(l.itemCount)).length} />)}
-                <div className="w-px h-6 bg-border mx-1 shrink-0" />
-                <Chip active={publisher === "All"} onClick={() => { setPublisher("All"); setEra("All") }} label="All" count={events.length} />
-                {byPublisher.map(([p, n]) => <Chip key={p} active={publisher === p} onClick={() => { setPublisher(p); setEra("All") }} label={p} count={n} />)}
-                {([["lines", "Lines & Universes", lines], ["other", "Other Lists", other]] as const).map(([g, label, rows]) => rows.length > 0 &&
-                    <Chip key={g} active={group === g} onClick={() => { setGroup(group === g ? "events" : g); setPublisher("All"); setEra("All") }} label={label} count={rows.length} />)}
-                </div>
-                <div className="hidden sm:block flex-1" />
-                <ViewToggle views={VIEWS} view={view} onPick={pickView} />
-                <select value={era} onChange={e => setEra(e.target.value)} className="h-9 min-w-0 max-sm:flex-1 rounded-full border border-border bg-background px-3 text-xs sm:text-sm font-bold">
-                    <option value="All">All eras</option>
-                    {eras.map(e => <option key={e} value={e}>{e}</option>)}
-                </select>
-                {view === "cards" && <select value={sort} onChange={e => setSort(e.target.value as typeof sort)} className="h-9 min-w-0 max-sm:flex-1 rounded-full border border-border bg-background px-3 text-xs sm:text-sm font-bold">
-                    <option value="size">Biggest first</option>
-                    <option value="era">Chronological</option>
-                    <option value="name">A–Z</option>
-                </select>}
-                <div className="relative w-full sm:w-60">
-                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                    <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search all lists…" aria-label="Search all lists" className="pl-9 rounded-full h-9" />
-                </div>
-            </div>
+            <FilterBar items={items} filters={filters} noun="list" query={query} onQuery={setQuery}>
+                {view === "cards" && <SortMenu value={sort} onPick={setSort} options={SORTS} />}
+                <div className="sm:ml-auto justify-self-end col-start-2"><ViewToggle views={VIEWS} view={view} onPick={pickView} /></div>
+            </FilterBar>
 
-            {group === "events" && !length && publisher === "All" && era === "All" && !searching && (<>
+            {!filtered && (<>
                 {following.length > 0 && <Row title="Following" lists={following} />}
                 {fresh.length > 0 && <Row title="New & Ongoing" lists={fresh} />}
             </>)}
@@ -138,11 +100,14 @@ export function EventsOverview({ lists: all, action }: { lists: ListSummary[], a
                 <p className="text-center text-muted-foreground italic py-20">Nothing matches.</p>
             ) : view === "timeline" ? (
                 <EventTimeline events={shown} />
-            ) : (
-                <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-3 sm:gap-x-4 gap-y-6 sm:gap-y-8">
-                    {shown.map(l => <ListCard key={l.id} list={l} />)}
-                </div>
-            )}
+            ) : KINDS.map(k => [k, shown.filter(l => kindOf(l) === k)] as const).filter(([, rows]) => rows.length > 0).map(([k, rows]) => (
+                <section key={k} aria-label={k} className="space-y-4">
+                    <h2 className="text-lg font-bold">{k} <span className="text-sm text-muted-foreground">{rows.length}</span></h2>
+                    <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-x-3 sm:gap-x-4 gap-y-6 sm:gap-y-8">
+                        {rows.map(l => <ListCard key={l.id} list={l} />)}
+                    </div>
+                </section>
+            ))}
         </div>
     )
 }

@@ -4,11 +4,12 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { useSearchParams } from "next/navigation"
-import { Loader2, Plus, RefreshCw, Search, User } from "lucide-react"
+import { Loader2, Plus, RefreshCw, User } from "lucide-react"
 import { useSession } from "next-auth/react"
 import { Input } from "@/components/ui/input"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { applyFilters, FilterBar, searchItems, type Filter } from "@/components/filter-bar"
 import { CHIP_ROW, Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
 import { portrait, portraits } from "@/components/character-portrait"
 import { AllSources, BatcaveButton } from "@/components/batcave-button"
@@ -193,7 +194,7 @@ function CharactersContent() {
     const selected = params.get("c")
     const [lists, setLists] = useState<ListSummary[] | null>(null)
     const [letter, setLetter] = useState("All")
-    const [publisher, setPublisher] = useState("All")
+    const [publisher, setPublisher] = useState<string | null>(null)
     const [query, setQuery] = useState("")
     // Starred characters (any of their lists is a favorite) come first and can be shown alone
     const favoriteIds = useFollowed() || []
@@ -286,13 +287,12 @@ function CharactersContent() {
     }
 
     const letters = ["All", ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
-    const publishers = [...new Set(characters.map(c => c.publisher))]
-    const q = query.trim().toLowerCase()
     const isFav = (c: Character) => c.lists.some(l => favoriteIds.includes(l.id))
-    const favCount = characters.filter(isFav).length
-    const shown = characters.filter(c => (letter === "All" || c.name.toUpperCase().startsWith(letter))
-        && (publisher === "All" || c.publisher === publisher) && (!q || c.name.toLowerCase().includes(q)) && (!favOnly || isFav(c)))
-        .sort((a, b) => Number(isFav(b)) - Number(isFav(a)))  // stable: favorites first, otherwise the usual order
+    const filters: Filter<Character>[] = [{ key: "publisher", label: "Publisher", all: "All publishers", value: publisher, onPick: setPublisher, of: c => c.publisher }]
+    const matching = searchItems(characters.filter(c => letter === "All" || c.name.toUpperCase().startsWith(letter)), query, c => c.name)
+    const items = applyFilters(matching.filter(c => !favOnly || isFav(c)), filters)
+    const favCount = applyFilters(matching.filter(isFav), filters).shown.length
+    const shown = [...items.shown].sort((a, b) => Number(isFav(b)) - Number(isFav(a)))  // stable: favorites first, otherwise the usual order
 
     return (
         <div className="container mx-auto py-10 px-6 max-w-[1400px] space-y-6">
@@ -305,19 +305,11 @@ function CharactersContent() {
                     <button key={l} onClick={() => setLetter(l)} className={`h-8 min-w-8 shrink-0 px-2 rounded-md text-sm font-bold ${letter === l ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground hover:text-foreground'}`}>{l}</button>
                 ))}
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-                <div className={CHIP_ROW}>
-                {favCount > 0 && <Chip active={favOnly} onClick={() => setFavOnly(v => !v)} label="★ Following" count={favCount} />}
-                <Chip active={publisher === "All"} onClick={() => setPublisher("All")} label="All" count={characters.length} />
-                {publishers.map(p => <Chip key={p} active={publisher === p} onClick={() => setPublisher(p)} label={p} count={characters.filter(c => c.publisher === p).length} />)}
-                </div>
-                <div className="hidden sm:block flex-1" />
-                {isAdmin && <AddCharacter onAdded={loadLists} />}
-                <div className="relative w-full sm:w-60">
-                    <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
-                    <Input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search characters…" className="pl-9 rounded-full h-9" />
-                </div>
-            </div>
+            <FilterBar items={items} filters={filters} noun="character" query={query} onQuery={setQuery} active={favOnly || letter !== "All"} onClear={() => { setFavOnly(false); setLetter("All") }}>
+                {(favCount > 0 || favOnly) && <Chip active={favOnly} onClick={() => setFavOnly(v => !v)} label="★ Following" count={favCount} />}
+                {isAdmin && <div className="sm:ml-auto"><AddCharacter onAdded={loadLists} /></div>}
+            </FilterBar>
+            {shown.length === 0 && <p className="text-center text-muted-foreground italic py-20">Nothing matches.</p>}
             <div className="grid grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3 sm:gap-4">
                 {shown.map(c => (
                     <div key={c.key} className="relative min-w-0">
