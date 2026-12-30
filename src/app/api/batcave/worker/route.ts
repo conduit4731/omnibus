@@ -8,7 +8,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { prisma } from '@/lib/db';
 import { validateApiKey } from '@/lib/api-auth';
 import { normIssueNumber } from '@/lib/batcave';
-import { closeDeliveredRequests, readNewsMap, rememberNews } from '@/lib/batcave-queue';
+import { closeDeliveredRequests, readNewsLinks, readNewsMap, rememberNews } from '@/lib/batcave-queue';
 import { Logger } from '@/lib/logger';
 
 export const dynamic = 'force-dynamic';
@@ -37,14 +37,14 @@ export async function GET(req: NextRequest) {
         range.set(i.seriesId, { total: r.total + 1, lowest: n > 0 ? Math.min(r.lowest, n) : r.lowest });
     }
     const have = new Set(issues.filter(i => i.status === 'DOWNLOADED').map(i => `${i.seriesId}|${normIssueNumber(i.number)}|${i.isAnnual}`));
-    const map = await readNewsMap();
+    const [map, linked] = [await readNewsMap(), await readNewsLinks()];
     const out = [];
     for (const j of jobs) {
         const s = series.get(j.seriesId);
         if (!s) { await prisma.batcaveJob.update({ where: { id: j.id }, data: { status: 'ERROR', message: 'Serie in Omnibus gelöscht' } }); continue; }
         const number = normIssueNumber(j.number), r = range.get(j.seriesId);
         if (have.has(`${j.seriesId}|${number}|${j.isAnnual}`)) { await prisma.batcaveJob.update({ where: { id: j.id }, data: { status: 'DONE', message: 'schon vorhanden' } }); continue; }
-        if (out.length < limit) out.push({ id: j.id, seriesId: j.seriesId, seriesName: s.name, year: s.year, number, isAnnual: j.isAnnual, total: r?.total ?? 0, lowest: r && Number.isFinite(r.lowest) ? r.lowest : 1, newsId: map[j.seriesId] || null });
+        if (out.length < limit) out.push({ id: j.id, seriesId: j.seriesId, seriesName: s.name, year: s.year, number, isAnnual: j.isAnnual, total: r?.total ?? 0, lowest: r && Number.isFinite(r.lowest) ? r.lowest : 1, newsId: map[j.seriesId] || null, linked: !!linked[j.seriesId] });
     }
     const queued = await prisma.batcaveJob.count({ where: { status: 'QUEUED' } });
     // Requests whose issue Batcave delivered leave "Needs action" / Awaiting (the tab polls every few minutes)
@@ -55,9 +55,13 @@ export async function GET(req: NextRequest) {
 export async function POST(req: NextRequest) {
     if (!(await authorized(req))) return NextResponse.json({ error: 'Admin API key required' }, { status: 401 });
     const body = await req.json().catch(() => null);
+    // Linked by hand after the tab fetched this round: its "not found" is about the old page, the issue stays queued
+    const seen = Number((await prisma.systemSetting.findUnique({ where: { key: WORKER_SEEN_KEY } }))?.value) || 0;
+    const relinked = Object.entries(await readNewsLinks()).filter(([, at]) => at >= seen).map(([id]) => id);
     for (const r of Array.isArray(body?.results) ? body.results : []) {
         if (typeof r?.id !== 'string' || !STATUSES.has(r.status)) continue;
-        await prisma.batcaveJob.update({ where: { id: r.id }, data: { status: r.status, message: typeof r.message === 'string' ? r.message.slice(0, 300) : null } }).catch(() => {});
+        const stale = relinked.length && r.status !== 'DONE' ? { seriesId: { notIn: relinked } } : {};
+        await prisma.batcaveJob.updateMany({ where: { id: r.id, ...stale }, data: { status: r.status, message: typeof r.message === 'string' ? r.message.slice(0, 300) : null } }).catch(() => {});
     }
     if (body?.news && typeof body.news === 'object') await rememberNews(body.news);
     return NextResponse.json({ ok: true });

@@ -38,11 +38,28 @@ export async function readNewsMap(): Promise<Record<string, number>> {
     return row ? JSON.parse(row.value) : {};
 }
 
+const saveSetting = (key: string, value: string) => prisma.systemSetting.upsert({ where: { key }, update: { value }, create: { key, value } });
+
+/** What the tab found. A page linked by hand stays: the tab may still be working with the old one. */
 export async function rememberNews(news: Record<string, unknown>) {
-    const map = await readNewsMap();
-    for (const [seriesId, newsId] of Object.entries(news)) if (Number(newsId) > 0) map[seriesId] = Number(newsId);
-    const value = JSON.stringify(map);
-    await prisma.systemSetting.upsert({ where: { key: NEWS_MAP_KEY }, update: { value }, create: { key: NEWS_MAP_KEY, value } });
+    const [map, linked] = [await readNewsMap(), await readNewsLinks()];
+    for (const [seriesId, newsId] of Object.entries(news)) if (Number(newsId) > 0 && !linked[seriesId]) map[seriesId] = Number(newsId);
+    await saveSetting(NEWS_MAP_KEY, JSON.stringify(map));
+}
+
+const NEWS_LINKS_KEY = 'batcave_news_links';
+
+/** Omnibus series id → when (epoch ms) its Batcave page was linked by hand. */
+export async function readNewsLinks(): Promise<Record<string, number>> {
+    const row = await prisma.systemSetting.findUnique({ where: { key: NEWS_LINKS_KEY } });
+    return row ? JSON.parse(row.value) : {};
+}
+
+/** This Batcave page is that series, for every issue now and later; its failed issues are tried again. */
+export async function linkNews(seriesId: string, newsId: number) {
+    await saveSetting(NEWS_LINKS_KEY, JSON.stringify({ ...await readNewsLinks(), [seriesId]: Date.now() }));
+    await saveSetting(NEWS_MAP_KEY, JSON.stringify({ ...await readNewsMap(), [seriesId]: newsId }));
+    await prisma.batcaveJob.updateMany({ where: { seriesId, status: { in: ['NOT_FOUND', 'ERROR'] } }, data: { status: 'QUEUED', message: null } });
 }
 
 /** ComicVine lookups one button press may spend: ComicVine allows about 200 calls per hour per resource. */

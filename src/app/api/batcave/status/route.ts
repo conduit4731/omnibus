@@ -9,7 +9,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { prisma } from '@/lib/db';
 import { batcaveNewsId } from '@/lib/batcave';
-import { rememberNews } from '@/lib/batcave-queue';
+import { linkNews, readNewsMap } from '@/lib/batcave-queue';
 
 export const dynamic = 'force-dynamic';
 
@@ -24,7 +24,8 @@ export async function GET() {
     const jobs = await prisma.batcaveJob.findMany({ where: { status: { not: 'DONE' } }, orderBy: { createdAt: 'asc' }, take: 5000 });
     const recent = await prisma.batcaveJob.findMany({ where: { status: 'DONE' }, orderBy: { updatedAt: 'desc' }, take: 30 });
     const series = new Map((await prisma.series.findMany({ where: { id: { in: [...new Set([...jobs, ...recent].map(j => j.seriesId))] } }, select: { id: true, name: true, year: true, folderPath: true } })).map(s => [s.id, s]));
-    const shape = (j: typeof jobs[number]) => ({ id: j.id, seriesId: j.seriesId, series: series.get(j.seriesId) ? `${series.get(j.seriesId)!.name} (${series.get(j.seriesId)!.year})` : '?', seriesPath: series.get(j.seriesId)?.folderPath || null, number: j.number, isAnnual: j.isAnnual, status: j.status, message: j.message, updatedAt: j.updatedAt });
+    const news = await readNewsMap();
+    const shape = (j: typeof jobs[number]) => ({ id: j.id, seriesId: j.seriesId, series: series.get(j.seriesId) ? `${series.get(j.seriesId)!.name} (${series.get(j.seriesId)!.year})` : '?', seriesPath: series.get(j.seriesId)?.folderPath || null, number: j.number, isAnnual: j.isAnnual, newsId: news[j.seriesId] || null, status: j.status, message: j.message, updatedAt: j.updatedAt });
     const seen = await prisma.systemSetting.findUnique({ where: { key: 'batcave_worker_seen' } });
     return NextResponse.json({ counts, jobs: jobs.map(shape), recent: recent.map(shape), workerSeen: seen ? Number(seen.value) : null });
 }
@@ -38,8 +39,7 @@ export async function POST(req: NextRequest) {
     } else if (body?.action === 'link') {
         const newsId = batcaveNewsId(body.url);
         if (!newsId || typeof body.seriesId !== 'string') return NextResponse.json({ error: 'Das ist keine Adresse einer Batcave-Serie. Sie sieht so aus: https://batcave.biz/18141-star-wars-mara-jade.html' }, { status: 400 });
-        await rememberNews({ [body.seriesId]: newsId });
-        await prisma.batcaveJob.updateMany({ where: { seriesId: body.seriesId, status: { in: ['NOT_FOUND', 'ERROR'] } }, data: { status: 'QUEUED', message: null } });
+        await linkNews(body.seriesId, newsId);
     } else if (body?.action === 'clearDone') {
         await prisma.batcaveJob.deleteMany({ where: { status: 'DONE' } });
     } else if (body?.action === 'remove' && ids) {

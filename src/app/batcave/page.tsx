@@ -6,11 +6,11 @@ import { useCallback, useEffect, useState } from "react"
 import Link from "next/link"
 import { Loader2, Moon, RotateCcw, Trash2, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { Chip, CHIP_ROW } from "@/components/list-cards"
 import { seriesHref } from "@/components/series-link"
 
-type Job = { id: string; seriesId: string; series: string; seriesPath: string | null; number: string; isAnnual: boolean; status: string; message: string | null; updatedAt: string }
+type Job = { id: string; seriesId: string; series: string; seriesPath: string | null; number: string; isAnnual: boolean; newsId: number | null; status: string; message: string | null; updatedAt: string }
 type Status = { counts: Record<string, number>; jobs: Job[]; recent: Job[]; workerSeen: number | null }
 
 const LABEL: Record<string, string> = { QUEUED: "Wartet", NOT_FOUND: "Bei Batcave nicht gefunden", ERROR: "Fehler", DONE: "Geladen" }
@@ -46,6 +46,7 @@ const SHOWN = 30  // issue chips per series; "2000 AD" alone has 700
 export default function BatcavePage() {
     const [data, setData] = useState<Status | null>(null)
     const [error, setError] = useState<string | null>(null)
+    const [filter, setFilter] = useState<string | null>(null)  // status, null = all
     const load = useCallback(() => {
         fetch('/api/batcave/status').then(async r => r.ok ? setData(await r.json()) : setError((await r.json().catch(() => ({}))).error || `HTTP ${r.status}`))
     }, [])
@@ -80,19 +81,19 @@ export default function BatcavePage() {
                 </p>
             </div>
 
-            <div className="flex flex-wrap gap-2">
-                {["QUEUED", "NOT_FOUND", "ERROR", "DONE"].map(s => (
-                    <Badge key={s} variant="outline" className="text-sm py-1 px-3">{LABEL[s]}: {data.counts[s] || 0}</Badge>
-                ))}
-                <div className="flex-1" />
+            <div className={CHIP_ROW}>
+                <Chip active={!filter} onClick={() => setFilter(null)} label="Alle" />
+                {Object.keys(LABEL).map(s => <Chip key={s} active={filter === s} onClick={() => setFilter(filter === s ? null : s)} label={LABEL[s]} count={data.counts[s] || 0} />)}
+            </div>
+            <div className="flex flex-wrap gap-2 empty:hidden">
                 {(data.counts.NOT_FOUND || data.counts.ERROR) ? <Button size="sm" variant="outline" onClick={() => act('retry')}><RotateCcw className="w-4 h-4 mr-1.5" /> Fehlgeschlagene erneut</Button> : null}
                 {data.counts.DONE ? <Button size="sm" variant="outline" onClick={() => act('clearDone')}><Trash2 className="w-4 h-4 mr-1.5" /> Geladene ausblenden</Button> : null}
             </div>
 
-            {["QUEUED", "NOT_FOUND", "ERROR"].map(status => groups(status).length > 0 && (
+            {["QUEUED", "NOT_FOUND", "ERROR"].map(status => (!filter || filter === status) && groups(status).length > 0 && (
                 <section key={status} className="space-y-3">
                     <h2 className="text-lg font-bold">{LABEL[status]}</h2>
-                    {status === "NOT_FOUND" && <p className="text-muted-foreground text-sm max-w-2xl">Heißt die Serie bei Batcave anders? Such sie dort, kopier die Adresse der Serienseite und füg sie hier ein. Omnibus merkt sich das und versucht die Hefte erneut.</p>}
+                    {status === "NOT_FOUND" && <p className="text-muted-foreground text-sm max-w-2xl">Heißt die Serie bei Batcave anders? Such sie dort, kopier die Adresse der Serienseite und füg sie hier ein. Das gilt für alle Hefte der Serie, auch für spätere.</p>}
                     <div className="divide-y divide-border rounded-lg border border-border">
                         {groups(status).map(([seriesId, jobs]) => { const series = jobs[0].series; const message = jobs.every(j => j.message === jobs[0].message) ? jobs[0].message : null; return (
                             <div key={seriesId} className="p-3 flex flex-col sm:flex-row sm:items-start gap-2">
@@ -100,12 +101,14 @@ export default function BatcavePage() {
                                     ? <Link href={seriesHref(jobs[0].seriesPath)} className="font-semibold sm:w-72 shrink-0 hover:text-primary">{series}</Link>
                                     : <span className="font-semibold sm:w-72 shrink-0">{series}</span>}
                                 <div className="flex-1 min-w-0 space-y-2">
-                                {message && status !== 'QUEUED' && <p className="text-xs text-muted-foreground">{message}</p>}
+                                {status === 'NOT_FOUND' && jobs[0].newsId
+                                    ? <p className="text-xs text-muted-foreground">Die <a href={`https://batcave.biz/index.php?newsid=${jobs[0].newsId}`} target="_blank" rel="noreferrer" className="underline hover:text-primary">Serie bei Batcave</a> ist verknüpft, dort {jobs.length === 1 ? 'fehlt dieses Heft' : 'fehlen diese Hefte'}. Falsche Serie? Dann füg die richtige Adresse ein.</p>
+                                    : message && status !== 'QUEUED' && <p className="text-xs text-muted-foreground">{message}</p>}
                                 <div className="flex flex-wrap gap-1.5">
                                     {jobs.slice(0, SHOWN).map(j => (
                                         <span key={j.id} title={j.message || undefined} className="inline-flex items-center gap-1 text-xs rounded border border-border px-1.5 py-0.5">
                                             {issueLabel(j)}
-                                            {j.message && !message && status !== 'QUEUED' && <span className="text-muted-foreground">· {j.message}</span>}
+                                            {j.message && !message && status === 'ERROR' && <span className="text-muted-foreground">· {j.message}</span>}
                                             <button aria-label="Entfernen" className="text-muted-foreground hover:text-destructive" onClick={() => act('remove', [j.id])}><X className="w-3 h-3" /></button>
                                         </span>
                                     ))}
@@ -120,7 +123,9 @@ export default function BatcavePage() {
                 </section>
             ))}
 
-            {data.recent.length > 0 && (
+            {filter && !data.counts[filter] && <p className="text-muted-foreground text-sm">Hier ist gerade nichts.</p>}
+
+            {(!filter || filter === 'DONE') && data.recent.length > 0 && (
                 <section className="space-y-3">
                     <h2 className="text-lg font-bold">Zuletzt geladen</h2>
                     <ul className="text-sm text-muted-foreground space-y-1">

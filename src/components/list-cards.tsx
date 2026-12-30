@@ -139,7 +139,7 @@ export const CHIP_ROW = "flex items-center gap-2 max-sm:overflow-x-auto max-sm:[
 /** Toggle chip with a count, like Batcave's filter bar. */
 export function Chip({ active, onClick, label, count }: { active: boolean, onClick: () => void, label: string, count?: number }) {
     return (
-        <button onClick={onClick}
+        <button type="button" aria-pressed={active} onClick={onClick}
             className={`h-9 px-3 sm:px-4 shrink-0 whitespace-nowrap rounded-full border text-xs sm:text-sm font-bold transition-colors ${active ? 'border-primary text-primary bg-primary/10' : 'border-border text-foreground hover:bg-muted'}`}>
             {label}{count !== undefined && <span className="ml-2 text-xs opacity-60">{count}</span>}
         </button>
