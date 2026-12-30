@@ -53,7 +53,7 @@ interface Props {
 
 function ComicGridSkeleton({ count = 14 }: { count?: number }) {
   return (
-    <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
+    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 gap-4">
       {[...Array(count)].map((_, i) => (
         <div key={i} className="aspect-[2/3] bg-muted animate-pulse rounded-lg shadow-sm" />
       ))}
@@ -289,7 +289,7 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
       {(!isInitialized || loading) ? (
         <ComicGridSkeleton count={limit} />
       ) : (
-        <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-4">
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-7 gap-4">
           {comics.map((comic) => {
             const seriesName = comic.volumeName || comic.name.split(' #')[0];
             const volStatus = getVolumeStatus(comic.volumeId);
@@ -333,12 +333,12 @@ export function ComicGrid({ title, type, refreshSignal = 0 }: Props) {
 
                 <div className="absolute inset-0 bg-black/40 hidden sm:block opacity-0 group-hover:opacity-100 transition-opacity duration-200 z-10 pointer-events-none" />
 
-                <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/40 to-transparent opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200 flex flex-col justify-end p-2 pb-3 text-center gap-0.5 z-30 pointer-events-none">
+                <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/40 to-transparent opacity-100 sm:pointer-fine:opacity-0 sm:group-hover:opacity-100 transition-opacity duration-200 flex flex-col justify-end p-2 pb-3 text-center gap-0.5 z-30 pointer-events-none">
                     <h3 className="text-white font-bold text-xs sm:text-sm line-clamp-2 leading-tight drop-shadow-md">{comic.name}</h3>
                     <p className="text-primary font-bold text-[10px] sm:text-[11px] drop-shadow-md uppercase tracking-wider">{comic.year}</p>
                 </div>
                 
-                <div className="absolute inset-0 hidden sm:flex opacity-0 group-hover:opacity-100 transition-opacity duration-200 items-center justify-center z-40 pointer-events-none">
+                <div className="absolute inset-0 hidden sm:pointer-fine:flex opacity-0 group-hover:opacity-100 transition-opacity duration-200 items-center justify-center z-40 pointer-events-none">
                   <Button size="sm" className="font-bold shadow-md pointer-events-auto transition-transform duration-150 group-hover:scale-110" tabIndex={-1}>Details</Button>
                 </div>
             </div>

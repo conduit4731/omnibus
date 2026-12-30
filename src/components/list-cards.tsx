@@ -133,6 +133,9 @@ export function ViewToggle<T extends string>({ views, view, onPick }: { views: r
     )
 }
 
+/** Width of a cover in a swipe row on the home page: 2 on phones, 3-5 on tablets, 7 on desktops. */
+export const SHELF_CARD = "w-[calc(50%-0.5rem)] sm:w-[calc(33.333%-0.667rem)] md:w-[calc(25%-0.75rem)] lg:w-[calc(20%-0.8rem)] xl:w-[calc(14.285%-0.857rem)]"
+
 /** A row of chips: one line to swipe on phones, wrapping from tablets up. */
 export const CHIP_ROW = "flex items-center gap-2 max-sm:overflow-x-auto max-sm:[scrollbar-width:none] sm:flex-wrap min-w-0 max-w-full"
 

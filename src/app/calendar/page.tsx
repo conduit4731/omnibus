@@ -252,7 +252,7 @@ export default function CalendarPage() {
                                     )}
 
                                     {/* Hidden on mobile to prevent overlay flash issues, visible on desktop hover */}
-                                    <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity duration-200 hidden sm:flex items-center justify-center z-10 pointer-events-none">
+                                    <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity duration-200 hidden sm:pointer-fine:flex items-center justify-center z-10 pointer-events-none">
                                         <Button size="sm" className="font-bold shadow-md pointer-events-auto" tabIndex={-1}>
                                             <Eye className="w-3 h-3 mr-2" /> View Series
                                         </Button>
@@ -526,7 +526,7 @@ export default function CalendarPage() {
                                                 </div>
 
                                                 {/* Desktop Only Hover Overlay */}
-                                                <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity duration-200 hidden sm:flex flex-col items-center justify-center z-10 p-2 gap-1.5">
+                                                <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity duration-200 hidden sm:pointer-fine:flex flex-col items-center justify-center z-10 p-2 gap-1.5">
                                                     {isMonitored ? (
                                                         <>
                                                             <Button size="sm" variant="secondary" disabled className="w-full text-[10px] font-bold whitespace-nowrap uppercase tracking-wider bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-400 border-2 border-white h-8 opacity-100 shadow-md">

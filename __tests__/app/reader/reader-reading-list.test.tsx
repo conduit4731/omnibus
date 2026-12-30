@@ -51,6 +51,7 @@ const open = (query: string) => {
 };
 const atLastPage = async () => {
     await waitFor(() => expect(screen.getByAltText(/^Page \d+$/)).toBeInTheDocument());
+    await act(async () => { await new Promise(r => setTimeout(r)); });  // the page is there a moment before its key listener
     fireEvent.keyDown(window, { key: 'ArrowRight' });
     fireEvent.keyDown(window, { key: 'ArrowRight' });
     await waitFor(() => expect(screen.getAllByText(/Page 3/i).length).toBeGreaterThan(0));

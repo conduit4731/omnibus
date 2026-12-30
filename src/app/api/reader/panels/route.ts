@@ -13,7 +13,8 @@ import { prisma } from '@/lib/db';
 import { ENGINE_URL, engineHeaders } from '@/lib/engine';
 import { canAccessPath, getAccessibleLibraryPaths } from '@/lib/library-access';
 import { Logger } from '@/lib/logger';
-import { findSteps } from '@/lib/panel-ai';
+import { findSteps, type PageSteps } from '@/lib/panel-ai';
+import { deleteFix, loadFix, readPanels, saveFix } from '@/lib/panel-fixes';
 import { readArchivePage } from '@/lib/utils/archive-pages';
 import { getErrorMessage } from '@/lib/utils/error';
 import { CACHE_DIR, isPathWithinRoots } from '@/lib/utils/paths';
@@ -36,35 +37,69 @@ async function pageImage(filePath: string, page: string, crop: boolean): Promise
     return image && crop ? sharp(image).trim().toBuffer().catch(() => image) : image;
 }
 
+type Asked = { filePath: string; page: string; crop: boolean; mtime: number; isAdmin: boolean };
+
+/** The page a request is about, or the answer to give if it may not be seen. */
+async function askedPage(searchParams: URLSearchParams): Promise<Asked | NextResponse> {
+    const filePath = searchParams.get('path'), page = searchParams.get('page');
+    if (!filePath || !page) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+    const libraries = await prisma.library.findMany();
+    if (!isPathWithinRoots(filePath, libraries.map(l => l.path))) return NextResponse.json({ error: 'Unauthorized path access' }, { status: 403 });
+    const session = await getServerSession(await getAuthOptions());
+    const accessible = await getAccessibleLibraryPaths(session?.user?.id, session?.user?.role);
+    if (!canAccessPath(accessible, filePath)) return NextResponse.json({ error: "You don't have access to this library." }, { status: 403 });
+    const stat = await fs.promises.stat(filePath).catch(() => null);
+    if (!stat) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
+    return { filePath, page, crop: searchParams.get('crop') === 'true', mtime: stat.mtimeMs, isAdmin: session?.user?.role === 'ADMIN' };
+}
+
 export async function GET(request: Request) {
     const { searchParams } = new URL(request.url);
-    const filePath = searchParams.get('path'), page = searchParams.get('page');
-    const crop = searchParams.get('crop') === 'true', rtl = searchParams.get('rtl') === 'true';
-    if (!filePath || !page) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
-
+    // Where the page is in the issue: covers and ads are at its ends
+    const place = { index: Number(searchParams.get('i')) || 0, count: Number(searchParams.get('n')) || 0 };
+    const rtl = searchParams.get('rtl') === 'true';
     try {
-        const libraries = await prisma.library.findMany();
-        if (!isPathWithinRoots(filePath, libraries.map(l => l.path))) return NextResponse.json({ error: 'Unauthorized path access' }, { status: 403 });
-        const session = await getServerSession(await getAuthOptions());
-        const accessible = await getAccessibleLibraryPaths(session?.user?.id, session?.user?.role);
-        if (!canAccessPath(accessible, filePath)) return NextResponse.json({ error: "You don't have access to this library." }, { status: 403 });
+        const asked = await askedPage(searchParams);
+        if (asked instanceof NextResponse) return asked;
+        const { filePath, page, crop, mtime, isAdmin } = asked;
+        const fix = await loadFix(filePath, page, crop);
+        const answer = (found: PageSteps) => NextResponse.json({ ...found, fixed: !!fix, canFix: isAdmin });
 
-        const stat = await fs.promises.stat(filePath).catch(() => null);
-        if (!stat) return NextResponse.json({ error: 'Not Found' }, { status: 404 });
-        const key = crypto.createHash('md5').update(`v3-${filePath}-${page}-${crop}-${rtl}-${stat.mtimeMs}`).digest('hex');
+        const key = crypto.createHash('md5').update(`v4-${filePath}-${page}-${crop}-${rtl}-${place.index}-${place.count}-${mtime}-${fix?.at ?? ''}`).digest('hex');
         const cacheFile = path.join(PANELS_DIR, `${key}.json`);
         const cached = await fs.promises.readFile(cacheFile, 'utf8').then(JSON.parse).catch(() => null);
-        if (cached) return NextResponse.json({ steps: cached });
+        if (cached) return answer(cached);
 
         const image = await pageImage(filePath, page, crop);
         if (!image) return NextResponse.json({ error: 'Page Not Found' }, { status: 404 });
-        const steps = await findSteps(image, rtl);
+        const found = await findSteps(image, rtl, place, fix?.panels);
         await fs.promises.mkdir(PANELS_DIR, { recursive: true })
-            .then(() => fs.promises.writeFile(cacheFile, JSON.stringify(steps)))
+            .then(() => fs.promises.writeFile(cacheFile, JSON.stringify(found)))
             .catch(e => Logger.log(`[Reader] Failed to write panel cache: ${getErrorMessage(e)}`, 'warn'));
-        return NextResponse.json({ steps });
+        return answer(found);
     } catch (e) {
         Logger.log(`[Reader] Panel detection failed: ${getErrorMessage(e)}`, 'error');
         return NextResponse.json({ error: 'Panel detection failed' }, { status: 500 });
+    }
+}
+
+// Panels drawn by hand, { panels: outlines in reading order }, or null to go back to the detected ones. They count for
+// everyone who reads the page, so only an admin may.
+export async function PUT(request: Request) {
+    try {
+        const asked = await askedPage(new URL(request.url).searchParams);
+        if (asked instanceof NextResponse) return asked;
+        if (!asked.isAdmin) return NextResponse.json({ error: 'Only an admin can fix panels.' }, { status: 403 });
+        const { filePath, page, crop } = asked, body = await request.json().catch(() => null);
+        if (body?.panels === null) await deleteFix(filePath, page, crop);
+        else {
+            const panels = readPanels(body?.panels);
+            if (!panels) return NextResponse.json({ error: 'These panels cannot be saved.' }, { status: 400 });
+            await saveFix({ path: filePath, page, crop, panels, at: new Date().toISOString() });
+        }
+        return NextResponse.json({ success: true });
+    } catch (e) {
+        Logger.log(`[Reader] Saving panels failed: ${getErrorMessage(e)}`, 'error');
+        return NextResponse.json({ error: 'Saving failed' }, { status: 500 });
     }
 }

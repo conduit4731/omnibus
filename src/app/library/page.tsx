@@ -1205,7 +1205,7 @@ function LibraryContent() {
                           )}
                           {!isSelectionMode && (
                               <div className="absolute top-1.5 right-1.5 z-30">
-                                  <button aria-label={item.isFavorite ? `Remove ${item.name} from favorites` : `Add ${item.name} to favorites`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(item.id, item.isFavorite); }} className={cn("h-8 w-8 sm:h-6 sm:w-6 rounded-full bg-black/50 backdrop-blur-md flex items-center justify-center transition-all", item.isFavorite ? "text-primary opacity-100" : "text-white/70 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 hover:text-primary")}>
+                                  <button aria-label={item.isFavorite ? `Remove ${item.name} from favorites` : `Add ${item.name} to favorites`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(item.id, item.isFavorite); }} className={cn("h-8 w-8 sm:h-6 sm:w-6 rounded-full bg-black/50 backdrop-blur-md flex items-center justify-center transition-all", item.isFavorite ? "text-primary opacity-100" : "text-white/70 opacity-100 sm:pointer-fine:opacity-0 sm:group-hover:opacity-100 hover:text-primary")}>
                                       <Heart className={cn("w-4 h-4 sm:w-3.5 sm:h-3.5", item.isFavorite && "fill-current")} />
                                   </button>
                               </div>
@@ -1356,7 +1356,7 @@ function LibraryContent() {
                                         {navigatingTo === navId && <Loader2 className="w-3 h-3 animate-spin text-primary" />}
                                     </button>
                                 )}
-                                {!isSelectionMode && (<button aria-label={item.isFavorite ? `Remove ${item.name} from favorites` : `Add ${item.name} to favorites`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(item.id, item.isFavorite); }} className={cn("transition-colors focus:outline-none p-2 -m-2", item.isFavorite ? "text-primary" : "text-muted-foreground/50 hover:text-primary opacity-100 sm:opacity-0 sm:group-hover:opacity-100")}><Heart className={cn("w-4 h-4 sm:w-3.5 sm:h-3.5", item.isFavorite && "fill-current")} /></button>)}
+                                {!isSelectionMode && (<button aria-label={item.isFavorite ? `Remove ${item.name} from favorites` : `Add ${item.name} to favorites`} onClick={(e) => { e.preventDefault(); e.stopPropagation(); toggleFavorite(item.id, item.isFavorite); }} className={cn("transition-colors focus:outline-none p-2 -m-2", item.isFavorite ? "text-primary" : "text-muted-foreground/50 hover:text-primary opacity-100 sm:pointer-fine:opacity-0 sm:group-hover:opacity-100")}><Heart className={cn("w-4 h-4 sm:w-3.5 sm:h-3.5", item.isFavorite && "fill-current")} /></button>)}
                             </div>
                         </td>
                         <td data-col="publisher" className="px-4 py-3 text-muted-foreground hidden md:table-cell" title={item.publisher || 'Unknown'}>{item.publisher || 'Unknown'}</td>

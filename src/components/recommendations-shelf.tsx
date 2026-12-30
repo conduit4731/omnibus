@@ -1,4 +1,5 @@
 "use client";
+import { SHELF_CARD } from "@/components/list-cards";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { Image as ImageIcon } from "lucide-react";
@@ -31,16 +32,16 @@ export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: nu
   return (
     <div className="space-y-4 pt-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">
-            Because you read <span className="text-primary truncate max-w-[200px] sm:max-w-md">{basedOn}</span>
+        <h2 className="text-2xl font-bold tracking-tight text-foreground line-clamp-2">
+            Because you read <span className="text-primary">{basedOn}</span>
         </h2>
       </div>
       
-      <div className="flex overflow-x-auto gap-4 pb-6 pt-4 px-2 snap-x no-scrollbar -mx-2">
+      <div className="flex overflow-x-auto gap-4 pb-6 pt-4 px-2 snap-x scroll-px-2 no-scrollbar -mx-2">
         {items.map((item) => (
             <div 
               key={item.id} 
-              className="group relative flex-none w-[calc(50%-0.5rem)] md:w-[calc(25%-0.75rem)] lg:w-[calc(14.285%-0.857rem)] aspect-[2/3] bg-muted rounded-lg overflow-hidden shadow-sm hover:scale-[1.03] transition-[transform,box-shadow] duration-200 cursor-pointer border border-border snap-start"
+              className={`group relative flex-none ${SHELF_CARD} aspect-[2/3] bg-muted rounded-lg overflow-hidden shadow-sm hover:scale-[1.03] transition-[transform,box-shadow] duration-200 cursor-pointer border border-border snap-start`}
               onClick={() => router.push(`/library/series?path=${encodeURIComponent(item.path)}`)}
             >
               {item.coverUrl ? (
@@ -64,7 +65,7 @@ export function RecommendationsShelf({ refreshSignal = 0 }: { refreshSignal?: nu
               </div>
 
               {/* Hover Overlay matching Recently Added */}
-              <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/60 to-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 ease-out hidden sm:flex flex-col justify-end p-4 text-center gap-2 z-20">
+              <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/60 to-black/20 opacity-0 group-hover:opacity-100 transition-opacity duration-200 ease-out hidden sm:pointer-fine:flex flex-col justify-end p-4 text-center gap-2 z-20">
                   <h3 className="text-white font-bold text-sm line-clamp-2 drop-shadow-md">{item.name}</h3>
                   <p className="text-white/80 text-xs mb-2 drop-shadow-md">{item.year || '????'}</p>
                   

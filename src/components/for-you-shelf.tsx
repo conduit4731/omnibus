@@ -8,6 +8,7 @@
 //             Request on each (beta.013), so the loop closes without a download being forced.
 //   Not interested — a per-user dismissal (the shelf is library-level, the dismissal is personal),
 //             undoable from the toast.
+import { SHELF_CARD } from "@/components/list-cards";
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useSession } from "next-auth/react";
@@ -196,7 +197,7 @@ export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismis
             <p className="text-white font-bold text-xs truncate drop-shadow-md">{item.name}</p>
             <p className="text-white/80 text-[10px] font-medium drop-shadow-md mt-0.5 truncate">Because you collect {reason}</p>
           </div>
-          <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/70 to-black/30 opacity-0 group-hover:opacity-100 transition-opacity duration-200 ease-out hidden sm:flex flex-col justify-end p-3 text-center gap-1.5 z-20">
+          <div className="absolute inset-0 bg-linear-to-t from-black/95 via-black/70 to-black/30 opacity-0 group-hover:opacity-100 transition-opacity duration-200 ease-out hidden sm:pointer-fine:flex flex-col justify-end p-3 text-center gap-1.5 z-20">
             <h3 className="text-white font-bold text-sm line-clamp-2 drop-shadow-md">{item.name}</h3>
             <p className="text-white/80 text-[11px] drop-shadow-md">{item.startYear || '????'} · {item.publisher} · {item.countOfIssues} {item.countOfIssues === 1 ? 'issue' : 'issues'}</p>
             <Button size="sm" aria-label={`Details for ${item.name}`} className="w-full min-w-0 font-bold bg-primary hover:bg-primary/90 text-primary-foreground shadow-md border-0 mt-1">Details</Button>
@@ -240,7 +241,7 @@ export function ForYouCard({ item, layout, canRequest, busy, onMonitor, onDismis
   );
 
   if (layout === 'shelf') {
-    return <div className="group relative flex-none w-[calc(50%-0.5rem)] md:w-[calc(25%-0.75rem)] lg:w-[calc(14.285%-0.857rem)] snap-start hover:scale-[1.03] transition-transform duration-200">{cover}{details}</div>;
+    return <div className={`group relative flex-none ${SHELF_CARD} snap-start hover:scale-[1.03] transition-transform duration-200`}>{cover}{details}</div>;
   }
 
   return (
@@ -318,7 +319,7 @@ export function ForYouShelf({ refreshSignal = 0 }: { refreshSignal?: number }) {
           </Link>
         </Button>
       </div>
-      <div className="flex overflow-x-auto gap-4 pb-6 pt-4 px-2 snap-x no-scrollbar -mx-2">
+      <div className="flex overflow-x-auto gap-4 pb-6 pt-4 px-2 snap-x scroll-px-2 no-scrollbar -mx-2">
         {shown.map(item => (
           <ForYouCard key={item.volumeId} item={item} layout="shelf" canRequest={canRequest} busy={busy.has(item.volumeId)} onMonitor={monitor} onDismiss={dismiss} />
         ))}

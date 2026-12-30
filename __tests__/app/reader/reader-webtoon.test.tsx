@@ -53,7 +53,7 @@ describe('Reader webtoon mode (fork)', () => {
         expect(screen.getByText('Mark as read & back to series')).toBeInTheDocument();
     });
 
-    it('Infinite: a tap on the right half scrolls down a little, the left half and buttons do not', async () => {
+    it('Scroll: a tap at the right scrolls down, at the left up, in the middle neither, and buttons keep their own job', async () => {
         mockApi(false);
         const base = global.fetch as any;
         global.fetch = vi.fn().mockImplementation((url: string) => url.includes('/api/reader/preferences')
@@ -67,6 +67,9 @@ describe('Reader webtoon mode (fork)', () => {
         expect(scrollBy.mock.calls[0][0]).toMatchObject({ behavior: 'smooth' });
         scrollBy.mockClear();
         fireEvent.click(page, { clientX: 10 });
+        expect(scrollBy.mock.calls[0][0].top).toBeLessThanOrEqual(0);
+        scrollBy.mockClear();
+        fireEvent.click(page, { clientX: window.innerWidth / 2 });
         fireEvent.click(screen.getByText('Mark as read & back to series'), { clientX: right });
         expect(scrollBy).not.toHaveBeenCalled();
     });

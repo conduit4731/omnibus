@@ -28,8 +28,8 @@ function ListTile({ list, character }: { list: any, character?: Character }) {
     const stack = next ? [next, ...list.items.slice(index + 1, index + 3)] : skipped.length ? skipped.slice(0, 3) : list.items.slice(-3);
     const open = (item: any) => router.push(`/reader?path=${encodeURIComponent(item.issue.filePath)}&series=${encodeURIComponent(item.issue.series.folderPath)}&list=${encodeURIComponent(list.id)}`);
     return (
-        <div className="flex-none w-[88%] sm:w-[calc(50%-0.5rem)] lg:w-[calc(33.333%-0.667rem)] 2xl:w-[calc(25%-0.75rem)] snap-start rounded-xl border border-border bg-card/60 p-3 flex gap-3">
-            <button className="w-32 sm:w-40 shrink-0 py-1" onClick={() => next && open(next)} title={next ? `Read ${label(next)}` : undefined}>
+        <div className="flex-none w-[88%] sm:w-[23rem] xl:w-[calc(33.333%-0.667rem)] snap-start rounded-xl border border-border bg-card/60 p-3 flex gap-3">
+            <button className="w-32 xl:w-40 shrink-0 py-1" onClick={() => next && open(next)} title={next ? `Read ${label(next)}` : undefined}>
                 <FannedCovers covers={stack.map(cover)} className="w-full" />
             </button>
             <div className="min-w-0 flex-1 flex flex-col gap-1.5">
@@ -88,7 +88,7 @@ export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<str
     const shelf = (title: string, icon: React.ReactNode, rows: any[]) => rows.length > 0 && (
         <div className="space-y-2">
             <h2 className="text-2xl font-bold tracking-tight text-foreground flex items-center gap-2">{icon} {title}</h2>
-            <div className="flex overflow-x-auto gap-4 pb-4 pt-2 px-2 snap-x no-scrollbar -mx-2">
+            <div className="flex overflow-x-auto gap-4 pb-4 pt-2 px-2 snap-x scroll-px-2 no-scrollbar -mx-2">
                 {rows.map(l => <ListTile key={l.id} list={l} character={characterOf[l.id]} />)}
             </div>
         </div>

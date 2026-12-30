@@ -5,39 +5,21 @@ import { useSearchParams, useRouter } from "next/navigation"
 import localforage from "localforage"
 import {
   ChevronLeft, ChevronRight, Loader2, Maximize, Minimize, Check,
-  Settings as SettingsIcon, PanelsTopLeft
+  Settings as SettingsIcon, PanelsTopLeft, WandSparkles, Volume2, VolumeX, List, SquarePen
 } from "lucide-react"
-import { PanelView } from "@/components/panel-view"
+import { Group, Seg, Sheet, Slider, Stepper } from "@/components/reader-controls"
+import { SoundSheet, useReaderSound } from "@/components/reader-sound"
+import { SOUNDS } from "@/lib/ambient"
+import { PanelEditor } from "@/components/panel-editor"
+import { forgetSteps, PANEL_DEFAULTS, PanelView, type PanelOptions } from "@/components/panel-view"
 import { useToast } from "@/components/ui/use-toast"
 import { readerHref, nextInList } from "@/lib/reading-list-nav"
 import type { SeriesReply } from '@/types/api/series';
 
-// Fork: Batcave's reader look — top bar height, magnifier size and power
-const BAR_H = 54;
-const LENS_SIZE = 240;
-const LENS_ZOOM = 2.5;
-const TAP_SCROLL = 0.25; // of the screen height, per tap in Infinite mode
-
-function SegLabel({ children }: { children: React.ReactNode }) {
-  return <div className="px-1 text-[11px] font-semibold uppercase tracking-[0.77px] text-[rgba(235,235,245,0.4)]">{children}</div>;
-}
-
-// A settings row: small-caps label over a segmented control, the chosen segment in orange
-function Seg<T extends string>({ label, value, options, onChange }: { label: string, value: T, options: [T, string][], onChange: (v: T) => void }) {
-  return (
-    <div className="space-y-2">
-      <SegLabel>{label}</SegLabel>
-      <div role="radiogroup" aria-label={label} className="flex h-[38px] p-[2px] rounded-[10px] bg-[rgba(118,118,128,0.24)]">
-        {options.map(([v, l]) => (
-          <button key={v} type="button" role="radio" aria-checked={v === value} onClick={() => onChange(v)}
-            className={`flex-1 h-[34px] rounded-[8px] text-[13px] transition-colors ${v === value ? 'bg-[#ffa332] text-black font-semibold shadow-[0_2px_8px_rgba(255,163,50,0.35)]' : 'text-[rgba(235,235,245,0.6)] font-medium hover:text-[rgba(235,235,245,0.87)]'}`}>
-            {l}
-          </button>
-        ))}
-      </div>
-    </div>
-  );
-}
+const LENS_SIZES = { s: 180, m: 240, l: 340 };
+const TAP_SCROLL = 0.75; // of the screen height, per tap at the side in Scroll mode
+const BAR_SHOWN = 3000;  // ms the bar stays after an issue opens
+const AUTO_SCROLL = 20;  // px a second per step of the speed setting
 
 // A top-bar tool: icon plus label (label from xl up), orange while on
 function ToolBtn({ icon, label, active, className, ...rest }: { icon: React.ReactNode, label?: string, active?: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
@@ -78,7 +60,10 @@ function ReaderContent() {
   const [pageUrls, setPageUrls] = useState<Record<string, string>>({});
 
   // UI States
-  const [showUI, setShowUI] = useState(false); 
+  // Fork: the bar shows when an issue opens, then only when asked for: a tap in the middle or at the top edge, the
+  // mouse at the top edge, scrolling up. Reading on puts it away.
+  const [showUI, setShowUI] = useState(true);
+  useEffect(() => { if (loading) return; const t = setTimeout(() => setShowUI(false), BAR_SHOWN); return () => clearTimeout(t); }, [loading]);
   const [hoverTop, setHoverTop] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -112,14 +97,17 @@ function ReaderContent() {
   const [isIdle, setIsIdle] = useState(false);
   const idleTimeout = useRef<NodeJS.Timeout | null>(null);
 
-  // Settings (fork: Batcave's reader settings). readingMode/pageLayout keep their saved names; Batcave's
-  // Paginated / Spread / Web / Infinite map onto them plus `infinite`.
+  // Settings (fork: Batcave's reader settings), saved per series. readingMode/pageLayout keep upstream's names
   const [settings, setSettings] = useState({
       readingMode: 'ltr',
       pageLayout: 'single',
       infinite: false,
-      topBar: 'scroll' as 'scroll' | 'hidden',
       magnifier: false,
+      lensZoom: '2.5' as '1.5' | '2' | '2.5' | '3' | '4',
+      lensSize: 'm' as keyof typeof LENS_SIZES,
+      lensShape: 'circle' as 'circle' | 'rect',
+      scrollSpeed: 3,
+      sharpness: 'auto' as 'auto' | 'on' | 'off',
       clickNav: 'both' as 'both' | 'forward',
       autoMarkRead: true,
       autoBookmark: true,
@@ -129,7 +117,12 @@ function ReaderContent() {
       cropMargins: false
   });
   const [tocOpen, setTocOpen] = useState(false);
-  const [scrolledDown, setScrolledDown] = useState(false);
+  const [panelView, setPanelView] = useState(false);  // panel by panel, remembered per browser
+  const [openGroup, setOpenGroup] = useState<string | null>(null);  // in the settings
+  const [soundOpen, setSoundOpen] = useState(false);
+  const sound = useReaderSound();
+  const [autoScroll, setAutoScroll] = useState<'off' | 'on' | 'paused'>('off');
+  const sharpen = settings.sharpness === 'on' || (settings.sharpness === 'auto' && panelView && settings.readingMode !== 'webtoon');  // Auto: where the page is enlarged
   const lastScrollY = useRef(0);
   const zHeld = useRef(false);
   const [lens, setLens] = useState<{ x: number, y: number, src: string, w: number, h: number, bx: number, by: number } | null>(null);
@@ -151,11 +144,16 @@ function ReaderContent() {
   const nextIssueHref = (n: { path: string, series: string }) =>
     `/reader?path=${encodeURIComponent(n.path)}&series=${encodeURIComponent(n.series)}${listId ? `&list=${encodeURIComponent(listId)}` : ''}`;
 
-  // Fork: panel view (panel by panel), remembered per browser; fromEnd = came back from the next page
-  const [panelView, setPanelView] = useState(false);
+  // Fork: panel view; fromEnd = came back from the next page
   const [panelsFromEnd, setPanelsFromEnd] = useState(false);
+  const [canFix, setCanFix] = useState(false);    // may this user correct the panels of a page?
+  const [editing, setEditing] = useState(false);
   useEffect(() => { try { setPanelView(localStorage.getItem('omnibus-panels') === '1') } catch { /* private mode */ } }, []);
   const togglePanelView = () => { const on = !panelView; setPanelsFromEnd(false); setPanelView(on); try { localStorage.setItem('omnibus-panels', on ? '1' : '0') } catch { /* private mode */ } };
+
+  const [panelOptions, setPanelOptions] = useState<PanelOptions>(PANEL_DEFAULTS);
+  useEffect(() => { try { setPanelOptions(o => ({ ...o, ...JSON.parse(localStorage.getItem('omnibus-panel-options') || '{}') })) } catch { /* private mode */ } }, []);
+  const setPanelOption = <K extends keyof PanelOptions>(k: K, v: PanelOptions[K]) => { const o = { ...panelOptions, [k]: v }; setPanelOptions(o); try { localStorage.setItem('omnibus-panel-options', JSON.stringify(o)) } catch { /* private mode */ } };
 
   // Per-series reader preferences: seriesId identifies the series; prefsLoaded gates saving until the
   // saved prefs have been fetched + merged, so we never overwrite them with defaults on first load.
@@ -356,9 +354,10 @@ function ReaderContent() {
     if (!pageName) return "";
     if (pageUrls[pageName]) return pageUrls[pageName];
     // Dynamic fallback to the API route with cropping setting
-    return `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}`;
-  }, [pageUrls, filePath, settings.cropMargins]);
-  const getPanelsUrl = (pageName: string) => `/api/reader/panels?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}&rtl=${settings.readingMode === 'rtl'}`;
+    return `/api/reader/image?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}${sharpen ? '&sharp=true' : ''}`;
+  }, [pageUrls, filePath, settings.cropMargins, sharpen]);
+  const hideBar = useCallback(() => setShowUI(false), []);
+  const getPanelsUrl = (pageName: string, index: number) => `/api/reader/panels?path=${encodeURIComponent(filePath!)}&page=${encodeURIComponent(pageName)}&crop=${settings.cropMargins}&rtl=${settings.readingMode === 'rtl'}&i=${index}&n=${pages.length}`;
 
   useEffect(() => {
       if (!pages.length || !filePath) return;
@@ -382,7 +381,8 @@ function ReaderContent() {
       }
   }, [currentIndex, pages, filePath, getStep, settings.pageLayout, loadCachedPage, getPageUrl]);
 
-  useEffect(() => { if (settings.readingMode !== 'webtoon') if (scrollRef.current) scrollRef.current.scrollTop = 0; }, [currentIndex, settings.readingMode]);
+  // lastScrollY: a new page starting at the top is not "scrolled up"
+  useEffect(() => { if (settings.readingMode !== 'webtoon' && scrollRef.current) { lastScrollY.current = 0; scrollRef.current.scrollTop = 0; } }, [currentIndex, settings.readingMode]);
 
   // Clear the page-load error overlay whenever the page changes or the pages reload.
   useEffect(() => { setPageLoadError(false); }, [currentIndex, pages]);
@@ -428,13 +428,14 @@ function ReaderContent() {
   }, []);
 
   const nextPage = useCallback(() => {
+    setShowUI(false);
     const step = getStep();
     if (currentIndex < pages.length - step) {
         setCurrentIndex(prev => prev + step);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (currentIndex < pages.length - 1) {
         setCurrentIndex(pages.length - 1);
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     } else if (nextIssue) {
         // Force sync the current issue as 100% complete before moving on
         if (settings.autoMarkRead) fetch('/api/progress', {
@@ -454,16 +455,17 @@ function ReaderContent() {
         // replace, not push: Close still goes Back to wherever the reading started (a series page, or the list).
         router.replace(nextIssue.href);
     }
-  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, showUI, triggerPageToast, filePath, getAuthHeaders, settings.autoMarkRead]);
+  }, [currentIndex, pages.length, nextIssue, router, toast, getStep, triggerPageToast, filePath, getAuthHeaders, settings.autoMarkRead]);
 
   const prevPage = useCallback(() => {
+    setShowUI(false);
     if (currentIndex > 0) {
         let step = (settings.pageLayout === 'double') ? 2 : (settings.pageLayout === 'double-no-cover' && currentIndex === 1) ? 1 : 2;
         if (settings.pageLayout === 'single') step = 1;
         setCurrentIndex(prev => Math.max(0, prev - step));
-        if (!showUI) triggerPageToast();
+        triggerPageToast();
     }
-  }, [currentIndex, settings.pageLayout, showUI, triggerPageToast]);
+  }, [currentIndex, settings.pageLayout, triggerPageToast]);
 
   const toggleReadStatus = async () => {
       const newStatus = !isMarkedRead;
@@ -603,10 +605,13 @@ function ReaderContent() {
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (editing) return;
       if (panelView && settings.readingMode !== 'webtoon' && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) return;  // PanelView turns
       if (e.key === 'ArrowRight') { if (settings.readingMode === 'rtl') prevPage(); else nextPage(); }
       if (e.key === 'ArrowLeft') { if (settings.readingMode === 'rtl') nextPage(); else prevPage(); }
-      if (e.key === 'Escape') { if (settingsOpen) { setSettingsOpen(false); return; } if (tocOpen) { setTocOpen(false); return; } if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
+      if ((e.key === 'a' || e.key === 'A') && !e.metaKey && !e.ctrlKey && settings.readingMode === 'webtoon') setAutoScroll(v => v === 'off' ? 'on' : 'off');
+      if (e.key === ' ' && autoScroll !== 'off') { e.preventDefault(); setAutoScroll(v => v === 'on' ? 'paused' : 'on'); }
+      if (e.key === 'Escape') { if (soundOpen) { setSoundOpen(false); return; } if (autoScroll !== 'off' && !settingsOpen) { setAutoScroll('off'); return; } if (settingsOpen) { setSettingsOpen(false); return; } if (tocOpen) { setTocOpen(false); return; } if (isFullscreen) document.exitFullscreen(); else handleReaderClose(); }
       if (e.key === '=' || e.key === '+') setZoomLevel(z => Math.min(z + 10, 300));
       if (e.key === '-') setZoomLevel(z => Math.max(z - 10, 50));
       if (e.key === 'z' || e.key === 'Z') zHeld.current = true;
@@ -615,7 +620,7 @@ function ReaderContent() {
     window.addEventListener('keydown', handleKeyDown);
     window.addEventListener('keyup', handleKeyUp);
     return () => { window.removeEventListener('keydown', handleKeyDown); window.removeEventListener('keyup', handleKeyUp); };
-  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, panelView, settingsOpen, tocOpen]);
+  }, [nextPage, prevPage, router, settings.readingMode, isFullscreen, handleReaderClose, panelView, settingsOpen, tocOpen, soundOpen, autoScroll, editing]);
 
   const handleMouseDown = (e: React.MouseEvent) => {
       if (zoomLevel === 100) return;
@@ -636,50 +641,77 @@ function ReaderContent() {
 
   const handleMouseUp = () => setIsDragging(false);
 
-  // Fork (Batcave): a click on the page turns it — left half back, right half forward (mirrored for RTL);
-  // "Forward only" turns forward wherever you click. Zoomed pages pan instead.
+  // Fork: the same three tap zones in every mode: left back, middle shows or hides the bar, right forward (mirrored
+  // for RTL). "Forward only" turns forward on both sides. A zoomed page pans, so there a tap anywhere is the bar.
+  const zoneOf = (e: React.MouseEvent) => e.clientX < window.innerWidth * 0.3 ? 'left' : e.clientX > window.innerWidth * 0.7 ? 'right' : 'middle';
   const handleClickCanvas = (e: React.MouseEvent) => {
-      if (zoomLevel !== 100) return;
-      const leftHalf = e.clientX < window.innerWidth / 2;
-      if (settings.clickNav === 'both' && leftHalf !== (settings.readingMode === 'rtl')) prevPage(); else nextPage();
+      const zone = zoneOf(e);
+      if (zoomLevel !== 100) { if (Math.hypot(e.pageX - dragStart.x, e.pageY - dragStart.y) < 6) setShowUI(v => !v); return; }
+      if (zone === 'middle') setShowUI(v => !v);
+      else if (settings.clickNav === 'both' && (zone === 'left') !== (settings.readingMode === 'rtl')) prevPage();
+      else nextPage();
   };
 
-  // Top bar "Show on scroll up": hides while scrolling down, comes back on the first scroll up
+  // Scrolling down puts the bar away, scrolling up brings it back
   const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
-      const y = e.currentTarget.scrollTop;
-      if (Math.abs(y - lastScrollY.current) < 8) return;
-      setScrolledDown(y > lastScrollY.current && y > BAR_H);
+      const y = e.currentTarget.scrollTop, before = lastScrollY.current;
+      if (Math.abs(y - before) < 8) return;
       lastScrollY.current = y;
+      setShowUI(y < before);
   };
 
-  // Infinite mode: a tap on the right half scrolls a little further down
+  // Scroll mode: a tap at the side scrolls most of a screen
   const handleWebTap = (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!settings.infinite || e.clientX < window.innerWidth / 2 || (e.target as HTMLElement).closest('button')) return;
-      e.currentTarget.scrollBy({ top: e.currentTarget.clientHeight * TAP_SCROLL, behavior: 'smooth' });
+      if ((e.target as HTMLElement).closest('button')) return;
+      if (autoScroll !== 'off') { setAutoScroll(autoScroll === 'on' ? 'paused' : 'on'); setShowUI(autoScroll === 'on'); return; }
+      const zone = zoneOf(e), el = e.currentTarget;
+      if (zone === 'middle') return setShowUI(v => !v);
+      el.scrollBy({ top: el.clientHeight * TAP_SCROLL * (zone === 'left' && settings.clickNav === 'both' ? -1 : 1), behavior: 'smooth' });
   };
 
-  // Magnifier: hold Z over a page
-  const handleLens = (e: React.MouseEvent) => {
-      if (!settings.magnifier || !zHeld.current) return;
+  // Magnifier: follows the mouse while it is on, or while Z is held
+  const handleLens = (e: React.PointerEvent) => {
+      if (e.pointerType !== 'mouse' || !(settings.magnifier || zHeld.current)) return;
       const img = (e.target as HTMLElement).closest('img');
       if (!img) { setLens(null); return; }
-      const r = img.getBoundingClientRect();
-      setLens({ x: e.clientX, y: e.clientY, src: img.currentSrc || img.src, w: r.width * LENS_ZOOM, h: r.height * LENS_ZOOM,
-          bx: LENS_SIZE / 2 - (e.clientX - r.left) * LENS_ZOOM, by: LENS_SIZE / 2 - (e.clientY - r.top) * LENS_ZOOM });
+      const r = img.getBoundingClientRect(), zoom = Number(settings.lensZoom), size = LENS_SIZES[settings.lensSize];
+      const w = settings.lensShape === 'rect' ? size * 1.6 : size;
+      setLens({ x: e.clientX, y: e.clientY, src: img.currentSrc || img.src, w: r.width * zoom, h: r.height * zoom,
+          bx: w / 2 - (e.clientX - r.left) * zoom, by: size / 2 - (e.clientY - r.top) * zoom });
   };
+
+  // Auto-scroll (Scroll mode): a tap or Space pauses it and goes on, Escape ends it
+  const scrolling = autoScroll === 'on' && settings.readingMode === 'webtoon' && !settingsOpen && !soundOpen && !tocOpen;
+  useEffect(() => {
+      const el = webtoonRef.current;
+      if (!scrolling || !el) return;
+      let y = el.scrollTop, last = performance.now(), frame = 0;
+      const step = (now: number) => {
+          if (Math.abs(el.scrollTop - y) > 2) y = el.scrollTop;  // scrolled by hand in between
+          y += settings.scrollSpeed * AUTO_SCROLL * Math.min(now - last, 100) / 1000;  // a hidden tab gets no frames: do not jump
+          last = now;
+          el.scrollTop = y;
+          frame = requestAnimationFrame(step);
+      };
+      frame = requestAnimationFrame(step);
+      return () => cancelAnimationFrame(frame);
+  }, [scrolling, settings.scrollSpeed, loading]);
 
   if (error) return <div className="p-10 text-center text-red-500 font-bold">Error: {error}</div>;
   if (loading) return <div className="flex h-screen w-screen items-center justify-center bg-black"><Loader2 className="w-10 h-10 animate-spin text-white" /></div>;
 
   const isWeb = settings.readingMode === 'webtoon';
-  const mode = isWeb ? (settings.infinite ? 'infinite' : 'web') : settings.pageLayout === 'single' ? 'paginated' : 'spread';
-  const setMode = (m: string) => setSettings(s => ({ ...s,
-      readingMode: m === 'web' || m === 'infinite' ? 'webtoon' : s.readingMode === 'webtoon' ? 'ltr' : s.readingMode,
-      pageLayout: m === 'spread' ? 'double-no-cover' : 'single',
-      infinite: m === 'infinite' }));
+  const mode = isWeb ? 'scroll' : panelView ? 'panels' : settings.pageLayout === 'single' ? 'paginated' : 'spread';
+  const setMode = (m: string) => {
+      if ((m === 'panels') !== panelView) togglePanelView();
+      setSettings(s => ({ ...s,
+          readingMode: m === 'scroll' ? 'webtoon' : s.readingMode === 'webtoon' ? 'ltr' : s.readingMode,
+          pageLayout: m === 'spread' ? 'double-no-cover' : m === 'paginated' ? 'single' : s.pageLayout }));
+      setAutoScroll('off');
+  };
   const set = <K extends keyof typeof settings>(k: K, v: (typeof settings)[K]) => setSettings(s => ({ ...s, [k]: v }));
-  const barVisible = settingsOpen || tocOpen || hoverTop || (settings.topBar === 'scroll' ? !scrolledDown : showUI);
-  const pad = settings.topBar === 'scroll' ? BAR_H : 0;
+  const fixPanels = () => { setSettingsOpen(false); setShowUI(false); setHoverTop(false); setEditing(true); };
+  const barVisible = !editing && (settingsOpen || soundOpen || tocOpen || hoverTop || showUI);
   const hideCursor = isIdle && !barVisible;
   const isZoomed = zoomLevel !== 100;
   const isDouble = !isWeb && (settings.pageLayout === 'double' || (settings.pageLayout === 'double-no-cover' && currentIndex !== 0));
@@ -691,7 +723,7 @@ function ReaderContent() {
       if (settings.imageWidth === 'manual') return { width: settings.widthPx * zoomLevel / 100 / share, maxWidth: 'none' };
       if (isZoomed) return { width: `${zoomLevel / share}vw`, maxWidth: 'none' };
       if (settings.imageWidth === 'at-least') return { minWidth: `min(${settings.widthPx / share}px, ${100 / share}%)`, maxWidth: `${100 / share}%` };
-      if (settings.imageWidth === 'fit-height') return { height: `calc(100dvh - ${pad}px)`, width: 'auto', maxWidth: `${100 / share}%`, objectFit: 'contain' };
+      if (settings.imageWidth === 'fit-height') return { height: '100dvh', width: 'auto', maxWidth: `${100 / share}%`, objectFit: 'contain' };
       return { maxWidth: `${100 / share}%` };
   };
   const pageStyle = { ...widthStyle(isDouble ? 2 : 1), filter };
@@ -705,26 +737,26 @@ function ReaderContent() {
   return (
     <div className={`relative h-screen w-screen bg-black overflow-hidden flex flex-col items-center justify-center select-none ${hideCursor ? 'cursor-none' : ''}`}>
 
-      {/* Mouse at the top edge (or a tap there) brings the bar back */}
-      <div className="absolute top-0 left-0 w-full h-5 z-40" onMouseEnter={() => setHoverTop(true)} onMouseLeave={() => setHoverTop(false)} onClick={() => setShowUI(v => !v)} />
+      {/* The mouse at the top edge, or a tap there, brings the bar back. Touch only taps: the hover a tap leaves behind would hold the bar open */}
+      <div data-testid="bar-edge" className="absolute top-0 left-0 w-full h-5 pointer-coarse:h-14 z-40" onPointerEnter={e => { if (e.pointerType === 'mouse') setHoverTop(true); }} onPointerLeave={() => setHoverTop(false)} onClick={() => setShowUI(true)} />
 
       {/* TOP BAR (Batcave): back + series · table of contents · tools */}
       <header
         className={`fixed top-0 inset-x-0 z-50 h-[54px] flex items-center gap-3 px-4 text-[13px] font-bold text-[#f2f2f7] bg-[rgba(30,30,30,0.72)] backdrop-blur-[12px] backdrop-saturate-[1.6] transition-transform duration-300 ${barVisible ? 'translate-y-0' : '-translate-y-full'}`}
-        onMouseEnter={() => setHoverTop(true)}
-        onMouseLeave={() => setHoverTop(false)}
+        onPointerEnter={e => { if (e.pointerType === 'mouse') setHoverTop(true); }}
+        onPointerLeave={() => setHoverTop(false)}
       >
-        <button type="button" aria-label="Close" onClick={handleReaderClose} className="flex flex-1 items-center gap-2 min-w-0 text-left hover:opacity-80">
+        <button type="button" aria-label="Close" onClick={handleReaderClose} className="flex sm:flex-1 h-full items-center gap-2 min-w-0 text-left hover:opacity-80">
             <ChevronLeft className="w-5 h-5 shrink-0 text-[#ffa332]" strokeWidth={3} />
             <span className="truncate text-[15px] hidden sm:inline">{seriesName}</span>
         </button>
 
-        <div className="flex items-center h-[38px] max-w-[46vw] sm:max-w-[34vw] rounded-[10px] bg-[rgba(118,118,128,0.24)] px-1">
+        <div className="flex flex-1 sm:flex-initial min-w-0 justify-between items-center h-[38px] sm:max-w-[34vw] rounded-[10px] bg-[rgba(118,118,128,0.24)] px-1">
             <button type="button" aria-label="Previous issue" title={prevIssue?.name} disabled={!prevIssue} onClick={() => prevIssue && router.replace(nextIssueHref(prevIssue))} className="p-1.5 text-[#ffa332] disabled:opacity-30">
                 <ChevronLeft className="w-4 h-4" strokeWidth={3} />
             </button>
             <button type="button" onClick={() => setTocOpen(o => !o)} className="flex flex-col items-center min-w-0 px-2 leading-tight">
-                <span className="text-[9px] font-semibold uppercase tracking-[0.77px] text-[rgba(235,235,245,0.4)]">Table of contents</span>
+                <span className="text-[9px] font-semibold uppercase tracking-[0.77px] whitespace-nowrap text-[rgba(235,235,245,0.4)]">Table of contents</span>
                 <span className="truncate max-w-full">{issueName}</span>
             </button>
             <button type="button" aria-label="Next issue" title={nextIssue?.name} disabled={!nextIssue} onClick={() => nextIssue && router.replace(nextIssue.href)} className="p-1.5 text-[#ffa332] disabled:opacity-30">
@@ -732,9 +764,12 @@ function ReaderContent() {
             </button>
         </div>
 
-        <nav className="flex flex-1 items-center justify-end gap-3 xl:gap-5 min-w-0">
+        <nav className="flex sm:flex-1 items-center justify-end gap-3 xl:gap-5 min-w-0">
             <ToolBtn icon={<Check strokeWidth={3} />} label="Read" active={isMarkedRead} onClick={toggleReadStatus} />
-            {!isWeb && <ToolBtn icon={<PanelsTopLeft />} label="Panels" active={panelView} onClick={togglePanelView} title={panelView ? "Panel-Ansicht aus" : "Panel für Panel lesen (KI)"} />}
+            <ToolBtn icon={<PanelsTopLeft />} label="Panels" active={mode === 'panels'} onClick={() => mode === 'panels' ? togglePanelView() : setMode('panels')} title={mode === 'panels' ? "Read whole pages" : "Read panel by panel"} />
+            {mode === 'panels' && canFix && <ToolBtn icon={<SquarePen />} label="Fix Panels" onClick={fixPanels} className="hidden sm:flex" />}
+            <ToolBtn icon={<WandSparkles />} label="Sharpness" active={sharpen} onClick={() => set('sharpness', sharpen ? 'off' : 'on')} title={sharpen ? "Sharpness off" : "Sharpness on"} className="hidden sm:flex" />
+            <ToolBtn icon={sound.playing ? <Volume2 /> : <VolumeX />} label="Sound" active={!!sound.playing} onClick={() => setSoundOpen(true)} title="Background sound" className="hidden sm:flex" />
             <ToolBtn icon={isFullscreen ? <Minimize /> : <Maximize />} onClick={toggleFullscreen} title="Fullscreen" className="hidden sm:flex" />
             <ToolBtn icon={<SettingsIcon />} label="Settings" onClick={() => setSettingsOpen(true)} />
         </nav>
@@ -757,8 +792,8 @@ function ReaderContent() {
 
       {/* CANVAS */}
       {isWeb ? (
-          <div ref={webtoonRef} onScroll={handleScroll} onClick={handleWebTap} onMouseMove={handleLens} onMouseLeave={() => setLens(null)}
-              className={`absolute inset-0 z-10 overflow-auto touch-manipulation flex flex-col ${wide ? 'items-start' : 'items-center'}`} style={{ paddingTop: pad }}>
+          <div ref={webtoonRef} onScroll={handleScroll} onClick={handleWebTap} onPointerMove={handleLens} onMouseLeave={() => setLens(null)}
+              className={`absolute inset-0 z-10 overflow-auto touch-manipulation flex flex-col ${wide ? 'items-start' : 'items-center'}`}>
               {pages.map((p, i) => (
                   <img
                       key={p}
@@ -787,28 +822,40 @@ function ReaderContent() {
                   </div>
               )}
           </div>
+      ) : panelView && editing ? (
+          <PanelEditor
+              src={getPageUrl(pages[currentIndex])}
+              panelsUrl={getPanelsUrl(pages[currentIndex], currentIndex)}
+              onClose={saved => { if (saved) forgetSteps(getPanelsUrl(pages[currentIndex], currentIndex)); setPanelsFromEnd(false); setEditing(false); }}
+          />
       ) : panelView ? (
           <PanelView
-              key={getPanelsUrl(pages[currentIndex])}  // fresh state per page
+              key={getPanelsUrl(pages[currentIndex], currentIndex)}  // fresh state per page
               src={getPageUrl(pages[currentIndex])}
-              panelsUrl={getPanelsUrl(pages[currentIndex])}
-              nextPanelsUrls={pages.slice(currentIndex + 1, currentIndex + 3).map(getPanelsUrl)}
+              panelsUrl={getPanelsUrl(pages[currentIndex], currentIndex)}
+              nextPanelsUrls={pages.slice(currentIndex + 1, currentIndex + 3).map((p, k) => getPanelsUrl(p, currentIndex + 1 + k))}
+              options={panelOptions}
+              canSkip={currentIndex > 0 && currentIndex < pages.length - 1}
+              pageLabel={`Page ${currentIndex + 1} / ${pages.length}`}
               rtl={settings.readingMode === 'rtl'}
+              forwardOnly={settings.clickNav === 'forward'}
               enterAtEnd={panelsFromEnd}
               imgStyle={filter ? { filter } : undefined}
               onToggleUI={() => setShowUI(v => !v)}
+              onStep={hideBar}
+              onFound={found => setCanFix(!!found?.canFix)}
               // one page per step, also in double-page layout; past the last page nextPage() opens the next issue
-              onNextPage={() => { setPanelsFromEnd(false); if (currentIndex < pages.length - 1) setCurrentIndex(currentIndex + 1); else nextPage(); }}
-              onPrevPage={() => { if (currentIndex > 0) { setPanelsFromEnd(true); setCurrentIndex(currentIndex - 1); } }}
+              onNextPage={() => { hideBar(); setPanelsFromEnd(false); if (currentIndex < pages.length - 1) setCurrentIndex(currentIndex + 1); else nextPage(); }}
+              onPrevPage={() => { hideBar(); if (currentIndex > 0) { setPanelsFromEnd(true); setCurrentIndex(currentIndex - 1); } }}
           />
       ) : (
           <div
               ref={scrollRef}
               onScroll={handleScroll}
               className={`absolute inset-0 z-10 overflow-auto ${isZoomed ? 'cursor-grab active:cursor-grabbing' : ''}`}
-              style={{ paddingTop: pad }}
               onMouseDown={isZoomed ? handleMouseDown : undefined}
-              onMouseMove={e => { if (isZoomed) handleMouseMove(e); handleLens(e); }}
+              onMouseMove={isZoomed ? handleMouseMove : undefined}
+              onPointerMove={handleLens}
               onMouseUp={isZoomed ? handleMouseUp : undefined}
               onMouseLeave={() => { handleMouseUp(); setLens(null); }}
               onTouchStart={handleTouchStart}
@@ -853,59 +900,84 @@ function ReaderContent() {
           </div>
       )}
 
-      {/* MAGNIFIER (hold Z) */}
-      {lens && (
-          <div className="fixed z-[45] pointer-events-none rounded-full border-2 border-white/80 shadow-2xl bg-no-repeat"
-              style={{ left: lens.x - LENS_SIZE / 2, top: lens.y - LENS_SIZE / 2, width: LENS_SIZE, height: LENS_SIZE, filter,
-                  backgroundImage: `url("${lens.src}")`, backgroundSize: `${lens.w}px ${lens.h}px`, backgroundPosition: `${lens.bx}px ${lens.by}px` }} />
-      )}
+      {/* MAGNIFIER */}
+      {lens && (() => {
+          const height = LENS_SIZES[settings.lensSize], rect = settings.lensShape === 'rect', width = rect ? height * 1.6 : height;
+          return <div className={`fixed z-[45] pointer-events-none border-2 border-white/80 shadow-2xl bg-no-repeat ${rect ? 'rounded-2xl' : 'rounded-full'}`}
+              style={{ left: lens.x - width / 2, top: lens.y - height / 2, width, height, filter,
+                  backgroundImage: `url("${lens.src}")`, backgroundSize: `${lens.w}px ${lens.h}px`, backgroundPosition: `${lens.bx}px ${lens.by}px` }} />;
+      })()}
 
       {/* PAGE INDICATOR: with the bar, and briefly after each page turn */}
-      {!isWeb && (
+      {!isWeb && !panelView && (
           <div className={`fixed bottom-4 right-4 z-40 px-3 py-1.5 rounded-lg bg-[rgba(28,28,30,0.85)] backdrop-blur-[16px] text-[13px] font-bold text-[#f2f2f7] pointer-events-none transition-opacity duration-300 ${barVisible || showPageToast ? 'opacity-100' : 'opacity-0'}`}>
               Page {currentIndex + 1} / {pages.length}
           </div>
       )}
 
-      {/* SETTINGS (Batcave): a sheet from the right over the blurred page */}
+      {soundOpen && <SoundSheet sound={sound} onClose={() => setSoundOpen(false)} />}
+
+      {/* SETTINGS (Batcave): the page at the top, the rest folded away with what is set in it */}
       {settingsOpen && (
-          <>
-              <div className="fixed inset-0 z-[60] bg-black/20 backdrop-blur-md" onClick={() => setSettingsOpen(false)} />
-              <aside className="fixed inset-y-0 right-0 z-[61] w-[400px] max-w-full overflow-y-auto text-[13px] font-bold text-[#f2f2f7] bg-[rgba(28,28,30,0.85)] backdrop-blur-[16px] backdrop-saturate-[1.8]" aria-label="Settings">
-                  <div className="sticky top-0 z-10 h-[54px] flex items-center justify-center px-[10px] text-[16px] text-[rgba(235,235,245,0.87)] bg-[rgba(28,28,30,0.85)]">
-                      Settings
-                      <button type="button" onClick={() => setSettingsOpen(false)} className="absolute right-[10px] h-8 px-2.5 rounded-[10px] text-[17px] font-normal text-[#ffa332] hover:bg-white/5">Done</button>
-                  </div>
-                  <div className="px-4 pt-2 pb-8 space-y-[22px]">
-                      <Seg label="Reading Mode" value={mode} onChange={setMode} options={[['paginated', 'Paginated'], ['spread', 'Spread'], ['web', 'Web'], ['infinite', 'Infinite']]} />
-                      {!isWeb && <Seg label="Reading Direction" value={settings.readingMode} onChange={v => set('readingMode', v)} options={[['ltr', 'Left to Right'], ['rtl', 'Right to Left']]} />}
-                      <Seg label="Top Bar" value={settings.topBar} onChange={v => set('topBar', v)} options={[['scroll', 'Show on scroll up'], ['hidden', 'Always hidden']]} />
-                      <Seg label="Magnifier (Z key)" value={settings.magnifier ? 'on' : 'off'} onChange={v => set('magnifier', v === 'on')} options={[['on', 'On'], ['off', 'Off']]} />
-                      <Seg label="Click Navigation on Image" value={settings.clickNav} onChange={v => set('clickNav', v)} options={[['both', 'Forward and Back'], ['forward', 'Forward Only']]} />
-                      <Seg label="Automatically Mark Chapter Read" value={settings.autoMarkRead ? 'yes' : 'no'} onChange={v => set('autoMarkRead', v === 'yes')} options={[['yes', 'Yes'], ['no', 'No']]} />
-                      <Seg label="Automatic Bookmark" value={settings.autoBookmark ? 'yes' : 'no'} onChange={v => set('autoBookmark', v === 'yes')} options={[['yes', 'Yes'], ['no', 'No']]} />
-                      <div className="space-y-2">
-                          <Seg label="Image Width" value={settings.imageWidth} onChange={v => set('imageWidth', v)} options={[['auto', 'Auto'], ['manual', 'Manual'], ['at-least', 'At Least'], ['fit-height', 'Fit Height']]} />
-                          {(settings.imageWidth === 'manual' || settings.imageWidth === 'at-least') && (
-                              <div className="flex items-center h-[38px] p-[2px] rounded-[10px] bg-[rgba(118,118,128,0.24)]">
-                                  <button type="button" aria-label="Narrower" onClick={() => set('widthPx', Math.max(300, settings.widthPx - 50))} className="w-12 h-[34px] rounded-[8px] bg-[#ffa332] text-black font-semibold shadow-[0_2px_8px_rgba(255,163,50,0.35)]">-</button>
-                                  <span className="flex-1 text-center">{settings.widthPx}px</span>
-                                  <button type="button" aria-label="Wider" onClick={() => set('widthPx', Math.min(4000, settings.widthPx + 50))} className="w-12 h-[34px] rounded-[8px] bg-[#ffa332] text-black font-semibold shadow-[0_2px_8px_rgba(255,163,50,0.35)]">+</button>
-                              </div>
+          <Sheet title="Settings" onClose={() => setSettingsOpen(false)}
+              footer={<button type="button" onClick={() => { setSettingsOpen(false); setTocOpen(true); }} className="flex-1 h-11 rounded-[10px] bg-white/[0.08] hover:bg-white/15 flex items-center justify-center gap-2"><List className="w-4 h-4" /> Table of Contents</button>}>
+              <div className="p-4 space-y-3.5">
+                  <Seg label="Reading Mode" value={mode} onChange={setMode} options={[['paginated', 'Page'], ['spread', 'Two Pages'], ['scroll', 'Scroll'], ['panels', 'Panels']]} />
+                  {mode !== 'paginated' && (
+                      <div className="rounded-[10px] bg-[#ffa332]/15 px-3 py-2 space-y-2">
+                          {mode === 'spread' && <Seg inline label="Cover on Its Own" value={settings.pageLayout} onChange={v => set('pageLayout', v)} options={[['double-no-cover', 'Yes'], ['double', 'No']]} />}
+                          {mode === 'scroll' && <Seg inline label="After the Last Page" value={settings.infinite ? 'next' : 'stop'} onChange={v => set('infinite', v === 'next')} options={[['stop', 'Stop'], ['next', 'Next Issue']]} />}
+                          {mode === 'panels' && (
+                              <>
+                                  <Seg label="Zoom Into" value={panelOptions.bubbles ? 'bubbles' : 'panels'} onChange={v => setPanelOption('bubbles', v === 'bubbles')} options={[['bubbles', 'Panels and Bubbles'], ['panels', 'Panels Only']]} />
+                                  <Seg label="Show the Whole Page" value={panelOptions.page} onChange={v => setPanelOption('page', v)} options={[['start', 'First'], ['end', 'Last'], ['both', 'Both'], ['never', 'Never']]} />
+                                  <Seg label="Covers, Ads and Credits" value={panelOptions.extras} onChange={v => setPanelOption('extras', v)} options={[['show', 'Show Once'], ['skip', 'Skip']]} />
+                                  {canFix && <button type="button" onClick={fixPanels} className="w-full h-11 rounded-[10px] bg-white/[0.08] hover:bg-white/15 flex items-center justify-center gap-2"><SquarePen className="w-4 h-4" /> Fix Panels on This Page</button>}
+                              </>
                           )}
                       </div>
-                      <div className="space-y-2">
-                          <SegLabel>Brightness</SegLabel>
-                          <div className="rounded-[10px] bg-[rgba(118,118,128,0.24)] px-3 pt-3 pb-2">
-                              <input type="range" min={30} max={100} step={5} value={Math.min(settings.brightness, 100)} aria-label="Brightness"
-                                  onChange={e => set('brightness', parseInt(e.target.value))} className="w-full accent-[#ffa332] cursor-pointer" />
-                              <div className="text-center mt-1 font-semibold text-[rgba(235,235,245,0.6)]">{Math.min(settings.brightness, 100)}%</div>
-                          </div>
+                  )}
+                  {mode !== 'panels' && <Seg label="Image Width" value={settings.imageWidth} onChange={v => set('imageWidth', v)} options={[['auto', 'Auto'], ['manual', 'Manual'], ['at-least', 'At Least'], ['fit-height', 'Fit Height']]} />}
+                  {mode !== 'panels' && (settings.imageWidth === 'manual' || settings.imageWidth === 'at-least') && (
+                      <Stepper label={`${settings.widthPx}px`} less="Narrower" more="Wider" onLess={() => set('widthPx', Math.max(300, settings.widthPx - 50))} onMore={() => set('widthPx', Math.min(4000, settings.widthPx + 50))} />
+                  )}
+                  <Slider label="Brightness" min={30} max={100} step={5} value={Math.min(settings.brightness, 100)} onChange={v => set('brightness', v)} />
+                  <Seg label="Page Sharpness" value={settings.sharpness} onChange={v => set('sharpness', v)} options={[['auto', 'Auto'], ['on', 'On'], ['off', 'Off']]} />
+              </div>
+
+              <Group title="Reading Tools" open={openGroup === 'tools'} onToggle={() => setOpenGroup(g => g === 'tools' ? null : 'tools')}
+                  summary={[`Sound ${sound.playing ? SOUNDS[sound.playing] : 'Off'}`, ...(isWeb ? [`Auto-Scroll ${autoScroll === 'off' ? 'Off' : 'On'}`] : []), `Crop ${settings.cropMargins ? 'On' : 'Off'}`].join(' · ')}>
+                  <Seg inline label="Sound" value={sound.playing ? 'on' : 'off'} onChange={v => { if (v === 'off') sound.stop(); else if (v === 'on') sound.play(sound.last); else { setSettingsOpen(false); setSoundOpen(true); } }} options={[['off', 'Off'], ['on', 'On'], ['choose', 'Choose…']]} />
+                  {isWeb && (
+                      <>
+                          <Seg inline label="Auto-Scroll" hint="A" value={autoScroll === 'off' ? 'off' : 'on'} onChange={v => { setAutoScroll(v === 'on' ? 'on' : 'off'); if (v === 'on') { setSettingsOpen(false); setShowUI(false); } }} options={[['on', 'On'], ['off', 'Off']]} />
+                          <Stepper label={`Speed ${settings.scrollSpeed} / 10`} less="Slower" more="Faster" onLess={() => set('scrollSpeed', Math.max(1, settings.scrollSpeed - 1))} onMore={() => set('scrollSpeed', Math.min(10, settings.scrollSpeed + 1))} />
+                      </>
+                  )}
+                  <Seg inline label="Crop White Margins" value={settings.cropMargins ? 'on' : 'off'} onChange={v => set('cropMargins', v === 'on')} options={[['on', 'On'], ['off', 'Off']]} />
+                  {/* follows the mouse, so there is nothing to offer on a touch screen */}
+                  {mode !== 'panels' && (
+                      <div className="space-y-2 pointer-coarse:hidden">
+                          <Seg inline label="Magnifier" hint="hold Z" value={settings.magnifier ? 'on' : 'off'} onChange={v => { set('magnifier', v === 'on'); setLens(null); }} options={[['on', 'On'], ['off', 'Off']]} />
+                          {settings.magnifier && (
+                              <>
+                                  <Seg label="Zoom" value={settings.lensZoom} onChange={v => set('lensZoom', v)} options={[['1.5', '1.5×'], ['2', '2×'], ['2.5', '2.5×'], ['3', '3×'], ['4', '4×']]} />
+                                  <Seg inline label="Size" value={settings.lensSize} onChange={v => set('lensSize', v)} options={[['s', 'S'], ['m', 'M'], ['l', 'L']]} />
+                                  <Seg inline label="Shape" value={settings.lensShape} onChange={v => set('lensShape', v)} options={[['circle', 'Circle'], ['rect', 'Rectangle']]} />
+                              </>
+                          )}
                       </div>
-                      <Seg label="Auto-Crop Margins" value={settings.cropMargins ? 'on' : 'off'} onChange={v => set('cropMargins', v === 'on')} options={[['on', 'On'], ['off', 'Off']]} />
-                  </div>
-              </aside>
-          </>
+                  )}
+              </Group>
+
+              <Group title="Navigation & Progress" open={openGroup === 'nav'} onToggle={() => setOpenGroup(g => g === 'nav' ? null : 'nav')}
+                  summary={[settings.clickNav === 'both' ? 'Tap Both' : 'Tap Forward', settings.autoMarkRead && 'Auto-Read', settings.autoBookmark && 'Auto-Bookmark'].filter(Boolean).join(' · ')}>
+                  <Seg inline label="Tap at the Side" value={settings.clickNav} onChange={v => set('clickNav', v)} options={[['both', 'Both Ways'], ['forward', 'Forward']]} />
+                  {!isWeb && <Seg inline label="Direction" value={settings.readingMode} onChange={v => set('readingMode', v)} options={[['ltr', 'Left to Right'], ['rtl', 'Manga']]} />}
+                  <Seg inline label="Mark as Read at the End" value={settings.autoMarkRead ? 'yes' : 'no'} onChange={v => set('autoMarkRead', v === 'yes')} options={[['yes', 'Yes'], ['no', 'No']]} />
+                  <Seg inline label="Remember My Page" value={settings.autoBookmark ? 'yes' : 'no'} onChange={v => set('autoBookmark', v === 'yes')} options={[['yes', 'Yes'], ['no', 'No']]} />
+              </Group>
+          </Sheet>
       )}
 
     </div>

@@ -22,6 +22,7 @@ const mocks = vi.hoisted(() => ({
     sharpResize: vi.fn().mockReturnThis(),
     sharpWebp: vi.fn().mockReturnThis(),
     sharpTrim: vi.fn().mockReturnThis(),
+    sharpConvolve: vi.fn().mockReturnThis(),
     sharpToBuffer: vi.fn().mockResolvedValue(Buffer.from('fake_image_data')),
     log: vi.fn(),
     mockSession: { user: { id: 'user_1', role: 'ADMIN' } } // Hoisted Auth
@@ -73,6 +74,7 @@ vi.mock('sharp', () => {
             resize: mocks.sharpResize,
             webp: mocks.sharpWebp,
             trim: mocks.sharpTrim,
+            convolve: mocks.sharpConvolve,
             toBuffer: mocks.sharpToBuffer
         }))
     };
@@ -112,6 +114,21 @@ describe('API Route: Reader Image Serving', () => {
         expect(res.headers.get('content-type')).toBe('image/webp');
         expect(mocks.fsPromisesReadFile).toHaveBeenCalled();
         expect(mocks.readArchivePage).not.toHaveBeenCalled();
+    });
+
+    it('sharp=true crisps the page up, serves it plain if that fails, and never works on an error', async () => {
+        mocks.fsPromisesReadFile.mockResolvedValue(Buffer.from('cached_data'));
+        const get = (path: string) => GET(new NextRequest(`http://localhost/api/reader/image?path=${path}&page=page1.jpg&sharp=true`));
+        mocks.sharpToBuffer.mockResolvedValueOnce(Buffer.from('crisp'));
+        expect(await (await get('/data/comics/batman.cbz')).text()).toBe('crisp');
+        expect(mocks.sharpConvolve).toHaveBeenCalledTimes(1);
+        mocks.sharpToBuffer.mockRejectedValueOnce(new Error('unsupported'));
+        const plain = await get('/data/comics/batman.cbz');
+        expect(plain.headers.get('content-type')).toBe('image/webp');
+        expect(await plain.text()).toBe('cached_data');
+        mocks.sharpConvolve.mockClear();
+        expect((await get('/etc/passwd')).status).toBe(403);
+        expect(mocks.sharpConvolve).not.toHaveBeenCalled();
     });
 
     it('with the engine down, reads just the one page from the zip and converts it to webp', async () => {

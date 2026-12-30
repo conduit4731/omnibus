@@ -63,7 +63,23 @@ async function trimToReaderWidth(buffer: Buffer): Promise<Buffer> {
     }
 }
 
+// Fork: ?sharp=true crisps the page up the way Batcave's reader does (same 3 × 3 matrix), here instead of with a filter in
+// the browser: it looks the same on every device and costs a tablet nothing.
+const SHARPEN = { width: 3, height: 3, kernel: [0, -0.35, 0, -0.35, 2.4, -0.35, 0, -0.35, 0] };
+
 export async function GET(request: Request) {
+  const page = await pageImage(request);
+  if (!page.ok || new URL(request.url).searchParams.get('sharp') !== 'true') return page;
+  const plain = Buffer.from(await page.arrayBuffer());
+  try {
+    const crisp = await sharp(plain).convolve(SHARPEN).webp({ quality: 85 }).toBuffer();
+    return new NextResponse(crisp as unknown as BodyInit, { headers: { 'Content-Type': 'image/webp', 'Cache-Control': 'public, max-age=86400' } });
+  } catch {
+    return new NextResponse(plain as unknown as BodyInit, { headers: page.headers });  // unreadable for sharp: as it is
+  }
+}
+
+async function pageImage(request: Request) {
   // Ensure the cache directory exists lazily at runtime, skipping the build phase
   if (!fs.existsSync(CACHE_DIR)) {
       try { fs.mkdirSync(CACHE_DIR, { recursive: true }); } catch (e) {}

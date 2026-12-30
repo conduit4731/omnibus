@@ -1,41 +1,67 @@
-// Fork only: the reader's panel view — the whole page first, then each panel and, where the lettering is still
-// small on this screen, its bubbles and captions one by one; past the last step comes the next page, back from the first one the previous page's last step. The
+// Fork only: the reader's panel view — the whole page (PanelOptions.page), then each panel and its bubbles and captions
+// one by one; past the last step comes the next page, back from the first one the previous page's last step. The
 // steps come from AI models on the server (/api/reader/panels, src/lib/panel-ai.ts), asked for this page and the next two only.
 "use client"
 
 import { useCallback, useEffect, useRef, useState } from "react"
-import type { Step } from "@/lib/panel-ai"
+import type { PageSteps, Step } from "@/lib/panel-ai"
 
 const FULL: Step = { x: 0, y: 0, w: 1, h: 1 }
-const READABLE = 1100  // px: with the page this tall its lettering is about 9 px high, no need to zoom into the bubbles
 const TEXT_ZOOM = 3  // a short "No!" is not blown up beyond this many times the whole page's size
-const cache = new Map<string, Promise<Step[] | null>>()  // null: detection failed
+const cache = new Map<string, Promise<PageSteps | null>>()  // null: detection failed
 
-function stepsOf(url: string): Promise<Step[] | null> {
+/** The reader's choices for the panel view, remembered per browser. */
+export type PanelOptions = {
+    page: 'start' | 'end' | 'both' | 'never'  // when the whole page is shown
+    bubbles: boolean                          // zoom into the texts of a panel too
+    extras: 'show' | 'skip'                   // covers, ads and credits: once as a whole page, or not at all
+}
+export const PANEL_DEFAULTS: PanelOptions = { page: 'start', bubbles: true, extras: 'show' }
+
+/** What the reader steps through on one page. Extra pages and pages without panels are one step: the whole page. */
+export function walkOf(found: PageSteps | null | undefined, { page, bubbles }: PanelOptions): Step[] {
+    const steps = found && !found.extra ? found.steps.filter(s => bubbles || !s.text) : []
+    if (!steps.length) return [FULL]
+    const first = page === 'start' || page === 'both'
+    // A splash page is its own first panel: do not show it twice
+    if (first && !steps[0].text && steps[0].w * steps[0].h > 0.9) steps.shift()
+    return [...(first ? [FULL] : []), ...steps, ...(page === 'end' || page === 'both' ? [FULL] : [])]
+}
+
+/** After a page's panels were changed by hand: ask again. */
+export const forgetSteps = (url: string) => cache.delete(url)
+
+export function stepsOf(url: string): Promise<PageSteps | null> {
     let p = cache.get(url)
     if (!p) {
-        p = fetch(url).then(async r => r.ok ? (await r.json()).steps as Step[] : null).catch(() => null)
+        p = fetch(url).then(async r => r.ok ? await r.json() as PageSteps : null).catch(() => null)
         cache.set(url, p)
         p.then(r => { if (!r) cache.delete(url) })  // try again when the page is opened again
     }
     return p
 }
 
-export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onNextPage, onPrevPage, onToggleUI, imgStyle }: {
+export function PanelView({ src, panelsUrl, nextPanelsUrls, options, canSkip, rtl, forwardOnly, enterAtEnd, onNextPage, onPrevPage, onStep, onToggleUI, onFound, pageLabel, imgStyle }: {
     src: string
     panelsUrl: string
     nextPanelsUrls: string[]       // the pages after this one, worked out in the background
+    options: PanelOptions
+    canSkip: boolean               // false on the first and the last page: there is always something to stop at
     rtl: boolean
+    forwardOnly: boolean           // a tap at either side goes on
     enterAtEnd: boolean            // came back from the next page: start on its last step
     onNextPage: () => void
     onPrevPage: () => void
+    onStep: () => void             // the reader moves on: put the bar away
     onToggleUI: () => void
+    onFound: (found: PageSteps | null) => void
+    pageLabel: string
     imgStyle?: React.CSSProperties // brightness from the reader settings
 }) {
     const boxRef = useRef<HTMLDivElement>(null)
     const imgRef = useRef<HTMLImageElement>(null)
-    const [found, setFound] = useState<Step[] | null | undefined>(undefined)  // undefined: still looking, null: failed
-    const [step, setStep] = useState(0)
+    const [found, setFound] = useState<PageSteps | null | undefined>(undefined)  // undefined: still looking, null: failed
+    const [step, setStep] = useState(enterAtEnd ? Infinity : 0)  // held inside the walk below
     const [moved, setMoved] = useState(false)      // a page appears in place; only steps the reader takes are animated
     const [waiting, setWaiting] = useState(false)  // "next" was pressed before the steps were there
     const [natural, setNatural] = useState<{ w: number, h: number } | null>(null)
@@ -46,9 +72,10 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
         let gone = false
         stepsOf(panelsUrl).then(list => {
             if (gone) return
-            setFound(list)
-            if (enterAtEnd) setStep(list?.length ?? 0)
             nextPanelsUrls.forEach(stepsOf)
+            if (list?.extra && options.extras === 'skip' && canSkip) return enterAtEnd ? onPrevPage() : onNextPage()
+            setFound(list)
+            onFound(list)
         })
         // A page the browser already had can finish loading before React attaches onLoad
         const img = imgRef.current
@@ -67,26 +94,22 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
         return () => ro.disconnect()
     }, [])
 
-    const steps = [FULL, ...(found ?? [])]
-    // How far the page is enlarged for a step: fitted into the screen, with some of the art around it
-    const pageScale = natural ? Math.min(box.w / natural.w, box.h / natural.h) : 0
-    const scaleOf = (s: Step) => !natural ? 0 : Math.min(box.w / (s.w * natural.w), box.h / (s.h * natural.h)) * (s === FULL ? 1 : s.text ? 0.85 : 0.95)
-    // The steps this screen needs: a scene's texts only while the scene alone does not make them readable
-    const shown: number[] = []
-    let readable = false
-    steps.forEach((s, i) => {
-        if (!s.text) readable = !!natural && scaleOf(s) * natural.h >= READABLE
-        if (s.text !== 'scene' || !readable) shown.push(i)
-    })
-    const at = shown.findLastIndex(i => i <= step)  // a text that is not needed (any more, after turning the phone): its scene
-    const following = shown[at + 1], before = shown[at - 1]
+    const walk = walkOf(found, options)
+    const at = Math.min(step, walk.length - 1)
+    const go = useCallback((to: number) => { setMoved(true); setStep(to); onStep() }, [onStep])
     const next = useCallback(() => {
         if (found === undefined) setWaiting(true)
-        else if (following !== undefined) { setMoved(true); setStep(following) }
+        else if (at < walk.length - 1) go(at + 1)
         else onNextPage()
-    }, [found, following, onNextPage])
-    const prev = useCallback(() => { if (before !== undefined) { setMoved(true); setStep(before) } else onPrevPage() }, [before, onPrevPage])
-    useEffect(() => { if (waiting && found !== undefined) { setWaiting(false); next() } }, [waiting, found, next])
+    }, [found, at, walk.length, go, onNextPage])
+    const prev = useCallback(() => { if (at > 0) go(at - 1); else onPrevPage() }, [at, go, onPrevPage])
+    useEffect(() => {
+        if (!waiting || found === undefined) return
+        setWaiting(false)
+        // Without the whole page first, the panels appearing is the step that was asked for
+        if (walk[0] === FULL) next(); else setMoved(true)
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- when the steps arrive
+    }, [waiting, found])
 
     useEffect(() => {
         const onKey = (e: KeyboardEvent) => {
@@ -100,18 +123,21 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
 
     const touch = useRef<{ x: number, y: number } | null>(null)
 
-    // The current step, centred
-    const current = steps[shown[at]]
-    let transform = 'none', frame: React.CSSProperties | null = null
+    // The current step, centred and fitted into the screen with some of the art around it
+    const current = walk[at]
+    let transform = 'none'
     if (natural && box.w && box.h) {
         const pw = current.w * natural.w, ph = current.h * natural.h
-        const s = Math.min(scaleOf(current), current.text ? pageScale * TEXT_ZOOM : Infinity)
+        const s = Math.min(Math.min(box.w / pw, box.h / ph) * (current === FULL ? 1 : current.text ? 0.85 : 0.95),
+            current.text ? Math.min(box.w / natural.w, box.h / natural.h) * TEXT_ZOOM : Infinity)
         const tx = box.w / 2 - (current.x * natural.w + pw / 2) * s, ty = box.h / 2 - (current.y * natural.h + ph / 2) * s
         transform = `translate(${tx}px, ${ty}px) scale(${s})`
-        frame = { left: tx + current.x * natural.w * s, top: ty + current.y * natural.h * s, width: pw * s, height: ph * s }
     }
-    const label = waiting ? 'Panels werden gesucht…' : found === null ? 'Panel-Erkennung nicht erreichbar'
-        : found && (at === 0 ? `Seite · ${shown.length - 1} Schritte` : `${at}/${shown.length - 1}`)
+    const label = waiting ? 'Looking for panels…' : found === null ? 'Panel detection is not available'
+        : `${pageLabel}${walk.length > 1 ? ` · ${at + 1}/${walk.length}` : ''}`
+    const move = moved ? 'transform 350ms ease-out' : undefined
+    const outline = (current.poly ?? [[current.x, current.y], [current.x + current.w, current.y], [current.x + current.w, current.y + current.h], [current.x, current.y + current.h]])
+        .map(([x, y]) => `${x} ${y}`).join('L')
 
     return (
         <div ref={boxRef} className="relative w-full h-full overflow-hidden z-10"
@@ -124,19 +150,19 @@ export function PanelView({ src, panelsUrl, nextPanelsUrls, rtl, enterAtEnd, onN
             }}>
             <img ref={imgRef} src={src} alt="" draggable={false} onLoad={e => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
                 className="absolute top-0 left-0 max-w-none origin-top-left motion-reduce:transition-none"
-                style={{ ...imgStyle, transform, transition: moved ? 'transform 350ms ease-out' : undefined, visibility: natural ? 'visible' : 'hidden' }} />
-            {/* the art around the current panel or text, dimmed */}
-            {frame && current !== FULL && (
-                <div className="absolute pointer-events-none z-10 motion-reduce:transition-none"
-                    style={{ ...frame, boxShadow: '0 0 0 200vmax rgba(0,0,0,0.6)', transition: moved ? 'all 350ms ease-out' : undefined }} />
+                style={{ ...imgStyle, transform, transition: move, visibility: natural ? 'visible' : 'hidden' }} />
+            {/* the art around the current panel or text, dimmed along the panel's own outline; moves with the page */}
+            {natural && current !== FULL && (
+                <svg aria-hidden viewBox="0 0 1 1" preserveAspectRatio="none" className="absolute top-0 left-0 origin-top-left overflow-visible pointer-events-none z-10 motion-reduce:transition-none"
+                    style={{ width: natural.w, height: natural.h, maxWidth: 'none', transform, transition: move }}>
+                    <path key={at} d={`M-9 -9H10V10H-9ZM${outline}Z`} fillRule="evenodd" className="animate-in fade-in duration-300 motion-reduce:animate-none" fill="rgba(0,0,0,0.6)" />
+                </svg>
             )}
             {/* tap zones: back / menu / forward */}
-            <button type="button" aria-label="Zurück" className="absolute inset-y-0 left-0 w-[30%] z-20 bg-transparent" onClick={rtl ? next : prev} />
-            <button type="button" aria-label="Menü" className="absolute inset-y-0 left-[30%] w-[40%] z-20 bg-transparent" onClick={onToggleUI} />
-            <button type="button" aria-label="Weiter" className="absolute inset-y-0 right-0 w-[30%] z-20 bg-transparent" onClick={rtl ? prev : next} />
-            {label && (
-                <div className="absolute bottom-3 right-3 z-30 text-[11px] font-bold text-white/80 bg-black/60 rounded px-1.5 py-0.5 pointer-events-none">{label}</div>
-            )}
+            <button type="button" aria-label="Back" className="absolute inset-y-0 left-0 w-[30%] z-20 bg-transparent" onClick={rtl || forwardOnly ? next : prev} />
+            <button type="button" aria-label="Menu" className="absolute inset-y-0 left-[30%] w-[40%] z-20 bg-transparent" onClick={onToggleUI} />
+            <button type="button" aria-label="Forward" className="absolute inset-y-0 right-0 w-[30%] z-20 bg-transparent" onClick={rtl && !forwardOnly ? prev : next} />
+            <div role="status" className="absolute bottom-3 right-3 z-30 text-[11px] font-bold text-white/80 bg-black/60 rounded px-1.5 py-0.5 pointer-events-none">{label}</div>
         </div>
     )
 }
