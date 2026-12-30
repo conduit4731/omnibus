@@ -42,12 +42,13 @@ export function wantedGuides(lists: string[], events: string[]): string[] {
     return events.filter(e => lists.some(n => sameEvent(n, e) && events.filter(o => sameEvent(n, o)).length === 1));
 }
 
-/** Lists of the same event and publisher (catalog and Batcave, or two catalogs): only the one with the most issues. */
-export function dropTwins<T extends { name: string; publisher: string; itemCount: number }>(lists: T[]): T[] {
+/** Lists of the same event and publisher (catalog and Batcave, or two catalogs): only the one with the most issues.
+ *  Batcave's own lists always stay: it lists each event once, and a longer one of ours beside it is another order (Cosmic Marvel). */
+export function dropTwins<T extends { name: string; publisher: string; itemCount: number; description?: string | null }>(lists: T[]): T[] {
     const byKey = new Map<string, T[]>();
     for (const l of [...lists].sort((a, b) => b.itemCount - a.itemCount)) {
         const key = `${l.publisher}:${eventKey(l.name)}`, kept = byKey.get(key) || [];
-        if (!kept.some(k => sameEvent(k.name, l.name))) byKey.set(key, [...kept, l]);
+        if (l.description?.includes('/Events/Batcave/') || !kept.some(k => sameEvent(k.name, l.name))) byKey.set(key, [...kept, l]);
     }
     const keep = new Set([...byKey.values()].flat());
     return lists.filter(l => keep.has(l));

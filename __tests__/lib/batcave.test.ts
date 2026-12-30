@@ -30,6 +30,8 @@ describe('lib/batcave', () => {
         const l = (name: string, itemCount: number, publisher = 'DC') => ({ name, itemCount, publisher });
         const lists = [l('Venom War', 37), l('Absolute Universe (2024–2026)', 100), l('Venom War', 37), l('Absolute Universe', 148), l('Heroes Reborn (1996)', 5), l('Heroes Reborn (2021)', 6), l('Unity', 1), l('Unity', 2, 'Valiant')];
         expect(dropTwins(lists).map(x => lists.indexOf(x))).toEqual([0, 3, 4, 5, 6, 7]);
+        const both = [l('Cosmic Marvel', 486), { ...l('Cosmic Marvel', 157), description: 'comics-ro: Marvel/Events/Batcave/Cosmic Marvel' }];
+        expect(dropTwins(both)).toEqual(both);
     });
 
     it('parses Batcave series titles', () => {
