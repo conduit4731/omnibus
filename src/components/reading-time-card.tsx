@@ -106,7 +106,7 @@ export function ReadingTimeCard() {
         </div>
         {view === "series"
           ? <RankedBars rows={data?.series || []} href={r => r.path ? `/library/series?path=${encodeURIComponent(r.path)}` : null} />
-          : <RankedBars rows={data?.lists || []} href={r => `/reading-lists?id=${r.id}`} />}
+          : <RankedBars rows={data?.lists || []} href={r => `/events?id=${r.id}`} />}
       </CardContent>
     </Card>
   )

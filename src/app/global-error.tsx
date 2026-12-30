@@ -12,7 +12,7 @@ export default function GlobalError({ error, reset }: { error: Error & { digest?
 
     return (
         <html lang="en">
-            <body style={{ background: '#0f172a', color: '#e2e8f0', fontFamily: 'sans-serif', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', margin: 0, gap: 12, textAlign: 'center', padding: 16 }}>
+            <body style={{ background: '#121212', color: '#e2e8f0', fontFamily: 'sans-serif', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', height: '100vh', margin: 0, gap: 12, textAlign: 'center', padding: 16 }}>
                 <h2 style={{ margin: 0 }}>Something went wrong</h2>
                 <p style={{ margin: 0, color: '#94a3b8', maxWidth: 420 }}>{error?.message || 'Unknown error'}</p>
                 <div style={{ display: 'flex', gap: 8 }}>

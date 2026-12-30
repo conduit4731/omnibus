@@ -32,7 +32,7 @@ describe('GET /api/reading-lists/for-series (fork)', () => {
 
         expect(body.lists.map((l: any) => [l.id, l.category, l.issueCount])).toEqual([['ev', 'Events', 2], ['ch', 'Characters', 1], ['mro', 'Master Reading Order', 1]]);
         const era = (name: string) => ({ name, kind: 'era', href: `/events?publisher=DC&era=${encodeURIComponent(name)}` });
-        const event = { name: 'Zero Year', kind: 'event', href: '/reading-lists?id=ev' };
+        const event = { name: 'Zero Year', kind: 'event', href: '/events?id=ev' };
         expect(body.byIssue).toEqual({ i1: [era('New 52'), event], i2: [era('Rebirth'), event], i3: [era('New 52')], i4: [era('Post-Crisis')] });
     });
 

@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
     issueFindMany: vi.fn(),
     itemGroupBy: vi.fn(),
     issueGroupBy: vi.fn(),
+    linkListItems: vi.fn(async () => 0),
 }));
 
 vi.mock('next-auth/next', () => ({ getServerSession: mocks.getServerSession }));
@@ -17,6 +18,7 @@ vi.mock('@/app/api/auth/[...nextauth]/options', () => ({ getAuthOptions: vi.fn()
 vi.mock('@/lib/reading-list-meta', () => ({
     listMeta: vi.fn(async (lists: any[]) => new Map(lists.map(l => [l.id, { publisher: 'DC', category: 'Events', era: 'New 52', eraStart: 2011, covers: [] }]))),
 }));
+vi.mock('@/lib/link-list-items', () => ({ linkListItems: mocks.linkListItems }));
 vi.mock('@/lib/library-access', () => ({ getAccessibleLibraryIds: vi.fn().mockResolvedValue('ALL') }));
 vi.mock('@/lib/db', () => ({
     prisma: {
@@ -46,6 +48,7 @@ describe('GET /api/reading-lists (#252 / #253)', () => {
             : [{ listId: 'l1', _count: { _all: 4 } }]);
 
         const body = await (await GET(req())).json();
+        expect(mocks.linkListItems.mock.invocationCallOrder[0]).toBeLessThan(mocks.itemGroupBy.mock.invocationCallOrder[0]);  // before counting
 
         expect(mocks.listFindMany.mock.calls[0][0].include.items).toBeUndefined();
         expect(mocks.itemFindMany).not.toHaveBeenCalled();

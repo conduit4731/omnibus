@@ -7,6 +7,7 @@ import { getErrorMessage } from '@/lib/utils/error';
 import { Logger } from '@/lib/logger';
 import { getAccessibleLibraryIds } from '@/lib/library-access';
 import { listMeta } from '@/lib/reading-list-meta';
+import { linkListItems } from '@/lib/link-list-items';
 import { characterExtras } from '@/lib/character-extras';
 import { subjectOf } from '@/lib/reading-list-groups';
 import type { Prisma } from '@prisma/client';
@@ -30,6 +31,7 @@ export async function GET(request: Request) {
 
         const visible = { OR: [ { userId: userId }, { isGlobal: true }, { userId: null } ] };
         const listId = new URL(request.url).searchParams.get('id');
+        await linkListItems();  // what was imported since the last look counts right away
 
         // Overview (no ?id): names + counts only. Loading every item of every list made the page unusable
         // with a few hundred imported CBL lists (#252); items come per list via ?id=.
@@ -60,7 +62,7 @@ export async function GET(request: Request) {
             })));
         }
 
-        const loadList = () => prisma.readingList.findFirst({
+        const list = await prisma.readingList.findFirst({
             where: { id: listId, ...visible },
             include: {
                 user: { select: { username: true } },
@@ -75,33 +77,7 @@ export async function GET(request: Request) {
                 }
             }
         });
-        let list = await loadList();
         if (!list) return NextResponse.json({ error: "Not found" }, { status: 404 });
-
-        // Auto-link logic: Find items that were imported from a CSV or Auto-builder that have a Metadata ID but no local database linkage yet
-        const unlinked = list.items.filter(item => !item.issueId && item.cvIssueId);
-        if (unlinked.length > 0) {
-            const bySource = new Map<string, string[]>();
-            for (const item of unlinked) {
-                const source = item.metadataSource || 'COMICVINE';
-                bySource.set(source, [...(bySource.get(source) || []), item.cvIssueId!.toString()]);
-            }
-            const potentialIssues = await prisma.issue.findMany({
-                where: { OR: [...bySource].map(([source, ids]) => ({ metadataSource: source, metadataId: { in: ids } })) },
-                select: { id: true, metadataId: true, metadataSource: true }
-            });
-            const linkUpdates = [];
-            for (const item of unlinked) {
-                const validIssue = potentialIssues.find(i => i.metadataId === item.cvIssueId!.toString() && i.metadataSource === (item.metadataSource || 'COMICVINE'));
-                if (validIssue) {
-                    linkUpdates.push(prisma.readingListItem.update({ where: { id: item.id }, data: { issueId: validIssue.id } }));
-                }
-            }
-            if (linkUpdates.length > 0) {
-                await prisma.$transaction(linkUpdates);
-                list = (await loadList())!;
-            }
-        }
 
         // The user's progress per linked issue, so the list can show read / in progress / unread (#253)
         const progress = await prisma.readProgress.findMany({

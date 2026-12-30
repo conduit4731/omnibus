@@ -4,7 +4,7 @@
   "description": "A self-hosted comic book manager. Your Universe. Organized.",
   "start_url": "/?pwa=true",
   "display": "standalone",
-  "background_color": "#0f172a",
+  "background_color": "#121212",
   "theme_color": "#3b82f6",
   "orientation": "portrait-primary",
   "icons": [

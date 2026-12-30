@@ -66,7 +66,7 @@ export async function GET(request: Request) {
         if (known) { l.issues.forEach(i => known.issues.add(i)); continue; }
         entries.set(character || l.id, {
             id: character || l.id, name: character ? m!.subject! : displayListName(l.name), category: m?.category || 'Lists', issues: new Set(l.issues),
-            href: character ? `/characters?c=${encodeURIComponent(character)}` : `/reading-lists?id=${l.id}`,
+            href: character ? `/characters?c=${encodeURIComponent(character)}` : `/events?id=${l.id}`,
         });
     }
     const result = [...entries.values()].map(({ issues: own, ...l }) => ({ ...l, issueCount: own.size, issueIds: [...own] })).sort((a, b) => b.issueCount - a.issueCount || a.name.localeCompare(b.name));

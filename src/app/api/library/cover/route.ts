@@ -152,7 +152,7 @@ async function renderIssueFirstPage(archivePath: string): Promise<{ buffer: Buff
 function getFallbackImage(cacheControl: string = 'public, max-age=86400') {
     const svg = `
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 600">
-        <rect width="100%" height="100%" fill="#0f172a"/>
+        <rect width="100%" height="100%" fill="#1c1c1c"/>
         <defs>
             <mask id="slice-mask">
                 <rect x="0" y="0" width="100%" height="100%" fill="white"/>

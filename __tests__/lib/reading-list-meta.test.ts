@@ -1,7 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 
 const findMany = vi.hoisted(() => vi.fn());
-vi.mock('@/lib/db', () => ({ prisma: { readingListItem: { findMany } } }));
+const groupBy = vi.hoisted(() => vi.fn(async (): Promise<any[]> => []));
+vi.mock('@/lib/db', () => ({ prisma: { readingListItem: { findMany, groupBy } } }));
 
 import { listMeta } from '@/lib/reading-list-meta';
 
@@ -25,6 +26,10 @@ describe('listMeta (fork)', () => {
         findMany.mockResolvedValue([]);
         await listMeta([list('a', 2)]);               // list changed -> recomputed
         expect(findMany).toHaveBeenCalledTimes(2);
+
+        groupBy.mockResolvedValueOnce([{ listId: 'a', _count: { _all: 1 } }]);
+        await listMeta([list('a', 2)]);               // a download was linked -> its cover may show now
+        expect(findMany).toHaveBeenCalledTimes(3);
     });
 
     it('takes the era from when the issues came out, not from the series start', async () => {

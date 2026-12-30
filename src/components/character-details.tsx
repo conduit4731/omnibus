@@ -132,7 +132,7 @@ export function CharacterMore({ info, publisher }: { info: CharacterInfo, publis
                 <section className="space-y-4">
                     <Heading>In collections</Heading>
                     <div className="flex flex-wrap gap-2">
-                        {(allEvents ? events : events.slice(0, 15)).map(e => <CollectionChip key={e.id} href={`/reading-lists?id=${e.id}`} name={e.name} count={e.shared} />)}
+                        {(allEvents ? events : events.slice(0, 15)).map(e => <CollectionChip key={e.id} href={`/events?id=${e.id}`} name={e.name} count={e.shared} />)}
                         {events.length > 15 && <button onClick={() => setAllEvents(a => !a)} className="text-xs font-bold px-3 py-1.5 rounded-full border border-dashed border-border text-primary">{allEvents ? "Show less" : `Show all ${events.length}`}</button>}
                     </div>
                 </section>

@@ -21,7 +21,7 @@ self.addEventListener('fetch', (event) => {
             // CRITICAL PWA FIX: Only return the HTML fallback for actual page navigation
             if (event.request.mode === 'navigate') {
                 return new Response(
-                    '<html><head><title>Omnibus Offline</title><meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="background:#0f172a;color:#94a3b8;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;"><h2>Omnibus is Offline</h2><p>Please check your internet connection.</p></body></html>',
+                    '<html><head><title>Omnibus Offline</title><meta name="viewport" content="width=device-width, initial-scale=1"></head><body style="background:#121212;color:#94a3b8;font-family:sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;margin:0;"><h2>Omnibus is Offline</h2><p>Please check your internet connection.</p></body></html>',
                     { status: 200, headers: { 'Content-Type': 'text/html' } }
                 );
             }

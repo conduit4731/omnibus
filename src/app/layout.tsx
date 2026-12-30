@@ -24,7 +24,7 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter" });
 
 // --- ADDED VIEWPORT EXPORT FOR NATIVE APP FEEL ---
 export const viewport: Viewport = {
-  themeColor: "#0f172a",
+  themeColor: "#121212",
   width: "device-width",
   initialScale: 1,
   maximumScale: 1,
@@ -145,7 +145,7 @@ export default async function RootLayout({
 
                 // 2. Force Dark/Light Mode Base
                 let nextTheme = window.localStorage.getItem('theme');
-                if (nextTheme === 'dark' || (nextTheme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+                if (!nextTheme || nextTheme === 'dark' || (nextTheme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
                   document.documentElement.classList.add('dark');
                 } else {
                   document.documentElement.classList.remove('dark');
@@ -156,25 +156,15 @@ export default async function RootLayout({
         />
       </head>
       
-      {/* Set body to bg-transparent so the fixed layer below can be seen */}
-      <body className={`${inter.className} ${inter.variable} text-foreground antialiased overflow-x-hidden bg-transparent`}>
+      <body className={`${inter.className} ${inter.variable} text-foreground antialiased overflow-x-hidden`}>
         
         {/* --- INJECT PWA REGISTRY --- */}
         <PwaRegistry />
 
-        {/* --- FIXED BACKGROUND LAYER --- */}
-        {/* This completely ignores scrollbar padding and stays locked to the edges of the monitor */}
-        <div className="fixed inset-0 z-[-1] pointer-events-none">
-          {/* Base Image */}
-          <div className="absolute inset-0 bg-[url('/images/omnibus-branding-3.webp')] bg-cover bg-center bg-no-repeat" />
-          {/* Glassmorphism Tint/Blur */}
-          <div className="absolute inset-0 bg-background/80 dark:bg-background/90 backdrop-blur-[2px]" />
-        </div>
-
         {/* --- MAIN APP CONTENT --- */}
         <div className="min-h-screen flex flex-col relative z-0">
           <AuthProvider>
-            <ThemeProvider attribute="class" defaultTheme="system" enableSystem nonce={nonce}>
+            <ThemeProvider attribute="class" defaultTheme="dark" enableSystem nonce={nonce}>
               
               <TitleManager />
               <Suspense><NavProgress /></Suspense>

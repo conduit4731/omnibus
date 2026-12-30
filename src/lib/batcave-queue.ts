@@ -12,6 +12,7 @@ import { isReleasedYet } from '@/lib/utils';
 import { cachedCvGet } from '@/lib/metadata/metadata-cache';
 import { syncSeriesMetadata } from '@/lib/metadata-fetcher';
 import { followSeries } from '@/lib/follows';
+import { linkListItems } from '@/lib/link-list-items';
 import { seriesFolderSegments } from '@/lib/utils/naming';
 import { issueNumberOf } from '@/lib/request-dedupe';
 import { closeAsCompleted } from '@/lib/import-handoff';
@@ -172,21 +173,16 @@ export async function enqueue(seriesId: string, issues: QueueIssue[]): Promise<n
 
 /** Reading-list items → series + issue numbers; items not in the library are resolved through ComicVine in batches of 100. */
 async function listTargets(readingListId: string | undefined, listItemIds: string[] | undefined, userId: string | null | undefined, budget: Budget) {
+    await linkListItems();
     const items = await prisma.readingListItem.findMany({
         where: listItemIds?.length ? { id: { in: listItemIds } } : { listId: readingListId },
         select: { cvIssueId: true, metadataSource: true, issue: { select: { seriesId: true, number: true, isAnnual: true, status: true } } },
     });
-    // Items without a link yet (the list page links them only when it is opened): the library may still have the issue
-    const unlinked = items.filter(it => !it.issue && it.cvIssueId && it.metadataSource === 'COMICVINE').map(it => String(it.cvIssueId));
-    const inLibrary = new Map((unlinked.length ? await prisma.issue.findMany({
-        where: { metadataSource: 'COMICVINE', metadataId: { in: unlinked } },
-        select: { metadataId: true, seriesId: true, number: true, isAnnual: true, status: true },
-    }) : []).map(i => [i.metadataId, i]));
     const targets = new Map<string, QueueIssue[]>();
     const add = (seriesId: string, i: QueueIssue) => targets.set(seriesId, [...(targets.get(seriesId) || []), i]);
     const cvIds: number[] = [];
     for (const it of items) {
-        const issue = it.issue || (it.metadataSource === 'COMICVINE' ? inLibrary.get(String(it.cvIssueId)) : undefined);
+        const issue = it.issue;
         if (issue) { if (issue.status !== 'DOWNLOADED') add(issue.seriesId, { number: issue.number, isAnnual: issue.isAnnual }); }
         else if (it.cvIssueId && it.metadataSource === 'COMICVINE') cvIds.push(it.cvIssueId);
     }

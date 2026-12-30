@@ -609,7 +609,7 @@ export async function PUT(request: Request) {
  * and one misclick absorbed the series). The child keeps its folder, files and rows; the parent's
  * shelf lists the child's books instead of its own skeletons for them, so those skeletons go —
  * file-less ones only, after their reading-list entries are moved onto the child's row for the same
- * provider issue (ReadingListItem.issue cascades). A file-backed lane row stays where it is.
+ * provider issue (ReadingListItem.issue would be emptied). A file-backed lane row stays where it is.
  */
 export async function PATCH(request: Request) {
     try {

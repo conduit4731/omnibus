@@ -41,17 +41,19 @@ function requestCovers(id: string): Promise<string[]> {
 /** Library covers of the list, topped up from ComicVine once the card is on screen. */
 export function useListCovers<T extends HTMLElement = HTMLAnchorElement>(list: { id: string, covers: string[] }) {
     const ref = useRef<T>(null)
-    const [covers, setCovers] = useState(list.covers)
+    const [found, setFound] = useState<string[]>([])
+    const own = list.covers.length
     useEffect(() => {
-        if (list.covers.length >= 3 || !ref.current) return
+        if (own >= 3 || !ref.current) return
         const io = new IntersectionObserver(([e]) => {
             if (!e.isIntersecting) return
             io.disconnect()
-            requestCovers(list.id).then(c => c.length > list.covers.length && setCovers(c))
+            requestCovers(list.id).then(setFound)
         }, { rootMargin: "400px" })
         io.observe(ref.current)
         return () => io.disconnect()
-    }, [list.id, list.covers])
+    }, [list.id, own])
+    const covers = found.length > own ? found : list.covers
     return { ref, covers }
 }
 
@@ -61,12 +63,13 @@ export const readingTime = (issues: number) => {
     return minutes < 90 ? `about ${Math.max(1, Math.round(minutes / 10) * 10)} min` : `about ${Math.round(minutes / 60)} h`
 }
 
-/** Three covers fanned out: the first in front, the other two tilted behind it. */
-export function FannedCovers({ covers, className = "" }: { covers: string[], className?: string }) {
+/** Three covers fanned out: the first in front, the other two tilted behind it. 4:3 is exactly the fan's outline, so it
+ *  never reaches over its box; limit the size with max-h-*. */
+export function FannedCovers({ covers, className }: { covers: string[], className: string }) {
     const [front, left, right] = covers
     const card = "absolute top-0 h-full aspect-[2/3] rounded-md overflow-hidden shadow-xl border border-black/30 bg-muted"
     return (
-        <div className={`relative w-full ${className || "h-48 sm:h-56"}`}>
+        <div className={`relative mx-auto aspect-[4/3] max-w-full ${className}`}>
             {right && <img src={coverSrc(right, COVER_GRID_WIDTH)} alt="" loading="lazy" decoding="async" className={`${card} left-1/2 translate-x-[-10%] rotate-[8deg] opacity-80`} />}
             {left && <img src={coverSrc(left, COVER_GRID_WIDTH)} alt="" loading="lazy" decoding="async" className={`${card} left-1/2 translate-x-[-90%] -rotate-[8deg] opacity-80`} />}
             {front ? (
@@ -96,8 +99,8 @@ export function ListCard({ list, compact }: { list: ListSummary, compact?: boole
         <div className="relative min-w-0">
         <FollowStar listIds={[list.id]} name={displayName(list.name)} className="absolute right-0 top-0 z-20 bg-background/80" />
         {/* no prefetch: hundreds of cards would each ask the server for their page while scrolling */}
-        <Link ref={ref} href={`/reading-lists?id=${list.id}`} prefetch={false} className="group flex flex-col items-center text-center gap-1.5 p-1 sm:p-3 rounded-xl hover:bg-muted/40 transition-colors">
-            <FannedCovers covers={covers} className={compact ? "h-28 sm:h-36 mb-2 sm:mb-3" : "h-36 sm:h-56 mb-2 sm:mb-3"} />
+        <Link ref={ref} href={`/events?id=${list.id}`} prefetch={false} className="group flex flex-col items-center text-center gap-1.5 p-1 sm:p-3 rounded-xl hover:bg-muted/40 transition-colors">
+            <FannedCovers covers={covers} className={compact ? "h-28 sm:h-36 mb-2 sm:mb-3" : "w-full max-h-36 sm:max-h-56 mb-2 sm:mb-3"} />
             <h3 className="font-bold text-sm sm:text-base leading-tight line-clamp-2 break-words max-w-full">{displayName(list.name)}</h3>
             <p className="hidden sm:block text-[11px] font-bold uppercase tracking-widest text-muted-foreground">{list.publisher} · {list.era}</p>
             <p className="text-xs text-muted-foreground">{list.itemCount} issues<span className="hidden sm:inline"> · {readingTime(list.itemCount)}</span></p>

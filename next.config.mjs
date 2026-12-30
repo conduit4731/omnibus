@@ -23,6 +23,11 @@ const nextConfig = {
   eslint: { ignoreDuringBuilds: true },
   typescript: { ignoreBuildErrors: true },
 
+  // Fork: reading lists live on the Events page; old links and bookmarks (?id= is passed on) lead there. Shared links stay.
+  async redirects() {
+    return [{ source: '/reading-lists', destination: '/events', permanent: false }];
+  },
+
   // Applies strict security headers globally
   async headers() {
     return [

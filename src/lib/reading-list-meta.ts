@@ -1,6 +1,6 @@
 // Fork only: per-list display data for the list picker, Events and Characters pages: publisher, category,
 // era and up to three cover URLs. Computing it needs every item of every list (90k+ with the full CBL
-// catalog), so it is cached per list and recomputed only when the list's updatedAt changes.
+// catalog), so it is cached per list and recomputed only when the list's updatedAt or the number of its entries found in the library changes.
 import { prisma } from '@/lib/db';
 import { classifyList, eraFor, medianYear, starWarsEra, subjectOf, yearFromTitle } from '@/lib/reading-list-groups';
 
@@ -8,10 +8,14 @@ export type ListMeta = { publisher: string, category: string, subject: string | 
 type ListRow = { id: string, name: string, description: string | null, updatedAt: Date };
 
 // shortcut: in-memory per server process; the first overview after a restart pays for all lists once.
-const cache = new Map<string, { stamp: number, meta: ListMeta }>();
+const cache = new Map<string, { stamp: string, meta: ListMeta }>();
 
 export async function listMeta(lists: ListRow[]): Promise<Map<string, ListMeta>> {
-    const missing = lists.filter(l => cache.get(l.id)?.stamp !== l.updatedAt.getTime());
+    const linked = new Map((await prisma.readingListItem.groupBy({
+        by: ['listId'], where: { listId: { in: lists.map(l => l.id) }, issueId: { not: null } }, _count: { _all: true },
+    })).map(g => [g.listId, g._count._all]));
+    const stampOf = (l: ListRow) => `${l.updatedAt.getTime()}:${linked.get(l.id) || 0}`;
+    const missing = lists.filter(l => cache.get(l.id)?.stamp !== stampOf(l));
     if (missing.length > 0) {
         const items = await prisma.readingListItem.findMany({
             where: { listId: { in: missing.map(l => l.id) } },
@@ -33,7 +37,7 @@ export async function listMeta(lists: ListRow[]): Promise<Map<string, ListMeta>>
             const released = rows.map(r => r.year || parseInt(r.issue?.releaseDate?.slice(0, 4) || '', 10)).filter((y): y is number => !!y);
             const from = released.length ? Math.min(...released) : null, to = released.length ? Math.max(...released) : null;
             // Era from when the issues came out (Knightfall is 1993, not Batman's 1940 start); series years only as fallback
-            cache.set(l.id, { stamp: l.updatedAt.getTime(), meta: { publisher, category, subject: subjectOf(l.description), ...(publisher === 'Star Wars' ? starWarsEra(l.name) : eraFor(publisher, medianYear(released.length ? released : years))), covers, from, to } });
+            cache.set(l.id, { stamp: stampOf(l), meta: { publisher, category, subject: subjectOf(l.description), ...(publisher === 'Star Wars' ? starWarsEra(l.name) : eraFor(publisher, medianYear(released.length ? released : years))), covers, from, to } });
         }
     }
     return new Map(lists.map(l => [l.id, cache.get(l.id)!.meta]));

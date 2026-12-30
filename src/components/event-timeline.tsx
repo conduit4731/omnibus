@@ -51,7 +51,7 @@ export function ReadButton({ l, className = "h-8 w-24 text-xs", suffix = "" }: {
     const router = useRouter()
     const { toast } = useToast()
     const [busy, setBusy] = useState(false)
-    if (l.ownedCount === 0) return <Button size="sm" variant="ghost" className={className} asChild><Link href={`/reading-lists?id=${l.id}`}>Open</Link></Button>
+    if (l.ownedCount === 0) return <Button size="sm" variant="ghost" className={className} asChild><Link href={`/events?id=${l.id}`}>Open</Link></Button>
     const go = async () => {
         setBusy(true)
         const d = await fetch(`/api/reading-lists?id=${encodeURIComponent(l.id)}`).then(r => r.ok ? r.json() : null).catch(() => null)
@@ -149,7 +149,7 @@ export function EventTimeline({ events, noun = "event" }: { events: ListSummary[
                                             <td data-col="years" className="py-2 pr-3 hidden @4xl:table-cell whitespace-nowrap text-muted-foreground font-mono text-xs">{l.from ? (l.to && l.to !== l.from ? `${l.from}–${l.to}` : l.from) : '–'}</td>
                                             <td className="py-1 pr-3 font-bold"><div className="flex items-center gap-1">
                                                 <FollowStar listIds={[l.id]} name={displayName(l.name)} className="-ml-2" />
-                                                <Link href={`/reading-lists?id=${l.id}`} prefetch={false} className="hover:text-primary py-2 min-w-0 break-words">{displayName(l.name)}</Link>
+                                                <Link href={`/events?id=${l.id}`} prefetch={false} className="hover:text-primary py-2 min-w-0 break-words">{displayName(l.name)}</Link>
                                             </div></td>
                                             <td data-col="publisher" className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.publisher}</td>
                                             <td data-col="era" className="py-2 pr-3 hidden @6xl:table-cell text-muted-foreground">{l.era}</td>

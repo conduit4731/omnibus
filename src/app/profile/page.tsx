@@ -877,11 +877,11 @@ export default function ProfilePage() {
             </div>
 
             <div className="text-center sm:text-left mb-2 sm:mb-4 space-y-1 drop-shadow-md sm:drop-shadow-none">
-                <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-foreground sm:text-white drop-shadow-lg">{profile?.user?.username}</h1>
+                <h1 className="text-3xl sm:text-4xl font-black tracking-tight text-foreground">{profile?.user?.username}</h1>
                 <div className="flex items-center justify-center sm:justify-start gap-2 bg-background/80 sm:bg-transparent backdrop-blur-sm sm:backdrop-blur-none py-1 sm:py-0 px-3 sm:px-0 rounded-full w-fit mx-auto sm:mx-0">
                     <Badge className="bg-primary hover:bg-primary/90 text-primary-foreground font-bold uppercase tracking-wider text-[10px]">{profile?.user?.role}</Badge>
                     {session?.user && <TierBadge user={session.user} />}
-                    <span className="text-xs text-muted-foreground sm:text-slate-200 font-medium sm:drop-shadow-md">Member since {new Date(profile?.user?.createdAt ?? NaN).getFullYear()}</span>
+                    <span className="text-xs text-muted-foreground font-medium">Member since {new Date(profile?.user?.createdAt ?? NaN).getFullYear()}</span>
                 </div>
             </div>
         </div>
@@ -1005,15 +1005,15 @@ export default function ProfilePage() {
                 {/* Reading Lists */}
                 <div className="space-y-3">
                     <div className="flex items-center justify-between">
-                        <h4 className="text-sm font-bold flex items-center gap-2"><ListOrdered className="w-4 h-4 text-primary" /> My Reading Lists</h4>
+                        <h4 className="text-sm font-bold flex items-center gap-2"><ListOrdered className="w-4 h-4 text-primary" /> My Lists</h4>
                         <Button variant="ghost" size="sm" asChild className="hidden sm:flex text-xs font-bold text-muted-foreground hover:text-foreground">
-                            <Link href="/reading-lists">Manage Lists <ArrowRight className="w-3 h-3 ml-1.5" /></Link>
+                            <Link href="/events">Manage Lists <ArrowRight className="w-3 h-3 ml-1.5" /></Link>
                         </Button>
                     </div>
                     
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
                         {readingLists.slice(0, 3).map(list => (
-                            <Link key={list.id} href={`/reading-lists?id=${list.id}`}>
+                            <Link key={list.id} href={`/events?id=${list.id}`}>
                                 <Card className="shadow-sm hover:border-primary transition-all h-full bg-background hover:shadow-md border-border">
                                     <CardContent className="p-4 flex gap-4">
                                         <div className="w-14 h-20 bg-muted rounded border border-border overflow-hidden shrink-0 flex items-center justify-center">
@@ -1030,9 +1030,9 @@ export default function ProfilePage() {
                         {readingLists.length === 0 && (
                             <div className="col-span-full p-8 text-center border-2 border-dashed rounded-xl border-border bg-muted/30">
                                 <ListOrdered className="w-8 h-8 mx-auto text-muted-foreground/50 mb-2" />
-                                <p className="text-sm font-bold text-foreground">No reading lists yet.</p>
+                                <p className="text-sm font-bold text-foreground">No lists of your own yet.</p>
                                 <Button variant="outline" size="sm" className="mt-4" asChild>
-                                    <Link href="/reading-lists">Create an Event</Link>
+                                    <Link href="/events">Create a List</Link>
                                 </Button>
                             </div>
                         )}
@@ -1040,7 +1040,7 @@ export default function ProfilePage() {
                     {readingLists.length > 0 && (
                         <div className="sm:hidden pt-2">
                             <Button variant="outline" className="w-full border-border" asChild>
-                                <Link href="/reading-lists">Manage Reading Lists</Link>
+                                <Link href="/events">Manage Lists</Link>
                             </Button>
                         </div>
                     )}

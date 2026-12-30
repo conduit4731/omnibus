@@ -12,6 +12,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { CHIP_ROW, Chip, type ListSummary, ListCard, useStoredView, ViewToggle } from "@/components/list-cards"
 import { portrait, portraits } from "@/components/character-portrait"
 import { AllSources, BatcaveButton } from "@/components/batcave-button"
+import { useAutoRefresh } from "@/hooks/use-auto-refresh"
 import { FollowStar, useFollowed } from "@/components/follow"
 import { CharacterBio, CharacterMore, CharacterSeriesGrid, Tag, useCharacterInfo } from "@/components/character-details"
 import { byEra, chronological, EventTimeline, ReadButton, RequestMissingButton } from "@/components/event-timeline"
@@ -198,8 +199,9 @@ function CharactersContent() {
     const favoriteIds = useFollowed() || []
     const [favOnly, setFavOnly] = useState(false)
 
-    const loadLists = () => fetch('/api/reading-lists').then(r => r.ok ? r.json() : []).then((all: ListSummary[]) => setLists(all.filter(l => l.category === 'Characters' && l.subject)))
+    const loadLists = () => fetch('/api/reading-lists').then(r => r.ok ? r.json() : null).then((all: ListSummary[] | null) => setLists(old => all ? all.filter(l => l.category === 'Characters' && l.subject) : old || []))
     useEffect(() => { loadLists() }, [])
+    useAutoRefresh(() => { loadLists().catch(() => {}) })
 
     const characters = useMemo(() => {
         const m = new Map<string, Character>()
@@ -236,7 +238,7 @@ function CharactersContent() {
                 <div className="space-y-5">
                 <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-sm font-medium text-muted-foreground"><Link href="/" className="text-foreground hover:text-primary">Home</Link> » <Link href="/characters" className="text-foreground hover:text-primary">Characters</Link> » <span aria-current="page">{current.name}</span></nav>
                 {/* Batcave's hero card */}
-                <header className="flex gap-4 sm:gap-6 rounded-2xl border border-border bg-card bg-[radial-gradient(circle_at_60%_0%,rgba(70,90,140,0.28),transparent_55%)] p-3 sm:p-6">
+                <header className="flex gap-4 sm:gap-6 rounded-2xl border border-border bg-card p-3 sm:p-6">
                     <Portrait key={`${current.key}${portraitVersion}`} c={current} className="w-28 sm:w-[200px] shrink-0 self-start aspect-[2/3] rounded-xl shadow-xl" />
                     <div className="min-w-0 flex-1 space-y-3 sm:space-y-4">
                         <div>

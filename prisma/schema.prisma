@@ -680,7 +680,7 @@ model ReadingListItem {
   list        ReadingList  @relation(fields: [listId], references: [id], onDelete: Cascade)
   
   issueId     String?
-  issue       Issue?       @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  issue       Issue?       @relation(fields: [issueId], references: [id], onDelete: SetNull) // fork: deleting a comic must not take it out of the reading order
   
   cvIssueId   Int?
   metadataSource     String   @default("COMICVINE")
@@ -690,6 +690,7 @@ model ReadingListItem {
 
   @@index([listId])
   @@index([issueId])
+  @@index([title])     // fork: src/lib/link-list-items.ts
   @@index([cvIssueId]) // for-series looks items up by it on every series page; 99k rows without it
 }
 

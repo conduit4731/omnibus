@@ -2,11 +2,12 @@
 // One compact tile per list, like the Continue shelf: the next issues stacked, what's up next, and Continue.
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { BookOpen, Check, Info, ListOrdered, User } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useAutoRefresh } from "@/hooks/use-auto-refresh";
 import { nextInList } from "@/lib/reading-list-next";
 import { FannedCovers, displayName } from "@/components/list-cards";
 import { SeriesLink } from "@/components/series-link";
@@ -29,11 +30,11 @@ function ListTile({ list, character }: { list: any, character?: Character }) {
     return (
         <div className="flex-none w-[88%] sm:w-[calc(50%-0.5rem)] lg:w-[calc(33.333%-0.667rem)] 2xl:w-[calc(25%-0.75rem)] snap-start rounded-xl border border-border bg-card/60 p-3 flex gap-3">
             <button className="w-32 sm:w-40 shrink-0 py-1" onClick={() => next && open(next)} title={next ? `Read ${label(next)}` : undefined}>
-                <FannedCovers covers={stack.map(cover)} className="h-24 sm:h-36" />
+                <FannedCovers covers={stack.map(cover)} className="w-full" />
             </button>
             <div className="min-w-0 flex-1 flex flex-col gap-1.5">
                 {character?.name && <Link href={`/characters?c=${encodeURIComponent(character.key)}`} className="font-black leading-tight line-clamp-2 hover:text-primary">{character.name}</Link>}
-                <Link href={`/reading-lists?id=${list.id}`} className={character?.name ? "text-xs text-muted-foreground truncate hover:text-primary" : "font-black leading-tight line-clamp-2 hover:text-primary"}>{displayName(list.name)}</Link>
+                <Link href={`/events?id=${list.id}`} className={character?.name ? "text-xs text-muted-foreground truncate hover:text-primary" : "font-black leading-tight line-clamp-2 hover:text-primary"}>{displayName(list.name)}</Link>
                 <div className="flex items-center gap-2">
                     <div className="h-1.5 flex-1 rounded-full bg-muted overflow-hidden"><div className="h-full bg-primary" style={{ width: `${pct}%` }} /></div>
                     <span className="text-[11px] font-bold text-muted-foreground shrink-0">{read}/{list.items.length}</span>
@@ -49,7 +50,7 @@ function ListTile({ list, character }: { list: any, character?: Character }) {
                 <div className="mt-auto pt-1">
                     {next ? <Button size="sm" className="font-bold" onClick={() => open(next)}><BookOpen className="w-4 h-4 mr-1.5" /> {read > 0 || next.progress ? 'Continue' : 'Start'}</Button>
                         : finished ? <span className="text-xs font-bold text-emerald-600 inline-flex items-center gap-1"><Check className="w-3.5 h-3.5" /> Finished</span>
-                        : <Button size="sm" variant="outline" asChild><Link href={`/reading-lists?id=${list.id}`}>Request missing</Link></Button>}
+                        : <Button size="sm" variant="outline" asChild><Link href={`/events?id=${list.id}`}>Request missing</Link></Button>}
                 </div>
             </div>
         </div>
@@ -59,22 +60,26 @@ function ListTile({ list, character }: { list: any, character?: Character }) {
 /** onLoaded: file paths of the favorites' issues, so "Jump Back In" can leave them to this shelf. */
 export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<string>) => void }) {
     const [lists, setLists] = useState<any[] | null>(null);
+    const shown = useRef(new Set<string>());
     const [categories, setCategories] = useState<Record<string, string>>({});
     const [characterOf, setCharacterOf] = useState<Record<string, Character>>({});
 
-    useEffect(() => {
+    const load = () => {
         fetch('/api/reading-lists/favorites')
-            .then(res => res.ok ? res.json() : { home: [] })
+            .then(res => res.ok ? res.json() : Promise.reject())
             .then(({ home, categories, characters }) => { setCategories(categories || {}); setCharacterOf(characters || {}); return Promise.all((home || []).map((id: string) =>
                 fetch(`/api/reading-lists?id=${encodeURIComponent(id)}`).then(r => r.ok ? r.json() : null).catch(() => null))) })
             .then(found => {
                 const ok = found.filter((d: any) => d?.items);
                 setLists(ok);
-                onLoaded?.(new Set(ok.flatMap((d: any) => d.items.flatMap((i: any) => i.issue?.filePath ? [i.issue.filePath] : []))));
+                shown.current = new Set(ok.flatMap((d: any) => d.items.flatMap((i: any) => i.issue?.filePath ? [i.issue.filePath] : [])));
+                onLoaded?.(shown.current);
             })
-            .catch(() => { setLists([]); onLoaded?.(new Set()); });
-        // eslint-disable-next-line react-hooks/exhaustive-deps -- once per visit
-    }, []);
+            .catch(() => { setLists(l => l || []); onLoaded?.(shown.current); });  // a hiccup leaves the shelf as it is
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- once per visit, then useAutoRefresh
+    useEffect(load, []);
+    useAutoRefresh(load);
 
     if (!lists?.length) return null;
     // Starred character lists get their own shelf under their own header
@@ -90,7 +95,7 @@ export function ReadingListUpNext({ onLoaded }: { onLoaded?: (filePaths: Set<str
     );
     return (
         <div className="space-y-6">
-            {shelf("Reading Lists", <ListOrdered className="w-6 h-6 text-primary" />, others)}
+            {shelf("Events", <ListOrdered className="w-6 h-6 text-primary" />, others)}
             {shelf("Characters", <User className="w-6 h-6 text-primary" />, characters)}
         </div>
     );

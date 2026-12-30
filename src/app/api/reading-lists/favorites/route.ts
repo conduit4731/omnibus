@@ -7,6 +7,7 @@ import { getServerSession } from 'next-auth/next';
 import { getAuthOptions } from '@/app/api/auth/[...nextauth]/options';
 import { getErrorMessage } from '@/lib/utils/error';
 import { listMeta } from '@/lib/reading-list-meta';
+import { linkListItems } from '@/lib/link-list-items';
 
 export const dynamic = 'force-dynamic';
 
@@ -28,6 +29,7 @@ async function load(userId: string): Promise<string[]> {
 export async function GET() {
     const userId = await currentUserId();
     if (!userId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    await linkListItems();
     const listIds = await load(userId);
     const rows = await prisma.readingList.findMany({ where: { id: { in: listIds } }, select: { id: true, name: true, description: true, updatedAt: true } });
     const meta = await listMeta(rows);
