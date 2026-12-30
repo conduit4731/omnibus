@@ -1,16 +1,15 @@
-// Fork only: correct the panels of one page by hand. Drag a corner to where the panel ends, drag the dot on an edge to
-// bend it, tap the panels in reading order to number them. What is saved is what the reader follows from then on.
+// Fork only: correct the panels of one page by hand. Drag a panel to move it, a side to make it larger or smaller, a
+// corner to fine-tune; tap a side for one more corner, tap the panels in reading order to number them. What is saved is what the reader follows from then on.
 "use client"
 
 import { useEffect, useRef, useState } from "react"
 import { ListOrdered, Plus, Trash2, Undo2 } from "lucide-react"
 import { stepsOf } from "@/components/panel-view"
+import { dragged, onSide, type Grip, type Point } from "@/lib/panel-edit"
 
-type Point = number[]  // [x, y], fractions of the page
-const SNAP = 0.012     // this close to the page's edge is the edge
+const STILL = 4  // px: a finger that moves less is a tap
 const LOUPE = 150, LOUPE_ZOOM = 3
 const centre = (poly: Point[]) => [0, 1].map(k => poly.reduce((s, c) => s + c[k], 0) / poly.length)
-const place = (v: number) => v < SNAP ? 0 : v > 1 - SNAP ? 1 : v
 
 export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUrl: string, onClose: (saved: boolean) => void }) {
     const boxRef = useRef<HTMLDivElement>(null), pageRef = useRef<HTMLDivElement>(null)
@@ -20,7 +19,8 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
     const [selected, setSelected] = useState<number | null>(null)
     const [corner, setCorner] = useState<number | null>(null)
     const [order, setOrder] = useState<number[] | null>(null)  // numbering: the panels tapped so far
-    const [drag, setDrag] = useState(false)
+    const held = useRef<{ id: number, x: number, y: number, panel: number, grip: Grip, start: Point[][], moved: boolean } | null>(null)
+    const [loupe, setLoupe] = useState<Point | null>(null)
     const [saving, setSaving] = useState(false)
     const [error, setError] = useState('')
     const [natural, setNatural] = useState<{ w: number, h: number } | null>(null)
@@ -42,28 +42,40 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
 
     const scale = natural ? Math.min(box.w / natural.w, box.h / natural.h) : 0
     const w = natural ? natural.w * scale : 0, h = natural ? natural.h * scale : 0
-    const remember = () => setPast(p => [...p.slice(-49), panels!])
-    const change = (next: Point[][]) => { remember(); setPanels(next); setError('') }
-    const at = (e: React.PointerEvent): Point => {
+    const change = (next: Point[][], before = panels!) => { setPast(p => [...p.slice(-49), before]); setPanels(next); setError('') }
+    const at = (x: number, y: number): Point => {
         const r = pageRef.current!.getBoundingClientRect()
-        return [place((e.clientX - r.left) / r.width), place((e.clientY - r.top) / r.height)]
+        return [(x - r.left) / r.width, (y - r.top) / r.height]
     }
 
-    const grab = (e: React.PointerEvent, i: number, isNew: boolean) => {
+    const grab = (e: React.PointerEvent, panel: number, grip: Grip) => {
         e.stopPropagation()
-        e.currentTarget.setPointerCapture?.(e.pointerId)
-        remember(); setError('')
-        if (isNew) setPanels(ps => ps!.map((p, k) => k === selected ? [...p.slice(0, i), at(e), ...p.slice(i)] : p))
-        setCorner(i); setDrag(true)
+        if ((held.current && held.current.id !== e.pointerId) || e.button) return  // a second finger, or not the main mouse button
+        pageRef.current!.setPointerCapture?.(e.pointerId)  // the page: the panels change places when one is selected
+        held.current = { id: e.pointerId, x: e.clientX, y: e.clientY, panel, grip, start: panels!, moved: false }
+        setSelected(panel); setCorner(grip.kind === 'corner' ? grip.i : null)
     }
     const move = (e: React.PointerEvent) => {
-        if (!drag || corner === null) return
-        const c = at(e)
-        setPanels(ps => ps!.map((p, k) => k === selected ? p.map((q, j) => j === corner ? c : q) : p))
+        const d = held.current
+        if (!d || e.pointerId !== d.id) return
+        const dx = e.clientX - d.x, dy = e.clientY - d.y
+        if (!d.moved && Math.hypot(dx, dy) < STILL) return
+        const poly = dragged(d.start[d.panel], d.grip, dx, dy, w, h), next = d.start.map((p, k) => k === d.panel ? poly : p)
+        if (d.moved) setPanels(next)
+        else { d.moved = true; change(next, d.start) }
+        setLoupe(d.grip.kind === 'panel' ? null : d.grip.kind === 'corner' ? poly[d.grip.i] : onSide(poly, d.grip.i, at(e.clientX, e.clientY), w, h))
+    }
+    const drop = (e: React.PointerEvent) => {
+        const d = held.current
+        if (!d || e.pointerId !== d.id) return
+        held.current = null; setLoupe(null)
+        if (d.moved || d.grip.kind !== 'side' || e.type !== 'pointerup') return
+        const { i } = d.grip, poly = d.start[d.panel]  // a tap on a side: one more corner there
+        change(d.start.map((p, k) => k === d.panel ? [...poly.slice(0, i + 1), onSide(poly, i, at(d.x, d.y), w, h), ...poly.slice(i + 1)] : p), d.start)
+        setCorner(i + 1)
     }
     const pick = (i: number) => {
-        if (!order) { setSelected(i); setCorner(null); return }
-        if (order.includes(i)) return
+        if (!order || order.includes(i)) return
         const next = [...order, i]
         if (next.length < panels!.length) { setOrder(next); return }
         change(next.map(k => panels![k])); setOrder(null); setSelected(null)
@@ -77,11 +89,14 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
     }
 
     const current = selected === null ? null : panels?.[selected] ?? null
+    // On a small panel the areas to touch shrink and the corners' move outwards, or there would be no middle left to move it by
+    const [midX, midY] = current ? centre(current) : [0, 0]
+    const reach = Math.min(22, ...(current ? [w, h].map((size, k) => (Math.max(...current.map(c => c[k])) - Math.min(...current.map(c => c[k]))) * size / 3) : []))
     const cornerNow = current && corner !== null ? current[corner] : null
     const hint = error || (!panels ? 'Looking for panels…'
         : order ? `Tap the panels in reading order: ${order.length + 1} of ${panels.length}`
         : !panels.length ? 'No panels: this page is shown as a whole, like a cover'
-        : !current ? 'Tap a panel to change it' : 'Drag the corners to where the panel ends, or a dot to bend an edge')
+        : !current ? 'Drag a panel to move it, or tap it to change its size' : 'Drag the panel, a side or a corner. Tap a side to add a corner')
     const tool = 'h-11 px-2 sm:px-3 rounded-[10px] flex items-center gap-1 sm:gap-1.5 whitespace-nowrap bg-white/[0.08] hover:bg-white/15 disabled:opacity-35 [&_svg]:size-4'
 
     return (
@@ -93,7 +108,7 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
             </div>
 
             <div ref={boxRef} className="relative flex-1 min-h-0 m-5 flex items-center justify-center touch-none select-none" onPointerDown={() => { if (!order) { setSelected(null); setCorner(null) } }}>
-                <div ref={pageRef} className="relative shrink-0" style={{ width: w, height: h }} onPointerMove={move} onPointerUp={() => setDrag(false)} onPointerCancel={() => setDrag(false)}>
+                <div ref={pageRef} className="relative shrink-0" style={{ width: w, height: h }} onPointerMove={move} onPointerUp={drop} onPointerCancel={drop}>
                     <img src={src} alt="The page" draggable={false} className="w-full h-full" ref={el => { if (el?.complete && el.naturalWidth && !natural) setNatural({ w: el.naturalWidth, h: el.naturalHeight }) }}
                         onLoad={e => setNatural({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })} />
                     {natural && panels && (
@@ -102,7 +117,7 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
                                 const on = order ? order.includes(i) : i === selected, [cx, cy] = centre(poly)
                                 const number = order ? (on ? order.indexOf(i) + 1 : '') : i + 1
                                 return (
-                                    <g key={i} role="button" aria-label={`Panel ${i + 1}`} aria-pressed={on} className="cursor-pointer" onPointerDown={e => { e.stopPropagation(); pick(i) }}>
+                                    <g key={i} role="button" aria-label={`Panel ${i + 1}`} aria-pressed={on} className={order ? 'cursor-pointer' : 'cursor-move'} onPointerDown={e => { if (!order) return grab(e, i, { kind: 'panel' }); e.stopPropagation(); pick(i) }}>
                                         <polygon points={poly.map(([x, y]) => `${x * w},${y * h}`).join(' ')} fill={on ? 'rgba(255,163,50,0.25)' : 'rgba(80,160,255,0.14)'} stroke={on ? '#ffa332' : '#4aa3ff'} strokeWidth={on ? 3 : 2} strokeLinejoin="round" />
                                         <circle cx={cx * w} cy={cy * h} r={15} fill={on ? '#ffa332' : '#1f6fd0'} />
                                         <text x={cx * w} y={cy * h} dy="0.36em" textAnchor="middle" fontSize={15} fontWeight={700} fill={on ? '#000' : '#fff'}>{number}</text>
@@ -110,26 +125,27 @@ export function PanelEditor({ src, panelsUrl, onClose }: { src: string, panelsUr
                                 )
                             })}
                             {!order && current?.map(([x, y], i) => {
-                                const [u, v] = current[(i + 1) % current.length], mx = (x + u) / 2 * w, my = (y + v) / 2 * h
-                                return Math.hypot((x - u) * w, (y - v) * h) > 70 && (
-                                    <g key={`m${i}`} data-testid={`edge-${i}`} className="cursor-pointer" onPointerDown={e => grab(e, i + 1, true)}>
-                                        <circle cx={mx} cy={my} r={16} fill="transparent" /><circle cx={mx} cy={my} r={5} fill="#fff" stroke="#ffa332" strokeWidth={2} />
+                                const [u, v] = current[(i + 1) % current.length], sx = (u - x) * w, sy = (v - y) * h
+                                return (
+                                    <g key={`s${i}`} data-testid={`side-${i}`} className={Math.abs(sx) > Math.abs(sy) ? 'cursor-ns-resize' : 'cursor-ew-resize'} onPointerDown={e => grab(e, selected!, { kind: 'side', i })}>
+                                        <line x1={x * w} y1={y * h} x2={u * w} y2={v * h} stroke="transparent" strokeWidth={Math.min(30, reach * 1.4)} />
+                                        {Math.hypot(sx, sy) > 80 && <rect x={-14} y={-4} width={28} height={8} rx={4} fill="#fff" stroke="#ffa332" strokeWidth={2} transform={`translate(${(x + u) / 2 * w} ${(y + v) / 2 * h}) rotate(${Math.atan2(sy, sx) * 180 / Math.PI})`} />}
                                     </g>
                                 )
                             })}
                             {!order && current?.map(([x, y], i) => (
-                                <g key={i} data-testid={`corner-${i}`} className="cursor-move" onPointerDown={e => grab(e, i, false)}>
-                                    <circle cx={x * w} cy={y * h} r={22} fill="transparent" />
-                                    <circle cx={x * w} cy={y * h} r={9} fill={i === corner ? '#fff' : '#ffa332'} stroke="#000" strokeWidth={1.5} />
+                                <g key={i} data-testid={`corner-${i}`} className="cursor-move" onPointerDown={e => grab(e, selected!, { kind: 'corner', i })}>
+                                    <circle cx={x * w + Math.sign(x - midX) * (22 - reach) * 0.7} cy={y * h + Math.sign(y - midY) * (22 - reach) * 0.7} r={22} fill="transparent" />
+                                    <circle cx={x * w} cy={y * h} r={Math.min(9, Math.max(5, reach))} fill={i === corner ? '#fff' : '#ffa332'} stroke="#000" strokeWidth={1.5} />
                                 </g>
                             ))}
                         </svg>
                     )}
                 </div>
                 {/* What is under the finger, enlarged, on the other side of the screen */}
-                {drag && cornerNow && (
-                    <div data-testid="loupe" className={`absolute top-0 z-10 rounded-full border-2 border-white shadow-2xl bg-black bg-no-repeat pointer-events-none ${cornerNow[0] > 0.5 ? 'left-0' : 'right-0'}`}
-                        style={{ width: LOUPE, height: LOUPE, backgroundImage: `url("${src}")`, backgroundSize: `${w * LOUPE_ZOOM}px ${h * LOUPE_ZOOM}px`, backgroundPosition: `${LOUPE / 2 - cornerNow[0] * w * LOUPE_ZOOM}px ${LOUPE / 2 - cornerNow[1] * h * LOUPE_ZOOM}px` }}>
+                {loupe && (
+                    <div data-testid="loupe" className={`absolute top-0 z-10 rounded-full border-2 border-white shadow-2xl bg-black bg-no-repeat pointer-events-none ${loupe[0] > 0.5 ? 'left-0' : 'right-0'}`}
+                        style={{ width: LOUPE, height: LOUPE, backgroundImage: `url("${src}")`, backgroundSize: `${w * LOUPE_ZOOM}px ${h * LOUPE_ZOOM}px`, backgroundPosition: `${LOUPE / 2 - loupe[0] * w * LOUPE_ZOOM}px ${LOUPE / 2 - loupe[1] * h * LOUPE_ZOOM}px` }}>
                         <span className="absolute left-1/2 top-1/2 size-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-[#ffa332]" />
                     </div>
                 )}
