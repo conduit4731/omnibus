@@ -100,9 +100,10 @@ export function pickCvVolume(results: CvVolume[], title: string): CvVolume | nul
     return sorted[0];
 }
 
-/** Batcave's series id in a pasted address: "https://batcave.biz/18141-star-wars-mara-jade.html", also with "?newsid=18141". */
+/** Batcave's series id in a pasted address: "https://batcave.biz/18141-star-wars-mara-jade.html", also with "?newsid=18141".
+ *  A slash in the series' name stays in the address: "/567-batman-/-superman-worlds-finest.html". */
 export function batcaveNewsId(url: string): number | null {
-    const m = String(url || '').trim().match(/^(?:https?:\/\/)?(?:www\.)?batcave\.biz\/(?:(\d+)-[^/?#]*\.html|(?:index\.php)?\?newsid=(\d+))/i);
+    const m = String(url || '').trim().match(/^(?:https?:\/\/)?(?:www\.)?batcave\.biz\/(?:(\d+)-[^?#]*\.html|(?:index\.php)?\?newsid=(\d+))/i);
     return m ? Number(m[1] || m[2]) || null : null;
 }
 

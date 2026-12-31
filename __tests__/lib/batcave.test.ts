@@ -102,6 +102,7 @@ describe('lib/batcave', () => {
     it('reads the series id from a pasted Batcave address, and only from there', () => {
         expect(batcaveNewsId(' https://batcave.biz/18141-star-wars-mara-jade.html#comments ')).toBe(18141);
         expect(batcaveNewsId('batcave.biz/index.php?newsid=6')).toBe(6);
+        expect(batcaveNewsId('https://batcave.biz/567-batman-/-superman-worlds-finest.html')).toBe(567);
         for (const bad of ['', '18141', 'https://batcave.biz/event/dc-k-o/', 'https://example.com/18141-x.html', 'https://batcave.biz/reader/18141/99'])
             expect(batcaveNewsId(bad)).toBeNull();
     });
