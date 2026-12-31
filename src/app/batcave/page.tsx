@@ -73,11 +73,11 @@ export default function BatcavePage() {
                 <h1 className="text-3xl font-black flex items-center gap-3"><Moon className="w-7 h-7 text-indigo-500" /> Batcave-Warteschlange</h1>
                 <p className="text-muted-foreground text-sm max-w-2xl">
                     Hefte, die über den Batcave-Button eingereiht wurden. Geladen werden sie von einem offenen Batcave-Tab mit dem
-                    Userscript „Batcave → Omnibus“ (Hintergrund-Modus an), nacheinander und im Rahmen des Tageslimits.
+                    Userscript „Batcave → Omnibus“ („Warteschlange aus Omnibus laden“ an), nacheinander und im Rahmen des Tageslimits.
                 </p>
                 <p className={workerFresh ? "text-sm text-green-600 dark:text-green-400" : "text-sm text-amber-600 dark:text-amber-400"}>
                     {data.workerSeen ? `Batcave-Tab hat zuletzt ${ago(data.workerSeen)} nach Arbeit gefragt.` : "Noch kein Batcave-Tab hat nach Arbeit gefragt."}
-                    {!workerFresh && " Öffne batcave.biz und schalte im Skript-Fenster den Hintergrund-Modus ein."}
+                    {!workerFresh && " Öffne batcave.biz und schalte im Skript-Fenster unter „Warteschlange“ den Schalter „Warteschlange aus Omnibus laden“ ein."}
                 </p>
             </div>
 
